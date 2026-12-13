@@ -1,0 +1,18 @@
+# Elixir e Mix
+/_build/
+/deps/
+/cover/
+/doc/
+/.elixir_ls/
+/.elixir-tools/
+/priv/native/
+erl_crash.dump
+*.ez
+/entia_db-*.tar
+
+# Rust e Cargo
+target/
+
+# Database locali e dati temporanei dei test
+/data/
+/tmp/
