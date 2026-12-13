@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use entia_db_core as core;
 use rustler::types::tuple::{get_tuple, make_tuple};
@@ -35,8 +35,9 @@ struct Subscriber {
     unacked: u64,
 }
 
-struct DbState {
-    db: Option<core::Database>,
+/// Contabilità dei sottoscrittori, separata dal database: `demand` e `info`
+/// sulle sottoscrizioni non attendono i commit.
+struct SubState {
     subscribers: HashMap<u64, Subscriber>,
     /// Messaggi pronti, in ordine di revisione, da inviare dopo il rilascio
     /// del lock del database.
@@ -49,51 +50,57 @@ struct Outgoing {
     message: core::Message,
 }
 
-/// Accesso al database con consegna differita delle notifiche.
+type DbSlot = Option<core::Database>;
+
+/// Accesso esclusivo al database con consegna differita delle notifiche.
 ///
-/// Sotto il lock del database si fa solo la contabilità delle consegne. Alla
-/// fine della sessione, anche dopo un errore, si acquisisce il lock di
+/// Ordine dei lock, sempre lo stesso: database, sottoscrittori, consegna.
+/// Alla fine della sessione, anche dopo un errore, si acquisisce il lock di
 /// consegna prima di rilasciare quello del database: la sessione successiva
 /// può eseguire il proprio commit mentre questa codifica e invia, ma i suoi
 /// messaggi partono solo dopo, nell'ordine delle revisioni.
 struct Session<'e, 'r> {
     env: Env<'e>,
     resource: &'r DbResource,
-    guard: Option<MutexGuard<'r, DbState>>,
+    db: Option<RwLockWriteGuard<'r, DbSlot>>,
+    subs: Option<MutexGuard<'r, SubState>>,
 }
 
 impl<'e, 'r> Session<'e, 'r> {
-    fn new(env: Env<'e>, db: &'r DbResource) -> Self {
+    fn new(env: Env<'e>, resource: &'r DbResource) -> Self {
+        let mut db = resource.db.write().unwrap_or_else(|e| e.into_inner());
+        let mut subs = resource.subs();
+        resource.apply_pending_down(&mut db, &mut subs);
         Session {
             env,
-            resource: db,
-            guard: Some(db.lock()),
+            resource,
+            db: Some(db),
+            subs: Some(subs),
         }
     }
-}
 
-impl std::ops::Deref for Session<'_, '_> {
-    type Target = DbState;
-    fn deref(&self) -> &DbState {
-        self.guard.as_ref().expect("session is open")
-    }
-}
-
-impl std::ops::DerefMut for Session<'_, '_> {
-    fn deref_mut(&mut self) -> &mut DbState {
-        self.guard.as_mut().expect("session is open")
+    fn parts(&mut self) -> (&mut DbSlot, &mut SubState) {
+        (
+            &mut **self.db.as_mut().expect("session is open"),
+            &mut **self.subs.as_mut().expect("session is open"),
+        )
     }
 }
 
 impl Drop for Session<'_, '_> {
     fn drop(&mut self) {
-        let Some(mut guard) = self.guard.take() else { return };
-        let outbox = std::mem::take(&mut guard.outbox);
+        let outbox = match self.subs.as_mut() {
+            Some(subs) => std::mem::take(&mut subs.outbox),
+            None => return,
+        };
         if outbox.is_empty() {
+            self.subs.take();
+            self.db.take();
             return;
         }
         let order = self.resource.delivery.lock().unwrap_or_else(|e| e.into_inner());
-        drop(guard);
+        self.subs.take();
+        self.db.take();
         for out in outbox {
             let _ = self.env.send(&out.pid, encode_message(self.env, out.id, &out.message));
         }
@@ -102,7 +109,10 @@ impl Drop for Session<'_, '_> {
 }
 
 pub struct DbResource {
-    state: Mutex<DbState>,
+    /// Le azioni si propongono in parallelo sotto il lock di lettura; commit,
+    /// sottoscrizioni e comandi prendono quello di scrittura.
+    db: RwLock<DbSlot>,
+    subs: Mutex<SubState>,
     /// Serializza l'invio delle notifiche fuori dal lock del database.
     delivery: Mutex<()>,
     /// Istanza del core, letta senza lock da `prepare`.
@@ -115,26 +125,27 @@ pub struct DbResource {
 }
 
 impl DbResource {
-    /// Acquisisce il database e applica le rimozioni rimaste in sospeso.
-    fn lock(&self) -> MutexGuard<'_, DbState> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.apply_pending_down(&mut state);
-        state
+    fn read_db(&self) -> RwLockReadGuard<'_, DbSlot> {
+        self.db.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn apply_pending_down(&self, state: &mut DbState) {
+    fn subs(&self) -> MutexGuard<'_, SubState> {
+        self.subs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn apply_pending_down(&self, db: &mut DbSlot, subs: &mut SubState) {
         let monitors = std::mem::take(&mut *self.pending_down.lock().unwrap_or_else(|e| e.into_inner()));
         for monitor in monitors {
-            let ids: Vec<u64> = state
+            let ids: Vec<u64> = subs
                 .subscribers
                 .iter()
                 .filter(|(_, s)| s.monitor == Some(monitor))
                 .map(|(id, _)| *id)
                 .collect();
             for id in ids {
-                state.subscribers.remove(&id);
-                if let Some(db) = state.db.as_mut() {
-                    db.unsubscribe(id);
+                subs.subscribers.remove(&id);
+                if let Some(database) = db.as_mut() {
+                    database.unsubscribe(id);
                 }
             }
         }
@@ -146,14 +157,16 @@ impl Resource for DbResource {
     const IMPLEMENTS_DOWN: bool = true;
 
     /// Alla morte di un sottoscrittore rilascia le sue sottoscrizioni: subito
-    /// se il database è libero, altrimenti alla prossima acquisizione del lock.
+    /// se il database è libero, altrimenti alla prossima sessione di scrittura.
     fn down<'a>(&'a self, _env: Env<'a>, _pid: LocalPid, monitor: Monitor) {
         self.pending_down
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(monitor);
-        if let Ok(mut state) = self.state.try_lock() {
-            self.apply_pending_down(&mut state);
+        if let Ok(mut db) = self.db.try_write() {
+            if let Ok(mut subs) = self.subs.try_lock() {
+                self.apply_pending_down(&mut db, &mut subs);
+            }
         }
     }
 }
@@ -593,23 +606,29 @@ fn encode_message<'a>(env: Env<'a>, id: u64, message: &core::Message) -> Term<'a
 /// database ancora acquisito, così i messaggi seguono l'ordine dei commit.
 /// Contabilità delle consegne: aggiorna le finestre, chiude le sottoscrizioni
 /// in overflow e accoda i messaggi. L'invio avviene alla fine della sessione.
-fn deliver(env: Env, db: &ResourceArc<DbResource>, state: &mut DbState, notifications: Vec<core::Notification>) {
+fn deliver(
+    env: Env,
+    resource: &ResourceArc<DbResource>,
+    db: &mut DbSlot,
+    subs: &mut SubState,
+    notifications: Vec<core::Notification>,
+) {
     for n in notifications {
-        let Some(sub) = state.subscribers.get_mut(&n.subscription) else {
+        let Some(sub) = subs.subscribers.get_mut(&n.subscription) else {
             continue;
         };
         if sub.window.is_some_and(|max| sub.unacked >= max) {
             let (pid, monitor) = (sub.pid, sub.monitor);
-            state.outbox.push(Outgoing {
+            subs.outbox.push(Outgoing {
                 pid,
                 id: n.subscription,
                 message: core::Message::ResyncRequired,
             });
-            state.subscribers.remove(&n.subscription);
+            subs.subscribers.remove(&n.subscription);
             if let Some(m) = monitor {
-                db.demonitor(Some(env), &m);
+                resource.demonitor(Some(env), &m);
             }
-            if let Some(database) = state.db.as_mut() {
+            if let Some(database) = db.as_mut() {
                 database.unsubscribe(n.subscription);
             }
         } else {
@@ -617,7 +636,7 @@ fn deliver(env: Env, db: &ResourceArc<DbResource>, state: &mut DbState, notifica
                 sub.unacked += 1;
             }
             let pid = sub.pid;
-            state.outbox.push(Outgoing {
+            subs.outbox.push(Outgoing {
                 pid,
                 id: n.subscription,
                 message: n.message,
@@ -626,9 +645,20 @@ fn deliver(env: Env, db: &ResourceArc<DbResource>, state: &mut DbState, notifica
     }
 }
 
-fn advance(env: Env, db: &ResourceArc<DbResource>, state: &mut DbState) -> Res<()> {
-    let events = state.db.as_mut().ok_or_else(closed)?.advance()?;
-    deliver(env, db, state, events);
+fn advance(env: Env, resource: &ResourceArc<DbResource>, session: &mut Session) -> Res<()> {
+    let (db, subs) = session.parts();
+    let events = db.as_mut().ok_or_else(closed)?.advance()?;
+    deliver(env, resource, db, subs, events);
+    Ok(())
+}
+
+/// Esegue i timer dovuti, prendendo il lock di scrittura solo se serve.
+fn advance_if_due(env: Env, resource: &ResourceArc<DbResource>) -> Res<()> {
+    let due = resource.read_db().as_ref().ok_or_else(closed)?.needs_advance();
+    if due {
+        let mut session = Session::new(env, resource);
+        advance(env, resource, &mut session)?;
+    }
     Ok(())
 }
 
@@ -720,8 +750,8 @@ fn open<'a>(env: Env<'a>, path: String, opts: Term<'a>) -> Term<'a> {
             closed: AtomicBool::new(false),
             pending_down: Mutex::new(Vec::new()),
             delivery: Mutex::new(()),
-            state: Mutex::new(DbState {
-                db: Some(db),
+            db: RwLock::new(Some(db)),
+            subs: Mutex::new(SubState {
                 subscribers: HashMap::new(),
                 outbox: Vec::new(),
             }),
@@ -811,9 +841,9 @@ fn execute_db<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, action: Term<'a>, 
         return Ok((atoms::ok(), db.instance).encode(env));
     }
     if action.decode::<Atom>().is_ok_and(|a| a == atoms::info()) {
-        let mut state = Session::new(env, db);
-        advance(env, db, &mut state)?;
-        let database = state.db.as_ref().ok_or_else(closed)?;
+        advance_if_due(env, db)?;
+        let guard = db.read_db();
+        let database = guard.as_ref().ok_or_else(closed)?;
         let mut m = Term::map_new(env);
         m = m
             .map_put(
@@ -854,10 +884,11 @@ fn execute_db<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, action: Term<'a>, 
         let cmd = to_core(params, 0)?;
         let mut state = Session::new(env, db);
         advance(env, db, &mut state)?;
-        let database = state.db.as_mut().ok_or_else(closed)?;
+        let (slot, subs) = state.parts();
+        let database = slot.as_mut().ok_or_else(closed)?;
         let (reply, events) = database.command(&cmd)?;
         let rev = database.revision();
-        deliver(env, db, &mut state, events);
+        deliver(env, db, slot, subs, events);
         drop(state);
         return Ok((atoms::ok(), encode_reply(env, reply), rev).encode(env));
     }
@@ -885,10 +916,11 @@ fn execute_db<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, action: Term<'a>, 
             }
             let mut state = Session::new(env, db);
             advance(env, db, &mut state)?;
-            let database = state.db.as_mut().ok_or_else(closed)?;
+            let (slot, subs) = state.parts();
+            let database = slot.as_mut().ok_or_else(closed)?;
             let mut outcome = database.catalog_text(&text)?;
             let notifications = std::mem::take(&mut outcome.notifications);
-            deliver(env, db, &mut state, notifications);
+            deliver(env, db, slot, subs, notifications);
             drop(state);
             return Ok((atoms::ok(), atoms::ok(), outcome.revision).encode(env));
         }
@@ -906,29 +938,45 @@ fn execute_db<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, action: Term<'a>, 
     } else {
         None
     };
-    let mut state = Session::new(env, db);
-    advance(env, db, &mut state)?;
-    let database = state.db.as_mut().ok_or_else(closed)?;
-    let mut stored;
-    let plan = if let Some((name, mode)) = registered {
-        stored = database.registered(&name)?;
-        match mode.as_str() {
-            "validate" => Arc::make_mut(&mut stored).action.mode = core::ast::Mode::Validate,
-            "simulate" => Arc::make_mut(&mut stored).action.mode = core::ast::Mode::Simulate,
-            "execute" => {}
-            _ => return Err(arg_error("invalid action mode")),
+    advance_if_due(env, db)?;
+    let stored = match registered {
+        Some((name, mode)) => {
+            let mut stored = db.read_db().as_ref().ok_or_else(closed)?.registered(&name)?;
+            match mode.as_str() {
+                "validate" => Arc::make_mut(&mut stored).action.mode = core::ast::Mode::Validate,
+                "simulate" => Arc::make_mut(&mut stored).action.mode = core::ast::Mode::Simulate,
+                "execute" => {}
+                _ => return Err(arg_error("invalid action mode")),
+            }
+            Some(stored)
         }
-        stored.as_ref()
+        None => None,
+    };
+    let plan: &core::Plan = if let Some(stored) = &stored {
+        stored
     } else if let Some(r) = &resource {
         &r.plan
     } else {
         prepared.as_ref().unwrap()
     };
-    let mut outcome = database.run(plan, params, lease.as_ref().map(|(i, t)| (i, t.as_str())))?;
-    let wake = database.take_wakeup();
-    let notifications = std::mem::take(&mut outcome.notifications);
-    deliver(env, db, &mut state, notifications);
-    drop(state);
+    let lease = lease.as_ref().map(|(i, t)| (i, t.as_str()));
+    // Fase parallela: l'azione gira sotto il lock di lettura, insieme alle
+    // altre. Solo se ha effetti si prende il lock di scrittura per il commit.
+    let proposal = db.read_db().as_ref().ok_or_else(closed)?.propose(plan, params, lease)?;
+    let (outcome, wake) = match proposal {
+        core::db::Proposal::Done(outcome) => (outcome, false),
+        core::db::Proposal::Commit(pending) => {
+            let mut state = Session::new(env, db);
+            let (slot, subs) = state.parts();
+            let database = slot.as_mut().ok_or_else(closed)?;
+            let mut outcome = database.finish(plan, pending, lease)?;
+            let wake = database.take_wakeup();
+            let notifications = std::mem::take(&mut outcome.notifications);
+            deliver(env, db, slot, subs, notifications);
+            drop(state);
+            (outcome, wake)
+        }
+    };
     if wake {
         return Ok((
             atoms::ok(),
@@ -996,7 +1044,7 @@ fn execute_sub<'a>(env: Env<'a>, sub: &ResourceArc<SubResource>, action: Term<'a
         let n = params
             .decode::<u64>()
             .map_err(|_| arg_error("expected an acknowledgement count"))?;
-        let mut state = sub.db.lock();
+        let mut state = sub.db.subs();
         let s = state.subscribers.get_mut(&sub.id).ok_or_else(closed)?;
         if s.window.is_none() || n == 0 || n > s.unacked {
             return Err(arg_error("invalid acknowledgement count"));
@@ -1007,8 +1055,7 @@ fn execute_sub<'a>(env: Env<'a>, sub: &ResourceArc<SubResource>, action: Term<'a
     if op != atoms::info() {
         return Err(arg_error("subscription operations are :info"));
     }
-    let state = sub.db.lock();
-    let active = state.subscribers.contains_key(&sub.id);
+    let active = sub.db.subs().subscribers.contains_key(&sub.id);
     let mut m = Term::map_new(env);
     m = m.map_put(atoms::id().encode(env), sub.id.encode(env)).unwrap();
     m = m.map_put(atoms::closed().encode(env), (!active).encode(env)).unwrap();
@@ -1073,7 +1120,8 @@ fn subscribe<'a>(env: Env<'a>, db: ResourceArc<DbResource>, selector: Term<'a>, 
         let pid = env.pid();
         let mut state = Session::new(env, &db);
         advance(env, &db, &mut state)?;
-        let database = state.db.as_mut().ok_or_else(closed)?;
+        let (slot, subs) = state.parts();
+        let database = slot.as_mut().ok_or_else(closed)?;
         let (id, messages) = database.subscribe(spec, delivery, since)?;
         let registered = !matches!(
             messages.first(),
@@ -1084,7 +1132,7 @@ fn subscribe<'a>(env: Env<'a>, db: ResourceArc<DbResource>, selector: Term<'a>, 
         );
         if registered {
             let monitor = db.monitor(Some(env), &pid);
-            state.subscribers.insert(
+            subs.subscribers.insert(
                 id,
                 Subscriber {
                     pid,
@@ -1093,9 +1141,9 @@ fn subscribe<'a>(env: Env<'a>, db: ResourceArc<DbResource>, selector: Term<'a>, 
                     unacked: 0,
                 },
             );
-            deliver(env, &db, &mut state, messages);
+            deliver(env, &db, slot, subs, messages);
         } else {
-            state.outbox.push(Outgoing {
+            subs.outbox.push(Outgoing {
                 pid,
                 id,
                 message: core::Message::ResyncRequired,
@@ -1109,13 +1157,14 @@ fn subscribe<'a>(env: Env<'a>, db: ResourceArc<DbResource>, selector: Term<'a>, 
 
 #[rustler::nif(schedule = "DirtyIo")]
 fn unsubscribe(env: Env, sub: ResourceArc<SubResource>) -> Atom {
-    let mut state = sub.db.lock();
-    if let Some(s) = state.subscribers.remove(&sub.id) {
+    let mut state = Session::new(env, &sub.db);
+    let (slot, subs) = state.parts();
+    if let Some(s) = subs.subscribers.remove(&sub.id) {
         if let Some(m) = s.monitor {
             sub.db.demonitor(Some(env), &m);
         }
     }
-    if let Some(db) = state.db.as_mut() {
+    if let Some(db) = slot.as_mut() {
         db.unsubscribe(sub.id);
     }
     atoms::ok()
@@ -1123,21 +1172,22 @@ fn unsubscribe(env: Env, sub: ResourceArc<SubResource>) -> Atom {
 
 #[rustler::nif(schedule = "DirtyIo")]
 fn close<'a>(env: Env<'a>, db: ResourceArc<DbResource>) -> Term<'a> {
-    let mut state = db.lock();
-    if let Some(database) = state.db.as_mut() {
+    let mut state = Session::new(env, &db);
+    let (slot, subs) = state.parts();
+    if let Some(database) = slot.as_mut() {
         if let Err(e) = database.flush() {
             return encode_error(env, &e);
         }
     }
     db.closed.store(true, Ordering::Release);
-    for (_, s) in state.subscribers.drain() {
+    for (_, s) in subs.subscribers.drain() {
         if let Some(m) = s.monitor {
             db.demonitor(Some(env), &m);
         }
     }
     // Il drop chiude redb e rilascia il file. Riferimenti e binary già
     // consegnati restano leggibili perché non dipendono dall'istanza.
-    state.db = None;
+    *slot = None;
     atoms::ok().encode(env)
 }
 

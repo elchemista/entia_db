@@ -355,11 +355,7 @@ impl Database {
                     return Err(invalid("invalid mailbox destination"));
                 }
                 let direct = matches!(spec.selector.base(), Selector::Object(_));
-                let sub = Subscription {
-                    id: 0,
-                    spec,
-                    delivery: Delivery::Delta,
-                };
+                let sub = Subscription::new(0, spec, Delivery::Delta);
                 let mut seq = self.actors.sequence.max(self.revision);
                 let mut count = 0;
                 let bytes = name.len()

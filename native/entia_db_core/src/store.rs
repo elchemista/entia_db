@@ -35,7 +35,7 @@ pub struct Loaded {
     pub objects: Vec<(Identity, Record)>,
 }
 
-pub trait Storage: Send {
+pub trait Storage: Send + Sync {
     /// Carica lo stato confermato, inizializzando un database vuoto.
     fn load(&mut self) -> Result<Loaded>;
     /// Salva atomicamente la revisione e lo stato finale degli oggetti toccati.

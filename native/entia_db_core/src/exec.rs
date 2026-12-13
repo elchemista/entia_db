@@ -3,6 +3,7 @@
 //! Le istruzioni vedono le scritture precedenti del blocco. Le modifiche
 //! restano nella transazione fino al commit: un errore le scarta tutte.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -79,6 +80,9 @@ pub struct Tx<'a, S: ReadState> {
     receiver: Option<Param>,
     /// Durante una regola sostituisce i parametri dell'azione.
     bindings: Option<Params>,
+    /// Oggetti letti dallo stato confermato, con la versione vista (`None`
+    /// se assenti). Il commit ottimistico li confronta con lo stato corrente.
+    reads: RefCell<BTreeMap<Identity, Option<u64>>>,
     pub fired: Vec<Fired>,
     pub writes: BTreeMap<Identity, Option<Record>>,
     /// Identità cancellate nella transazione. Se l'oggetto viene ricreato,
@@ -100,6 +104,7 @@ impl<'a, S: ReadState> Tx<'a, S> {
             params,
             receiver: None,
             bindings: None,
+            reads: RefCell::new(BTreeMap::new()),
             fired: Vec::new(),
             writes: BTreeMap::new(),
             deleted: BTreeSet::new(),
@@ -147,8 +152,20 @@ impl<'a, S: ReadState> Tx<'a, S> {
     fn read(&self, identity: &Identity) -> Option<&Record> {
         match self.writes.get(identity) {
             Some(slot) => slot.as_ref(),
-            None => self.base.object(identity),
+            None => {
+                let record = self.base.object(identity);
+                let mut reads = self.reads.borrow_mut();
+                if !reads.contains_key(identity) {
+                    reads.insert(identity.clone(), record.map(|r| r.version));
+                }
+                record
+            }
         }
+    }
+
+    /// Insieme di lettura della transazione, per la validazione ottimistica.
+    pub fn take_reads(&mut self) -> Vec<(Identity, Option<u64>)> {
+        std::mem::take(self.reads.get_mut()).into_iter().collect()
     }
 
     fn read_existing(&self, identity: &Identity) -> Result<&Record> {

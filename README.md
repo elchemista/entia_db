@@ -26,7 +26,7 @@ and built-in access control are outside the current implementation.
 
 [Quick start](#quick-start) · [Actions](#actions-and-transactions) ·
 [Views](#groups-relations-and-views) · [Subscriptions](#subscriptions-and-replay) ·
-[Rules](#rules) · [Actors](#mailboxes-and-leases) · [Time](#time-dependent-fields-and-expiration) ·
+[Rules](#rules) · [Concurrency](#concurrency) · [Actors](#mailboxes-and-leases) · [Time](#time-dependent-fields-and-expiration) ·
 [Dictionaries](#service-dictionaries) ·
 [Storage](#persistence-and-memory) · [Limits](#errors-and-limits) · [Development](#development)
 
@@ -382,7 +382,9 @@ A live subscription captures the initial snapshot and registers for later
 commits under the same database lock. Notifications are encoded and sent after
 that lock is released, under a separate delivery lock, so a large fan-out does
 not block the next commit or concurrent reads, and every subscriber still
-receives revisions in order. The tables below show the raw messages before the
+receives revisions in order. Subscriptions with the same selector, projection,
+filter, and delivery mode share one computed payload per commit, and distinct
+views are computed in parallel. See [Concurrency](#concurrency). The tables below show the raw messages before the
 quick-start helper removes the subscription ID.
 
 | Message | Meaning |
@@ -720,6 +722,35 @@ Each action needs an example that resolves to it. Redefining a service
 increments its version and invalidates earlier requests. Define services again
 after opening a new instance and resolve fresh requests in that instance.
 Keep authorization in the application and execute only requests it resolved.
+
+## Concurrency
+
+Actions on one database run in parallel. Each action executes under a shared
+read lock against the committed state and records the objects it read with
+their versions. Read-only actions, `VALIDATE`, and `SIMULATE` finish there and
+never wait for each other. An action with effects then takes the exclusive
+lock: if none of the objects it read changed, and no rule, index, view, or
+policy was redefined meanwhile, its result commits as computed. Otherwise the
+engine executes it again on the current state while holding the lock. The
+outcome is always the same as running the actions one at a time, and no update
+is lost.
+
+| Stage | Runs in parallel? |
+| --- | --- |
+| Parsing and validation (`prepare`, EAL text) | Yes |
+| Executing actions and rules, read-only queries, `SIMULATE`, `VALIDATE` | Yes |
+| Computing deltas for many distinct views, projecting large snapshots | Yes, on a Rayon thread pool |
+| Identical subscriptions | Computed once per commit and shared |
+| Encoding and sending notifications | After the commit lock is released, in revision order |
+| Durable commit | No. One commit at a time per database |
+
+Measured on 18 cores with Elixir callers (best of five runs, noisy machine):
+EAL reads reach about 369,000 operations per second with 16 processes,
+compared with about 175,000 when every action ran under the exclusive lock.
+Write throughput is unchanged, because commits stay serialized. A commit
+watched by 2,000 identical `:binary` subscriptions on a 64 KiB field dropped
+from 5.3 s to 7 ms because the payload is compressed once. Separate database
+files are fully independent.
 
 ## Persistence and memory
 

@@ -10,6 +10,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use rayon::prelude::*;
+
 use crate::ast::{Action, Mode};
 use crate::decode;
 use crate::error::{Error, Phase, Result};
@@ -34,6 +36,14 @@ pub use rules::{MAX_CASCADE, MAX_FIRINGS, MAX_RULE_STATEMENTS};
 pub(crate) mod views;
 use catalog::{Definition, Edits, Slot};
 pub use command::Reply;
+
+/// Lavoro minimo (modifiche × gruppi di sottoscrizioni) oltre il quale i
+/// delta si calcolano in parallelo. Sotto questa soglia il costo di
+/// coordinamento supera il guadagno.
+pub const PARALLEL_MIN_WORK: usize = 64;
+
+/// Candidati oltre i quali uno snapshot si proietta in parallelo.
+pub const PARALLEL_MIN_ROWS: usize = 2048;
 
 fn fail(code: &'static str, message: impl Into<String>) -> Error {
     Error::new(code, Phase::Execute, message)
@@ -83,6 +93,28 @@ pub enum Output {
     },
 }
 
+/// Azione eseguita su una vista coerente, in attesa del commit.
+#[derive(Debug)]
+pub struct PendingCommit {
+    params: Params,
+    epoch: u64,
+    reads: Vec<(Identity, Option<u64>)>,
+    changes: Vec<Change>,
+    deleted: BTreeSet<Identity>,
+    mail: Vec<(Identity, String, crate::value::Fields, i64)>,
+    events: Vec<Event>,
+    output: PendingOutput,
+}
+
+/// Esito di [`Database::propose`].
+#[derive(Debug)]
+pub enum Proposal {
+    /// Nessun commit necessario: `VALIDATE`, `SIMULATE` o azione senza effetti.
+    Done(Outcome),
+    /// Modifiche da confermare con [`Database::finish`].
+    Commit(PendingCommit),
+}
+
 #[derive(Debug)]
 pub struct Outcome {
     pub output: Output,
@@ -110,6 +142,9 @@ pub struct Database {
     reserved: u64,
     persistence: persistence::Persistence,
     actions: BTreeMap<String, Arc<Plan>>,
+    /// Cresce a ogni modifica del catalogo (regole, indici, viste, schemi,
+    /// politiche): una proposta calcolata con un catalogo diverso si riesegue.
+    catalog_epoch: u64,
     by_type: HashMap<String, Watchers>,
     by_object: HashMap<Identity, Watchers>,
     by_group: HashMap<Group, Watchers>,
@@ -140,6 +175,7 @@ impl Database {
             reserved: loaded.revision,
             persistence: persistence::Persistence::default(),
             actions: BTreeMap::new(),
+            catalog_epoch: 0,
             by_type: HashMap::new(),
             by_object: HashMap::new(),
             by_group: HashMap::new(),
@@ -265,8 +301,38 @@ impl Database {
         plan: &Plan,
         params: Params,
         lease: Option<(&Identity, &str)>,
-        mut edits: Edits,
+        edits: Edits,
     ) -> Result<Outcome> {
+        match self.propose_with(plan, params, lease, &edits)? {
+            Proposal::Done(outcome) => Ok(outcome),
+            Proposal::Commit(pending) => self.finish_with(plan, pending, lease, edits),
+        }
+    }
+
+    /// Esegue un'azione sullo stato confermato senza modificarlo.
+    ///
+    /// Richiede solo `&self`: più azioni possono essere proposte in parallelo
+    /// sotto un lock di lettura. Il risultato è definitivo per `VALIDATE`,
+    /// `SIMULATE` e per le azioni senza effetti; altrimenti va confermato con
+    /// [`Database::finish`] sotto il lock di scrittura.
+    pub fn propose(&self, plan: &Plan, params: Params, lease: Option<(&Identity, &str)>) -> Result<Proposal> {
+        self.propose_with(plan, params, lease, &Edits::new())
+    }
+
+    /// Conferma una proposta. Se gli oggetti letti o il catalogo sono cambiati
+    /// dopo la proposta, riesegue l'azione sullo stato corrente: il risultato
+    /// equivale sempre a un'esecuzione seriale.
+    pub fn finish(&mut self, plan: &Plan, pending: PendingCommit, lease: Option<(&Identity, &str)>) -> Result<Outcome> {
+        self.finish_with(plan, pending, lease, Edits::new())
+    }
+
+    fn propose_with(
+        &self,
+        plan: &Plan,
+        params: Params,
+        lease: Option<(&Identity, &str)>,
+        edits: &Edits,
+    ) -> Result<Proposal> {
         if let Some((id, token)) = lease {
             self.actors.authorize(id, token)?;
         }
@@ -280,20 +346,21 @@ impl Database {
         let mode = plan.action.mode;
         self.check_params(plan, &params, mode != Mode::Validate)?;
         if mode == Mode::Validate {
-            return Ok(Outcome {
+            return Ok(Proposal::Done(Outcome {
                 output: Output::Validation {
                     params: plan.params.iter().map(|(k, v)| (k.clone(), *v)).collect(),
                 },
                 revision: self.revision,
                 committed: false,
                 notifications: Vec::new(),
-            });
+            }));
         }
         self.check_references(&params)?;
 
         let mut tx = Tx::new(&self.objects, &params);
         tx.run(&plan.action)?;
         self.react(&mut tx)?;
+        let reads = tx.take_reads();
         let Tx {
             writes,
             deleted,
@@ -323,19 +390,150 @@ impl Database {
                 });
             }
         }
-        for ch in &changes {
-            self.actors.guard(&ch.identity, lease)?;
-            if deleted.contains(&ch.identity) {
-                edits.retain(|slot, def| !matches!(slot,Slot::Message(id,_) if def.is_some() && id==&ch.identity));
-                self.actors.cleanup(&ch.identity, &mut edits);
-            } else {
-                self.actors.overrides(ch, &mut edits);
+
+        if mode == Mode::Simulate {
+            let mut edits = edits.clone();
+            self.build_edits(&changes, &deleted, mail, &mut edits, lease)?;
+            self.persistence.batch(&changes, &edits)?;
+            self.views.check(&changes)?;
+            self.behavior.check(&changes)?;
+            let committed = !edits.is_empty() || !changes.is_empty() || !events.is_empty();
+            let new_rev = self
+                .revision
+                .checked_add(u64::from(committed))
+                .ok_or_else(|| fail("overflow", "revision exhausted"))?;
+            for ch in &mut changes {
+                if let Some(after) = &mut ch.after {
+                    self.views.classify(&ch.identity, ch.before.as_ref(), after);
+                    after.version = new_rev;
+                }
+            }
+            let output = self.resolve_output(output, &changes, new_rev, true)?;
+            return Ok(Proposal::Done(Outcome {
+                output: Output::Simulation {
+                    result: Box::new(output),
+                    changes,
+                    events,
+                    fired,
+                },
+                revision: self.revision,
+                committed: false,
+                notifications: Vec::new(),
+            }));
+        }
+        if changes.is_empty() && events.is_empty() && mail.is_empty() && edits.is_empty() {
+            let output = self.resolve_output(output, &[], self.revision, false)?;
+            return Ok(Proposal::Done(Outcome {
+                output,
+                revision: self.revision,
+                committed: false,
+                notifications: Vec::new(),
+            }));
+        }
+        Ok(Proposal::Commit(PendingCommit {
+            params,
+            epoch: self.catalog_epoch,
+            reads,
+            changes,
+            deleted,
+            mail,
+            events,
+            output,
+        }))
+    }
+
+    /// La proposta è stata calcolata sullo stato attuale?
+    fn is_current(&self, pending: &PendingCommit) -> bool {
+        pending.epoch == self.catalog_epoch
+            && pending
+                .reads
+                .iter()
+                .all(|(id, version)| self.objects.get(id).map(|r| r.version) == *version)
+    }
+
+    fn finish_with(
+        &mut self,
+        plan: &Plan,
+        pending: PendingCommit,
+        lease: Option<(&Identity, &str)>,
+        mut edits: Edits,
+    ) -> Result<Outcome> {
+        let pending = if self.is_current(&pending) {
+            pending
+        } else {
+            // Conflitto: un altro commit ha cambiato ciò che l'azione ha letto.
+            // Sotto il lock di scrittura la nuova esecuzione non può fallire
+            // per lo stesso motivo.
+            match self.propose_with(plan, pending.params, lease, &edits)? {
+                Proposal::Done(outcome) => return Ok(outcome),
+                Proposal::Commit(pending) => pending,
+            }
+        };
+        let PendingCommit {
+            params,
+            mut changes,
+            deleted,
+            mail,
+            events,
+            output,
+            ..
+        } = pending;
+        // Lease e riferimenti possono essere cambiati dopo la proposta.
+        if let Some((id, token)) = lease {
+            self.actors.authorize(id, token)?;
+        }
+        self.check_references(&params)?;
+        let has_mail = !mail.is_empty();
+        self.build_edits(&changes, &deleted, mail, &mut edits, lease)?;
+        let committed = !edits.is_empty() || !changes.is_empty() || !events.is_empty();
+        let new_rev = self
+            .revision
+            .checked_add(u64::from(committed))
+            .ok_or_else(|| fail("overflow", "revision exhausted"))?;
+        for ch in &mut changes {
+            if let Some(after) = &mut ch.after {
+                self.views.classify(&ch.identity, ch.before.as_ref(), after);
+                after.version = new_rev;
             }
         }
-        let has_mail = !mail.is_empty();
+        let output = self.resolve_output(output, &changes, new_rev, false)?;
+        if !committed {
+            return Ok(Outcome {
+                output,
+                revision: self.revision,
+                committed: false,
+                notifications: Vec::new(),
+            });
+        }
+        let result = self.commit(changes, events, edits, output, false)?;
+        self.persistence.wake |= has_mail;
+        for id in deleted {
+            self.actors.release(&id);
+        }
+        Ok(result)
+    }
+
+    /// Lease, timer, messaggi da rimuovere o accodare per le modifiche.
+    fn build_edits(
+        &self,
+        changes: &[Change],
+        deleted: &BTreeSet<Identity>,
+        mail: Vec<(Identity, String, crate::value::Fields, i64)>,
+        edits: &mut Edits,
+        lease: Option<(&Identity, &str)>,
+    ) -> Result<()> {
+        for ch in changes {
+            self.actors.guard(&ch.identity, lease)?;
+            if deleted.contains(&ch.identity) {
+                edits.retain(|slot, def| !matches!(slot, Slot::Message(id, _) if def.is_some() && id == &ch.identity));
+                self.actors.cleanup(&ch.identity, edits);
+            } else {
+                self.actors.overrides(ch, edits);
+            }
+        }
         let now = actors::now();
         let mut seq = self.actors.sequence.max(self.revision);
-        for (slot, value) in &edits {
+        for (slot, value) in edits.iter() {
             if let (Slot::Message(_, n), Some(_)) = (slot, value) {
                 seq = seq.max(*n);
             }
@@ -357,54 +555,7 @@ impl Database {
                 }),
             );
         }
-        if mode == Mode::Simulate {
-            self.persistence.batch(&changes, &edits)?;
-            self.views.check(&changes)?;
-            self.behavior.check(&changes)?;
-        }
-        let committed = !edits.is_empty() || !changes.is_empty() || !events.is_empty();
-        let new_rev = self
-            .revision
-            .checked_add(u64::from(committed))
-            .ok_or_else(|| fail("overflow", "revision exhausted"))?;
-        for ch in &mut changes {
-            if let Some(after) = &mut ch.after {
-                self.views.classify(&ch.identity, ch.before.as_ref(), after);
-                after.version = new_rev;
-            }
-        }
-
-        let simulate = mode == Mode::Simulate;
-        let output = self.resolve_output(output, &changes, new_rev, simulate)?;
-
-        if simulate {
-            return Ok(Outcome {
-                output: Output::Simulation {
-                    result: Box::new(output),
-                    changes,
-                    events,
-                    fired,
-                },
-                revision: self.revision,
-                committed: false,
-                notifications: Vec::new(),
-            });
-        }
-        if !committed {
-            return Ok(Outcome {
-                output,
-                revision: self.revision,
-                committed: false,
-                notifications: Vec::new(),
-            });
-        }
-
-        let result = self.commit(changes, events, edits, output, false)?;
-        self.persistence.wake |= has_mail;
-        for id in deleted {
-            self.actors.release(&id);
-        }
-        Ok(result)
+        Ok(())
     }
 
     fn install(&mut self, slot: Slot, definition: Definition) {
@@ -451,6 +602,12 @@ impl Database {
             self.views.check(&changes)?;
         }
         self.persist(new_rev, &changes, &edits, virtual_time)?;
+        if edits
+            .keys()
+            .any(|slot| !matches!(slot, Slot::Message(..) | Slot::Temporal(..) | Slot::Expires(..)))
+        {
+            self.catalog_epoch += 1;
+        }
         let mut entry = LogEntry {
             revision: new_rev,
             changes,
@@ -645,20 +802,43 @@ impl Database {
         if !entry.events.is_empty() {
             candidates.extend(&self.event_subs);
         }
-        candidates
+        // Sottoscrizioni con la stessa specifica ricevono gli stessi delta:
+        // proiezioni, riferimenti ed ETF compresso si calcolano una volta.
+        let mut shared: HashMap<&str, usize> = HashMap::new();
+        let mut groups: Vec<&Subscription> = Vec::new();
+        let mut owner: Vec<(u64, usize)> = Vec::with_capacity(candidates.len());
+        for id in candidates {
+            let sub = &self.subs[&id];
+            let index = *shared.entry(sub.share_key.as_str()).or_insert_with(|| {
+                groups.push(sub);
+                groups.len() - 1
+            });
+            owner.push((id, index));
+        }
+        let instance = self.instance;
+        let work = entry.changes.len().max(1) * groups.len();
+        let computed: Vec<Vec<RowChange>> = if groups.len() > 1 && work >= PARALLEL_MIN_WORK {
+            groups.par_iter().map(|sub| sub.changes_for(instance, entry)).collect()
+        } else {
+            groups.iter().map(|sub| sub.changes_for(instance, entry)).collect()
+        };
+        owner
             .into_iter()
-            .filter_map(|id| {
-                let sub = &self.subs[&id];
-                let changes = sub.changes_for(self.instance, entry);
-                (!changes.is_empty()).then_some(Notification {
-                    subscription: id,
-                    message: Message::Delta {
-                        revision: entry.revision,
-                        changes,
-                    },
-                })
+            .filter(|(_, index)| !computed[*index].is_empty())
+            .map(|(id, index)| Notification {
+                subscription: id,
+                message: Message::Delta {
+                    revision: entry.revision,
+                    changes: computed[index].clone(),
+                },
             })
             .collect()
+    }
+
+    /// Serve un passo dei timer prima della prossima operazione? Controllo
+    /// economico, eseguibile sotto un lock di lettura.
+    pub fn needs_advance(&self) -> bool {
+        self.persistence.delay() == Some(0) || self.actors.due(actors::now())
     }
 
     // ---- Sottoscrizioni ----------------------------------------------
@@ -722,23 +902,26 @@ impl Database {
     }
 
     fn snapshot_rows(&self, sub: &Subscription) -> Vec<(Identity, Payload)> {
-        self.candidates(&sub.spec)
-            .into_iter()
-            .filter_map(|id| {
-                let record = self.objects.get(&id).or_else(|| self.views.rows.get(&id))?;
-                sub.visible(&id, record).then(|| {
-                    let payload = sub.payload(self.instance, self.revision, &id, record);
-                    (id, payload)
-                })
+        let row = |id: Identity| {
+            let record = self.objects.get(&id).or_else(|| self.views.rows.get(&id))?;
+            sub.visible(&id, record).then(|| {
+                let payload = sub.payload(self.instance, self.revision, &id, record);
+                (id, payload)
             })
-            .collect()
+        };
+        let candidates = self.candidates(&sub.spec);
+        if candidates.len() >= PARALLEL_MIN_ROWS {
+            candidates.into_par_iter().filter_map(row).collect()
+        } else {
+            candidates.into_iter().filter_map(row).collect()
+        }
     }
 
     pub fn snapshot(&self, mut spec: WatchSpec, delivery: Delivery) -> Result<Vec<(Identity, Payload)>> {
         spec.validate()?;
         spec.normalize();
         self.view_revision(&spec.selector)?;
-        Ok(self.snapshot_rows(&Subscription { id: 0, spec, delivery }))
+        Ok(self.snapshot_rows(&Subscription::new(0, spec, delivery)))
     }
 
     /// Registra una sottoscrizione e restituisce i primi messaggi da consegnare.
@@ -766,7 +949,7 @@ impl Database {
         }
         let created = self.view_revision(&spec.selector)?;
         let id = NEXT_SUBSCRIPTION.fetch_add(1, Ordering::Relaxed);
-        let sub = Subscription { id, spec, delivery };
+        let sub = Subscription::new(id, spec, delivery);
         let mut messages = Vec::new();
         match since {
             Some(cursor) => {

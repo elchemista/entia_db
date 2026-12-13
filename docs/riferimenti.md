@@ -49,8 +49,15 @@ acquisisce il lock del database. Alla morte di un sottoscrittore, il callback
 rimozione avviene alla successiva acquisizione: uno scheduler normale non
 attende mai un commit in corso.
 
-Il lock del database copre esecuzione, commit durevole e contabilità delle
-consegne (finestre di `max_pending`, chiusura in overflow). La codifica dei
+Le azioni si eseguono in parallelo sotto un lock di lettura: ognuna registra
+gli oggetti letti con la loro versione (`Database::propose`). Le azioni senza
+effetti, `VALIDATE` e `SIMULATE` terminano lì. Le altre prendono il lock di
+scrittura (`Database::finish`): se gli oggetti letti e il catalogo sono
+invariati la proposta si conferma, altrimenti l'azione si riesegue sullo
+stato corrente sotto il lock. Il risultato equivale sempre a un'esecuzione
+seriale. Il lock di scrittura copre il commit durevole e la contabilità delle
+consegne (finestre di `max_pending`, chiusura in overflow), tenuta in un
+`Mutex` separato perché `demand` non attenda i commit. La codifica dei
 termini e l'invio avvengono dopo il rilascio, sotto un secondo lock di
 consegna acquisito prima di rilasciare il primo. I messaggi restano in
 ordine di revisione e il commit successivo procede mentre il precedente

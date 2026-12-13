@@ -2,6 +2,24 @@
 
 ## In sviluppo
 
+- **Esecuzione parallela.** Le azioni su uno stesso database si eseguono in
+  parallelo sotto un `RwLock` di lettura, con controllo ottimistico:
+  `Database::propose` registra gli oggetti letti con la versione, e
+  `Database::finish` conferma oppure riesegue sotto il lock di scrittura se
+  oggetti letti o catalogo sono cambiati. Nessun aggiornamento perso, risultato
+  sempre equivalente a un'esecuzione seriale. Azioni di sola lettura,
+  `VALIDATE` e `SIMULATE` non prendono mai il lock di scrittura. Con 16
+  processi Elixir le letture EAL passano da circa 175.000 a 369.000 op/s; le
+  scritture restano seriali al commit.
+- **Listener paralleli e condivisi.** Le sottoscrizioni con la stessa
+  specifica e modalità ricevono un solo payload calcolato per commit; le
+  viste distinte si calcolano in parallelo con Rayon, e così le proiezioni
+  degli snapshot grandi. Un commit osservato da 2.000 sottoscrizioni `:binary`
+  identiche su un campo da 64 KiB passa da 5,3 s a 7 ms.
+- **API Rust.** `Storage` richiede `Send + Sync`; nuovi `Database::propose`,
+  `Database::finish`, `Database::needs_advance` e i tipi `Proposal` e
+  `PendingCommit`.
+
 - **Regole EAL.** `DEFINE RULE nome ON trigger [AS $alias] [WHERE filtro]
   DO … END` e `DROP RULE nome`, inviate con `EntiaDB.execute/3`. Trigger
   disponibili: `EVENT`, `CREATE`, `DELETE`, `CHANGE`, `WHEN` (fronte),

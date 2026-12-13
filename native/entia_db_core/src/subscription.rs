@@ -214,9 +214,22 @@ pub struct Subscription {
     pub id: u64,
     pub spec: WatchSpec,
     pub delivery: Delivery,
+    /// Chiave di condivisione: sottoscrizioni con la stessa specifica e la
+    /// stessa modalità ricevono delta identici, calcolati una sola volta.
+    pub(crate) share_key: String,
 }
 
 impl Subscription {
+    pub fn new(id: u64, spec: WatchSpec, delivery: Delivery) -> Subscription {
+        let share_key = format!("{delivery:?}|{spec:?}");
+        Subscription {
+            id,
+            spec,
+            delivery,
+            share_key,
+        }
+    }
+
     /// L'oggetto fa parte della vista?
     pub fn visible(&self, identity: &Identity, record: &Record) -> bool {
         if let Selector::Where { field, op, value, .. } = &self.spec.selector {

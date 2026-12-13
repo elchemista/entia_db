@@ -187,6 +187,13 @@ impl Actors {
     }
 }
 
+impl Actors {
+    /// C'è una scadenza o un campionamento dovuto all'istante `t`?
+    pub fn due(&self, t: i64) -> bool {
+        self.expiry.first().is_some_and(|(due, _)| *due <= t) || self.ticks.first().is_some_and(|(due, _, _)| *due <= t)
+    }
+}
+
 impl Clock {
     pub(super) fn sample(&self, t: i64) -> (Value, Option<i64>) {
         let n = t.saturating_sub(self.start).max(0) / self.step;
