@@ -1,0 +1,605 @@
+defmodule EntiaDB do
+  @moduledoc """
+  Database reattivo a oggetti. L'applicazione descrive un'azione e sceglie
+  cosa osservare; il motore Rust esegue l'intera transazione e restituisce
+  solo il risultato richiesto.
+
+      {:ok, db} = EntiaDB.open("data/atlas.redb")
+
+      {:ok, travel} =
+        EntiaDB.prepare(db, \"\"\"
+        ATOMIC
+            REQUIRE $ship IS fleet
+            REQUIRE $ship.fuel >= $cost
+            DECREASE $ship.fuel BY $cost
+            MOVE $ship FROM group sector($from) TO group sector($to)
+            RETURN $ship.fuel
+        END
+        \"\"\")
+
+      {:ok, 450, revision} =
+        EntiaDB.execute(db, travel, %{
+          ship: EntiaDB.object("fleet", "F6"),
+          cost: 50,
+          from: 12,
+          to: 13
+        })
+
+  Le azioni si possono inviare come testo EAL, come AST strutturato
+  (vedi `execute/3`) o come piano preparato con `prepare/2`.
+  """
+
+  alias EntiaDB.{Error, Native, Subscription}
+
+  @type db :: reference()
+  @type plan :: reference()
+  @type key :: integer() | String.t()
+  @type identity :: {:object, String.t(), key()}
+  @type action :: String.t() | atom() | tuple() | plan()
+  @type result :: term()
+  @type revision :: non_neg_integer()
+
+  @ast_version 1
+
+  @doc """
+  Apre o crea un database nel percorso indicato.
+
+  Opzioni:
+
+    * :persistence — modalità per tipo, ad esempio [session: :memory, fleet: {:buffered, 100}]
+    * `:history` — numero massimo di commit conservati nell'anello in RAM
+      dell'istanza (predefinito 256). Con `0` rimangono attive le notifiche
+      in diretta. `:log_retention` è un alias per compatibilità.
+    * `:temporal_interval` — intervallo minimo in millisecondi fra due
+      campionamenti in background dei campi temporali osservati (predefinito
+      100). Le operazioni esplicite leggono sempre il valore all'istante esatto.
+
+  La riapertura conserva lo stato durevole e azzera lo storico in RAM.
+  Le modalità memory e buffered invalidano i cursori al riavvio. La prima apertura di un file v1 lo aggiorna al formato v2 e
+  rimuove il vecchio registro di replay su disco.
+  """
+  @spec open(Path.t(), keyword()) :: {:ok, db()} | {:error, Error.t()}
+  def open(path, opts \\ []) do
+    {policies, opts} =
+      if is_map(opts),
+        do: Map.pop(opts, :persistence, []),
+        else: Keyword.pop(opts, :persistence, [])
+
+    with {:ok, db} <- path |> to_string() |> Native.open(opts) |> wrap() do
+      config = if policies == [], do: :ok, else: command(db, {:policies, policies})
+
+      case config do
+        success when success == :ok or elem(success, 0) == :ok ->
+          EntiaDB.Runtime.wake(db)
+          {:ok, db}
+
+        error ->
+          Native.close(db)
+          error
+      end
+    end
+  end
+
+  @doc """
+  Chiude l'istanza: termina le sottoscrizioni e invalida i piani.
+  I riferimenti già consegnati restano leggibili.
+  """
+  @spec close(db()) :: :ok | {:error, Error.t()}
+  def close(db) do
+    EntiaDB.Service.forget(db)
+
+    case Native.close(db) do
+      :ok -> EntiaDB.Runtime.close(db)
+      error -> wrap(error)
+    end
+  end
+
+  @doc """
+  Restituisce identità, revisione, numero di oggetti e sottoscrizioni.
+  `history_capacity` e `history_count` indicano capacità e occupazione in commit.
+  `log_start` è la prima revisione disponibile, oppure `revision + 1` ad anello
+  vuoto. Il più vecchio cursore valido per `since` è `log_start - 1`.
+  """
+  @spec info(db()) :: {:ok, map()} | {:error, Error.t()}
+  def info(db), do: db |> Native.execute(:info, nil) |> wrap()
+
+  @doc "Costruisce un'identità da passare come parametro."
+  @spec object(String.t() | atom(), key()) :: identity()
+  def object(type, id), do: {:object, to_string(type), id}
+
+  @doc """
+  Verifica un'azione una volta e restituisce un piano riutilizzabile
+  nella stessa istanza.
+  """
+  @spec prepare(db(), String.t() | tuple()) :: {:ok, plan()} | {:error, Error.t()}
+  def prepare(db, action), do: db |> Native.prepare(normalize(action)) |> wrap()
+
+  @doc """
+  Esegue un'azione in modo atomico e restituisce `{:ok, result, revision}`.
+
+  `action` può essere:
+
+    * testo EAL, per esempio `"SET $ship.status TO \\"idle\\""`;
+    * un AST strutturato, per esempio
+      `{:atomic, [{:decrease, {:field, {:param, "ship"}, "fuel"}, {:param, "cost"}}]}`
+      (la busta `{:eal, 1, ...}` viene aggiunta se assente);
+    * un piano restituito da `prepare/2`.
+
+  `params` è una mappa o una keyword list. I valori sono scalari (`nil`,
+  booleani, numeri, stringhe), identità costruite con `object/2` oppure
+  riferimenti `EntiaDB.Ref`.
+
+  `revision` è la revisione del commit, o quella corrente se l'azione non
+  ha modificato nulla. Con `VALIDATE` e `SIMULATE` non avviene alcun commit.
+  """
+  @spec execute(db(), action(), map() | keyword()) ::
+          {:ok, result(), revision()} | {:error, Error.t()}
+  def execute(db, action, params \\ %{}) do
+    case action do
+      <<"DEFINE ACTION ", rest::binary>> when params == %{} or params == [] ->
+        case String.split(rest, ~r/\s+AS\s+/i, parts: 2) do
+          [name, source] ->
+            define_action(db, String.trim(name), source)
+
+          _ ->
+            {:error,
+             %Error{
+               code: :syntax_error,
+               phase: :parse,
+               message: "expected DEFINE ACTION name AS action"
+             }}
+        end
+
+      _ ->
+        run_action(db, action, params)
+    end
+  end
+
+  defp run_action(db, action, params) do
+    {db, action} =
+      case db do
+        %EntiaDB.Lease{db: database, object: obj, token: token} ->
+          {database, {:leased, obj, token, normalize(action)}}
+
+        _ ->
+          {db, normalize(action)}
+      end
+
+    case Native.execute(db, action, params) do
+      {:ok, result, revision, :wake} ->
+        EntiaDB.Runtime.wake(db)
+        {:ok, result, revision}
+
+      {:ok, result, revision} ->
+        {:ok, result, revision}
+
+      other ->
+        wrap(other)
+    end
+  end
+
+  @doc """
+  Legge un oggetto. Con `ref: true` restituisce un `EntiaDB.Ref`, altrimenti
+  la mappa dei campi. fields: limita la proiezione. delivery: :binary restituisce ETF.
+  """
+  @spec get(db(), identity(), keyword()) ::
+          {:ok, map() | reference() | binary()} | {:error, Error.t()}
+  def get(db, {:object, type, id}, opts \\ []) do
+    if opts[:delivery] == :binary do
+      with {:ok, rows, _} <-
+             snapshot(db, object(type, id), Keyword.take(opts, [:delivery, :fields])) do
+        case rows do
+          [{_, data}] ->
+            {:ok, data}
+
+          [] ->
+            {:error, %Error{code: :not_found, phase: :execute, message: "object does not exist"}}
+        end
+      end
+    else
+      get_object(db, type, id, opts)
+    end
+  end
+
+  defp get_object(db, type, id, opts) do
+    get_opts =
+      %{ref: Keyword.get(opts, :ref, opts[:delivery] == :reference)}
+      |> then(fn o ->
+        case Keyword.fetch(opts, :fields) do
+          {:ok, fields} -> Map.put(o, :fields, Enum.map(fields, &to_string/1))
+          :error -> o
+        end
+      end)
+
+    case execute(db, {:get, {:object, to_string(type), {:lit, id}}, get_opts}) do
+      {:ok, result, _revision} -> {:ok, result}
+      error -> error
+    end
+  end
+
+  @doc """
+  Apre una sottoscrizione e consegna i messaggi al processo chiamante.
+
+  `selector` è un testo `WATCH` oppure un selettore strutturato:
+  `{:object, tipo, id}`, `{:group, nome, chiave}`,
+  `{:group, nome, chiave, tipo}` o `{:events, nome | nil}`.
+
+  Opzioni:
+
+    * `:fields` — campi da consegnare (solo selettore strutturato);
+    * :where — {campo, valore} oppure {operatore, campo, valore} con eq, ne, lt, le, gt o ge
+    * `:on` — sottoinsieme di `[:enter, :change, :exit]` (solo strutturato);
+    * :delivery — :delta (predefinito), :reference, :binary (ETF) o :materialized
+    * :max_pending — finestra di messaggi inclusi gli snapshot, confermati con demand/2
+    * :cache — :ets mantiene la proiezione per EntiaDB.Cache.get/2
+    * `:since` — invia i delta successivi alla revisione indicata, poi
+      continua in diretta. Se mancano revisioni nell'anello o il cursore
+      è nel futuro arriva `{:resync_required, id}`. In tal caso la
+      sottoscrizione è inattiva e si riparte senza `since`.
+
+  La sottoscrizione termina con `unsubscribe/1`, `close/1` o alla morte del
+  processo sottoscrittore.
+  """
+  @spec subscribe(db(), String.t() | tuple(), keyword()) ::
+          {:ok, Subscription.t()} | {:error, Error.t()}
+  def subscribe(db, selector, opts \\ []) do
+    opts =
+      Enum.map(opts, fn
+        {:fields, fields} -> {:fields, Enum.map(fields, &to_string/1)}
+        {:where, {field, value}} -> {:where, {to_string(field), value}}
+        other -> other
+      end)
+
+    case Keyword.pop(opts, :cache) do
+      {:ets, opts} ->
+        EntiaDB.Cache.start(db, selector, opts)
+
+      {nil, opts} ->
+        subscribe_direct(db, selector, opts)
+
+      _ ->
+        {:error, %Error{code: :invalid_param, phase: :subscribe, message: "expected cache: :ets"}}
+    end
+  end
+
+  defp subscribe_direct(db, target, opts) do
+    with {:ok, selector} <- checked_selector(target) do
+      case Native.subscribe(db, selector, opts) do
+        {:ok, {id, resource}} ->
+          EntiaDB.Runtime.wake(db)
+          {:ok, %Subscription{id: id, resource: resource}}
+
+        other ->
+          wrap(other)
+      end
+    end
+  end
+
+  @doc """
+  Definisce un servizio per gli attori, per esempio `:atlas`.
+
+  Ogni azione unisce il testo EAL, le frasi riconosciute, gli slot, i
+  parametri forniti dal servizio e gli esempi. La stessa definizione produce
+  il dizionario dell'attore e il piano preparato. Restituisce la versione del
+  servizio, che cresce a ogni ridefinizione. Vedi `EntiaDB.Service`.
+  """
+  @spec define_service(db(), atom() | String.t(), [map() | keyword()]) ::
+          {:ok, pos_integer()} | {:error, Error.t()}
+  defdelegate define_service(db, name, actions), to: EntiaDB.Service, as: :define
+
+  @doc """
+  Restituisce in una sola chiamata il dizionario completo di un servizio:
+
+      %{
+        action_ids: ["atlas.move_fleet", "atlas.refuel_fleet"],
+        keywords: ["SEND", "FLEET", "TO", "REFUEL", "WITH"],
+        slots: ["id", "amount"],
+        examples: ["SEND FLEET TO 13", "REFUEL FLEET WITH 500"]
+      }
+
+  Il dizionario resta valido fino alla prossima ridefinizione del servizio.
+  """
+  @spec dictionary(db(), atom() | String.t()) ::
+          {:ok, EntiaDB.Service.dictionary()} | {:error, Error.t()}
+  defdelegate dictionary(db, name), to: EntiaDB.Service
+
+  @doc "Interrompe le consegne e rilascia il cursore."
+  @spec unsubscribe(Subscription.t()) :: :ok
+  def unsubscribe(%Subscription{cache: pid}) when is_pid(pid), do: EntiaDB.Cache.stop(pid)
+  def unsubscribe(%Subscription{resource: resource}), do: Native.unsubscribe(resource)
+
+  @doc "Crea un indice secondario persistente. Con unique: true controlla anche i batch."
+  def index(db, type, field, opts \\ []),
+    do: command(db, {:index, type, field, Keyword.get(opts, :unique, false)})
+
+  @doc "Cerca le identità indicizzate per valore."
+  def lookup(db, type, field, value), do: read(db, {:lookup, type, field, value})
+
+  @doc "Definisce un gruppo dinamico, per esempio type: :fleet, where: {:lt, :health, 30}."
+  def group(db, name, opts) do
+    with {:ok, cmd} <-
+           checked(fn ->
+             {op, field, value} =
+               case Keyword.fetch!(opts, :where) do
+                 {field, v} -> {:eq, field, v}
+                 {_op, _field, _value} = predicate -> predicate
+               end
+
+             {:dynamic, name, Keyword.fetch!(opts, :type), op, field, value}
+           end) do
+      command(db, cmd)
+    end
+  end
+
+  @doc "Identità di un gruppo, in ordine di tipo e chiave."
+  def members(db, group) do
+    with {:ok, selector} <- checked_selector(group),
+         do: read(db, {:members, selector})
+  end
+
+  def join(db, target, group), do: membership(db, :join, target, group)
+  def leave(db, target, group), do: membership(db, :leave, target, group)
+
+  defp membership(db, op, target, group) do
+    with {:ok, {name, key}} <-
+           checked(fn ->
+             {:group, name, key} = selector(group)
+             {name, key}
+           end) do
+      execute(db, {op, {:param, "obj"}, {:group, name, {:lit, key}}}, %{obj: target})
+    end
+  end
+
+  @doc "Crea un arco tipizzato e il suo indice inverso."
+  def link(db, source, kind, target), do: relation(db, :link, source, kind, target)
+  def unlink(db, source, kind, target), do: relation(db, :unlink, source, kind, target)
+
+  defp relation(db, op, source, kind, target) do
+    execute(db, {op, {:param, "src"}, kind, {:param, "dst"}}, %{src: source, dst: target})
+  end
+
+  def related(db, source, kind), do: members(db, {:relation, source, kind, :outgoing})
+  def incoming(db, target, kind), do: members(db, {:relation, target, kind, :incoming})
+
+  @doc "Osserva gli oggetti collegati con incoming: :owned_by o outgoing: :owns."
+  def subscribe_relations(db, target, opts) do
+    with {:ok, {kind, direction, opts}} <-
+           checked(fn ->
+             direction = if Keyword.has_key?(opts, :incoming), do: :incoming, else: :outgoing
+             {kind, opts} = Keyword.pop!(opts, direction)
+             {kind, direction, opts}
+           end) do
+      subscribe(db, {:relation, target, kind, direction}, opts)
+    end
+  end
+
+  @doc "Registra un aggregato con group:, una fra sum/count/min/max/avg e group_by: opzionale."
+  def aggregate(db, name, opts) do
+    with {:ok, cmd} <-
+           checked(fn ->
+             [{op, field}] = Keyword.take(opts, [:sum, :count, :min, :max, :avg])
+
+             {:aggregate, name, selector(Keyword.fetch!(opts, :group)), op, field,
+              opts[:group_by]}
+           end) do
+      command(db, cmd)
+    end
+  end
+
+  @doc "Restituisce il valore corrente o una mappa chiave-valore per group_by."
+  def aggregate_value(db, name) do
+    with {:ok, rows, _} <- snapshot(db, {:aggregate, name}) do
+      case rows do
+        [{{:aggregate, _}, %{"value" => v}}] -> {:ok, v}
+        _ -> {:ok, Map.new(rows, fn {_, %{"key" => k, "value" => v}} -> {k, v} end)}
+      end
+    end
+  end
+
+  @doc "Legge una proiezione consistente e la revisione con cui proseguire usando since:."
+  def snapshot(db, target, opts \\ []) do
+    with {:ok, cmd} <-
+           checked(fn ->
+             {delivery, opts} = Keyword.pop(opts, :delivery, :materialized)
+             {:snapshot, selector(target), Map.new(opts), delivery}
+           end) do
+      command(db, cmd)
+    end
+  end
+
+  @doc "Legge lo stato alla revisione indicata, entro il limite dello storico in RAM."
+  def at(db, target, revision), do: read(db, {:at, target, revision})
+
+  @doc "Area circolare inclusiva. Per default vengono utilizzati i campi x e y."
+  def subscribe_region(db, opts) do
+    {region, opts} = Keyword.split(opts, [:type, :center, :radius, :coordinates])
+    subscribe(db, {:region, region}, opts)
+  end
+
+  @doc "Campo lineare a passi interi. start_at è un istante Unix in millisecondi."
+  def temporal(db, target, field, opts) do
+    with {:ok, cmd} <-
+           checked(fn ->
+             ms =
+               case Keyword.get(opts, :unit, :second) do
+                 :millisecond -> 1
+                 :second -> 1000
+                 :minute -> 60_000
+                 :hour -> 3_600_000
+                 n when is_integer(n) -> n
+               end
+
+             {:temporal, target, field, Keyword.fetch!(opts, :initial),
+              Keyword.fetch!(opts, :rate), ms, opts[:min], opts[:max], opts[:start_at]}
+           end) do
+      timed(db, cmd)
+    end
+  end
+
+  @doc "Imposta la durata in millisecondi. nil annulla la scadenza."
+  def ttl(db, target, ms), do: timed(db, {:ttl, target, ms})
+
+  @doc """
+  Accoda un comando a un oggetto oppure ai membri attuali di un selettore.
+  La consegna è indipendente per destinatario. Per un selettore restituisce
+  il numero di destinatari. after: ed every: sono durate in millisecondi,
+  at: è un istante Unix in ms. La ricorrenza parte dalla conferma precedente.
+  Per terminarla confermare con repeat: false.
+  """
+  def send(db, target, name, payload \\ %{}, opts \\ []) do
+    with {:ok, cmd} <-
+           checked(fn ->
+             due =
+               case Keyword.fetch(opts, :after) do
+                 {:ok, ms} when is_integer(ms) -> System.system_time(:millisecond) + ms
+                 :error -> opts[:at]
+               end
+
+             filter = opts |> Keyword.take([:where]) |> Map.new()
+             {:send, selector(target), name, Map.new(payload), due, opts[:every], filter}
+           end) do
+      timed(db, cmd)
+    end
+  end
+
+  @doc "Acquisisce una lease e consegna al processo un comando per volta. Durata predefinita 30 s."
+  def claim(db, target, pid \\ self(), opts \\ []) do
+    {owner, options} = if is_list(pid), do: {self(), pid}, else: {pid, opts}
+    EntiaDB.Runtime.claim(db, target, owner, Keyword.get(options, :ttl, 30_000))
+  end
+
+  def renew(%EntiaDB.Lease{} = lease, ms \\ 30_000), do: EntiaDB.Runtime.renew(lease, ms)
+  def release(%EntiaDB.Lease{} = lease), do: EntiaDB.Runtime.release(lease)
+
+  @doc "Dichiara i campi obbligatori e il tipo di ciascuno. I campi aggiuntivi restano liberi."
+  def define_object(db, type, fields), do: command(db, {:schema, type, Map.new(fields)})
+
+  @doc "Registra una reazione sincrona su una variazione del campo. Il piano riceve $self."
+  def when_changed(db, name, opts) do
+    with {:ok, cmd} <-
+           checked(fn ->
+             {op, field, rhs} = Keyword.fetch!(opts, :where)
+
+             {:reaction, Keyword.fetch!(opts, :type), name, op, field, rhs,
+              Keyword.fetch!(opts, :do)}
+           end) do
+      command(db, cmd)
+    end
+  end
+
+  @doc "Associa un piano EAL al tipo e al comando. I parametri sono $self e i campi del messaggio."
+  def on_message(db, type, name, eal), do: command(db, {:handler, type, name, eal})
+
+  @doc "Esegue il gestore registrato e conferma il messaggio nello stesso commit."
+  def handle(%EntiaDB.Message{lease: lease, id: id}, opts \\ []) do
+    with {:ok, _, _} = result <-
+           command(
+             lease.db,
+             {:ack, lease.object, lease.token, id, nil, Keyword.get(opts, :repeat, true)}
+           ) do
+      EntiaDB.Runtime.acked(lease, id)
+      result
+    end
+  end
+
+  @doc "Applica la patch e rimuove il messaggio in un unico commit durevole."
+  def ack(%EntiaDB.Message{lease: lease, id: id}, opts \\ []) do
+    with {:ok, _, _} = result <-
+           command(
+             lease.db,
+             {:ack, lease.object, lease.token, id, Map.new(Keyword.get(opts, :update, %{})),
+              Keyword.get(opts, :repeat, true)}
+           ) do
+      EntiaDB.Runtime.acked(lease, id)
+      result
+    end
+  end
+
+  @doc "Conferma i messaggi elaborati su una sottoscrizione con max_pending."
+  def demand(%Subscription{resource: resource}, count \\ 1),
+    do: Native.execute(resource, :demand, count) |> wrap()
+
+  @doc false
+  def command(db, cmd) do
+    case Native.execute(db, :command, cmd) do
+      {:ok, _, _} = ok -> ok
+      other -> wrap(other)
+    end
+  end
+
+  defp read(db, cmd) do
+    with {:ok, result, _} <- command(db, cmd), do: {:ok, result}
+  end
+
+  defp timed(db, cmd) do
+    with {:ok, _, _} = ok <- command(db, cmd) do
+      EntiaDB.Runtime.wake(db)
+      ok
+    end
+  end
+
+  defp selector({:intersection, groups}), do: {:intersection, Enum.map(groups, &selector/1)}
+  defp selector({:relation, target, kind}), do: {:relation, target, kind, :outgoing}
+
+  defp selector({:region, opts}) do
+    {x, y} = Keyword.fetch!(opts, :center)
+    {xf, yf} = Keyword.get(opts, :coordinates, {:x, :y})
+    {:region, Keyword.fetch!(opts, :type), x, y, Keyword.fetch!(opts, :radius), xf, yf}
+  end
+
+  defp selector({tag, _} = sel) when tag in [:events, :aggregate, :dynamic, :group, :type],
+    do: sel
+
+  defp selector({name, key}), do: {:group, name, key}
+  defp selector(name) when is_atom(name), do: {:dynamic, name}
+  defp selector(other), do: other
+
+  @doc "Configura :memory, :durable o {:buffered, millisecondi} prima del primo oggetto del tipo."
+  def persistence(db, type, mode), do: command(db, {:policies, [{type, mode}]})
+
+  @doc "Rende durevoli le scritture buffered ancora in attesa."
+  def flush(db), do: command(db, {:flush})
+
+  @doc "Valida una definizione EAL e ne conserva il sorgente. Il piano si ricostruisce alla riapertura."
+  def define_action(db, name, eal), do: command(db, {:define, name, eal})
+
+  def actions(db), do: read(db, {:actions})
+
+  defp normalize(<<"EXECUTE ", name::binary>>), do: {:registered, String.trim(name), :execute}
+
+  defp normalize(<<"SIMULATE EXECUTE ", name::binary>>),
+    do: {:registered, String.trim(name), :simulate}
+
+  defp normalize(<<"VALIDATE EXECUTE ", name::binary>>),
+    do: {:registered, String.trim(name), :validate}
+
+  defp normalize(action) when is_atom(action), do: {:registered, action, :execute}
+  defp normalize(action) when is_binary(action) or is_reference(action), do: action
+  defp normalize({:eal, _version, _body} = ast), do: ast
+  defp normalize(ast) when is_tuple(ast), do: {:eal, @ast_version, ast}
+  defp normalize(other), do: other
+
+  # Errori di forma negli argomenti dell'API: restituiti come errore, non
+  # sollevati. Racchiude solo la preparazione degli argomenti, mai la NIF.
+  defp checked(fun, code \\ :invalid_param, message \\ nil) do
+    {:ok, fun.()}
+  rescue
+    e in [
+      ArgumentError,
+      KeyError,
+      MatchError,
+      FunctionClauseError,
+      CaseClauseError,
+      Protocol.UndefinedError
+    ] ->
+      phase = if code == :invalid_selector, do: :subscribe, else: :validate
+      {:error, %Error{code: code, phase: phase, message: message || Exception.message(e)}}
+  end
+
+  defp checked_selector(target) do
+    checked(fn -> selector(target) end, :invalid_selector, "invalid selector #{inspect(target)}")
+  end
+
+  defp wrap({:ok, value}), do: {:ok, value}
+  defp wrap({:error, details}) when is_tuple(details), do: {:error, Error.from_native(details)}
+end

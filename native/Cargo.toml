@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["entia_db_core", "entia_db_nif"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.1"
+rust-version = "1.91"
+
+[profile.release]
+debug = false

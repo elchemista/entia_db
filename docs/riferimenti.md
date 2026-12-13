@@ -24,12 +24,52 @@ Le API pubbliche possono avere argomenti opzionali senza moltiplicare le NIF.
 Il [linguaggio](azioni.md) e l'esecutore appartengono al core Rust. Solo
 l'adattatore conosce le risorse Rustler e i termini BEAM.
 
+### Stato della prima versione
+
+L'adattatore [`entia_db_nif`](../native/entia_db_nif/src/lib.rs) espone le sei
+operazioni con queste forme.
+
+| Bersaglio di `execute` | Azione | Risposta |
+| --- | --- | --- |
+| Database | Testo, AST o piano, con parametri in mappa o keyword list | `{:ok, risultato, revisione}` |
+| Database | `:info` | Identità persistente, istanza, revisione, `history_capacity`, `history_count`, `log_start`, oggetti e sottoscrizioni |
+| Database | `:instance` | Identità dell'istanza aperta, letta senza attendere il lock |
+| Piano preparato | `:info` | Parametri richiesti con il loro uso e modalità del piano |
+| `ObjectRef` | `:fetch`, `:fields`, `:info` | Campo, mappa della proiezione oppure identità, revisione, versione e proiezione |
+| Sottoscrizione | `:info` | ID e stato |
+
+Gli errori arrivano come `{:error, {codice, fase, messaggio, posizione, percorso}}`.
+`EntiaDB` li trasforma in `%EntiaDB.Error{}`. `execute` e `subscribe` girano
+sugli scheduler dirty I/O, perché il commit attende la sincronizzazione su
+disco. Per questo anche la lettura di un riferimento passa da uno scheduler
+dirty. Una NIF dedicata alle letture resta da valutare con i benchmark.
+`unsubscribe` e `close` girano anch'essi su scheduler dirty. `prepare` non
+acquisisce il lock del database. Alla morte di un sottoscrittore, il callback
+`down` rimuove la sottoscrizione solo se il lock è libero. Altrimenti la
+rimozione avviene alla successiva acquisizione: uno scheduler normale non
+attende mai un commit in corso.
+
+Il lock del database copre esecuzione, commit durevole e contabilità delle
+consegne (finestre di `max_pending`, chiusura in overflow). La codifica dei
+termini e l'invio avvengono dopo il rilascio, sotto un secondo lock di
+consegna acquisito prima di rilasciare il primo. I messaggi restano in
+ordine di revisione e il commit successivo procede mentre il precedente
+consegna. Con 2.000 sottoscrizioni `:materialized` su un campo da 64 KB, un
+`execute` impiega circa 46 ms per la consegna, mentre un `info` concorrente
+risponde in 24 µs di mediana, con un massimo di 5 ms dovuto al commit. Il
+commit durevole resta serializzato sotto il lock: letture senza attesa del
+commit richiederebbero viste MVCC.
+
+Non ancora presenti: modalità `:binary`, crediti di consegna e limiti di
+memoria per osservatore, cache ETS e la misura della memoria nativa liberata
+dopo l'ultimo riferimento.
+
 ## Due modi di indicare F6
 
 | Parametro | Lettura | Modifica |
 | --- | --- | --- |
 | Identità logica `fleet("F6")` | Legge la versione corrente nella transazione. | Applica l'azione alla versione corrente, con eventuali precondizioni esplicite. |
-| `ObjectRef` restituito alla revisione R | Legge uno snapshot immutabile della proiezione richiesta. | Usa l'identità come destinazione e controlla automaticamente la versione attesa dell'oggetto. |
+| `ObjectRef` restituito alla revisione R | Letto direttamente, restituisce lo snapshot immutabile. Passato a un'azione, ne afferma la versione: se l'oggetto è cambiato, l'azione fallisce con `revision_conflict`. | Usa l'identità come destinazione e controlla automaticamente la versione attesa dell'oggetto. |
 
 Se Atlas conosce già l'ID e vuole consumare carburante in base al saldo
 corrente, può passarlo direttamente all'azione. Acquisire prima uno snapshot
@@ -49,8 +89,14 @@ restituisce 400. Una scrittura basata sul riferimento 42 fallisce con
 `revision_conflict`. Anche cancellazione e ricreazione dello stesso ID
 devono invalidare le vecchie precondizioni.
 
+Un riferimento indica quindi sempre lo stesso stato, letto direttamente o
+attraverso EAL. Per leggere lo stato corrente si passa l'identità, per esempio
+con `EntiaDB.Ref.identity/1`. Una distinzione esplicita fra `ObjectRef`
+(identità con versione attesa) e `SnapshotRef` (vista a una revisione) resta
+da valutare.
+
 Nella transazione il motore verifica l'istanza e le versioni rispetto allo
-stato iniziale prima di scrivere. Più istruzioni sulla stessa flotta vedono
+stato iniziale prima di eseguire. Più istruzioni sulla stessa flotta vedono
 le modifiche precedenti del blocco. Due versioni incompatibili dello stesso
 oggetto nella stessa richiesta causano un conflitto. L'uso di un riferimento
 come parametro non conferisce permessi di scrittura.
@@ -95,7 +141,13 @@ indipendentemente da quello su disco.
 ## Sottoscrizioni
 
 Il protocollo conserva gli stessi messaggi `snapshot`, `delta` e
-`resync_required` in tutte le modalità. La scelta di `delivery` riguarda
+`resync_required` in tutte le modalità. `subscription_id` è un intero unico
+nella VM, restituito da `EntiaDB.subscribe/3` in `%EntiaDB.Subscription{id: …}`.
+Le righe di un delta sono `{:enter, identità, payload}`,
+`{:change, identità, payload, rimossi}`, `{:exit, identità}` ed
+`{:event, nome, campi}`. L'identità ha la forma `{:object, tipo, id}`.
+Le notifiche di un commit vengono inviate mentre il lock del database è
+ancora acquisito: ogni osservatore le riceve in ordine di revisione. La scelta di `delivery` riguarda
 il contenuto delle righe, lasciando invariati identità, revisione e tipo
 di evento. L'uscita riporta solo l'identità.
 
@@ -106,9 +158,16 @@ di evento. L'uscita riporta solo l'identità.
 | `:binary` | Proiezione binaria | Proiezione binaria aggiornata alla revisione dell'evento |
 | `:materialized` | Mappa Elixir della proiezione | Mappa aggiornata di tutti i campi richiesti |
 
-Il replay deve poter ricostruire la proiezione alla revisione originale anche
-per `:reference` e `:binary`. Se manca la versione necessaria, il motore
-richiede un nuovo snapshot. Ricostruire dal valore attuale falserebbe l'evento.
+L'anello di replay trattiene in RAM le versioni prima e dopo ciascun commit
+e i relativi eventi. Le mappe dei campi immutabili sono condivise tramite
+`Arc`. Il replay ricostruisce la proiezione alla revisione originale anche
+per `:reference`. Un riferimento già consegnato resta leggibile dopo
+l'espulsione del commit. Se manca la versione necessaria per un nuovo
+replay, il motore richiede un altro snapshot.
+
+La [capacità dello storico](../README.md#quante-modifiche-conservare) limita
+i commit dell'istanza. Le risorse conservate dai client e i messaggi già
+inviati alla BEAM hanno un ciclo di vita indipendente.
 
 **Cache ETS facoltativa.** Un processo OTP mantiene una proiezione per
 database, selettore e insieme di campi con `:delta` e tutti gli eventi attivi.

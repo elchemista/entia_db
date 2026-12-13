@@ -1,0 +1,839 @@
+//! Istanza del database: stato confermato, commit, storico in RAM e sottoscrizioni.
+//!
+//! Esiste un solo punto di commit per istanza: i metodi che modificano lo
+//! stato richiedono `&mut self` e l'adattatore li serializza con un lock.
+//! Le notifiche di un commit sono restituite al chiamante nello stesso
+//! passaggio, così possono essere consegnate in ordine di revisione.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use crate::ast::{Action, Mode};
+use crate::decode;
+use crate::error::{Error, Phase, Result};
+use crate::exec::{Param, Params, PendingOutput, Tx};
+use crate::parser;
+use crate::plan::{self, ParamUse, Plan};
+use crate::snapshot::{project, ObjectSnapshot};
+use crate::store::{RedbStorage, Storage};
+use crate::subscription::*;
+use crate::term::Term;
+use crate::value::{check_name_len, check_value, Group, Identity, Record, Value};
+
+mod actors;
+mod behavior;
+mod watchers;
+use watchers::Watchers;
+pub mod catalog;
+mod command;
+mod persistence;
+pub(crate) mod views;
+use catalog::{Definition, Edits, Slot};
+pub use command::Reply;
+
+fn fail(code: &'static str, message: impl Into<String>) -> Error {
+    Error::new(code, Phase::Execute, message)
+}
+
+static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
+static NEXT_SUBSCRIPTION: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// Capacità dell'anello in RAM, in commit. Zero disattiva lo storico.
+    pub log_retention: u64,
+    /// Intervallo minimo, in millisecondi, fra due campionamenti in background
+    /// dei campi temporali osservati. Le operazioni esplicite campionano
+    /// sempre l'istante esatto: questo limite riguarda solo i commit prodotti
+    /// dal timer, che raggruppano tutti i campi dovuti.
+    pub temporal_interval: u64,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            log_retention: 256,
+            temporal_interval: 100,
+        }
+    }
+}
+
+/// Risultato di un'azione, consegnato solo dopo il commit.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Output {
+    None,
+    Value(Value),
+    Map(Vec<(String, Value)>),
+    Ref(Arc<ObjectSnapshot>),
+    /// Risposta di `VALIDATE`: parametri richiesti e loro uso.
+    Validation {
+        params: Vec<(String, ParamUse)>,
+    },
+    /// Risposta di `SIMULATE`: risultato e differenze previste, senza commit.
+    Simulation {
+        result: Box<Output>,
+        changes: Vec<Change>,
+        events: Vec<Event>,
+    },
+}
+
+#[derive(Debug)]
+pub struct Outcome {
+    pub output: Output,
+    /// Revisione del commit, oppure revisione corrente se l'azione non ha
+    /// prodotto modifiche.
+    pub revision: u64,
+    pub committed: bool,
+    pub notifications: Vec<Notification>,
+}
+
+pub struct Database {
+    instance: u64,
+    db_id: u128,
+    options: Options,
+    storage: Box<dyn Storage>,
+    objects: HashMap<Identity, Record>,
+    groups: HashMap<Group, BTreeSet<Identity>>,
+    revision: u64,
+    // Successione contigua di commit terminante a `revision`, solo per questa apertura.
+    history: VecDeque<LogEntry>,
+    subs: BTreeMap<u64, Subscription>,
+    views: views::Views,
+    actors: actors::Actors,
+    behavior: behavior::Behavior,
+    reserved: u64,
+    persistence: persistence::Persistence,
+    actions: BTreeMap<String, Arc<Plan>>,
+    by_type: HashMap<String, Watchers>,
+    by_object: HashMap<Identity, Watchers>,
+    by_group: HashMap<Group, Watchers>,
+    event_subs: BTreeSet<u64>,
+}
+
+impl Database {
+    /// Apre o crea un database redb nel percorso indicato.
+    pub fn open(path: impl AsRef<Path>, options: Options) -> Result<Database> {
+        Database::with_storage(Box::new(RedbStorage::open(path)?), options)
+    }
+
+    pub fn with_storage(mut storage: Box<dyn Storage>, options: Options) -> Result<Database> {
+        let loaded = storage.load()?;
+        let mut db = Database {
+            instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
+            db_id: loaded.db_id,
+            options,
+            storage,
+            objects: HashMap::with_capacity(loaded.objects.len()),
+            groups: HashMap::new(),
+            revision: loaded.revision,
+            history: VecDeque::new(),
+            subs: BTreeMap::new(),
+            views: views::Views::default(),
+            actors: actors::Actors::default(),
+            behavior: behavior::Behavior::default(),
+            reserved: loaded.revision,
+            persistence: persistence::Persistence::default(),
+            actions: BTreeMap::new(),
+            by_type: HashMap::new(),
+            by_object: HashMap::new(),
+            by_group: HashMap::new(),
+            event_subs: BTreeSet::new(),
+        };
+        for (identity, record) in loaded.objects {
+            for g in &record.groups {
+                db.groups.entry(g.clone()).or_default().insert(identity.clone());
+            }
+            db.views.index(&identity, &record, true);
+            db.objects.insert(identity, record);
+        }
+        let mut definitions = db.storage.catalog()?;
+        // Prima i gruppi, poi gli aggregati che possono dipendere dai gruppi.
+        definitions.sort_by(|a, b| a.0.cmp(&b.0));
+        for (slot, definition) in definitions {
+            if matches!(slot, Slot::Action(_) | Slot::Handler(..) | Slot::Reaction(..)) {
+                db.install_program(db.compile_program(&slot, &definition)?);
+            } else {
+                db.install(slot, definition);
+            }
+        }
+        // Dopo un riavvio nessun cursore deve coprire dati volatili persi.
+        if db.persistence.policies.values().any(|p| *p != catalog::Policy::Durable) {
+            db.revision = db
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| fail("overflow", "revision exhausted"))?;
+            db.storage.commit(db.revision, &[])?;
+            db.reserved = db.revision;
+        }
+        Ok(db)
+    }
+
+    /// Identità dell'istanza aperta, diversa a ogni apertura.
+    pub fn instance(&self) -> u64 {
+        self.instance
+    }
+
+    /// Identità persistente del database.
+    pub fn db_id(&self) -> u128 {
+        self.db_id
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn history_capacity(&self) -> u64 {
+        self.options.log_retention
+    }
+
+    pub fn history_count(&self) -> u64 {
+        self.history.len() as u64
+    }
+
+    /// Prima revisione disponibile, oppure quella successiva se l'anello è vuoto.
+    pub fn log_start(&self) -> u64 {
+        (self.revision - self.history_count()).saturating_add(1)
+    }
+
+    pub fn object(&self, identity: &Identity) -> Option<&Record> {
+        self.objects.get(identity)
+    }
+
+    pub fn object_count(&self) -> usize {
+        self.objects.len()
+    }
+
+    /// Membri di un gruppo, in ordine di identità.
+    pub fn members(&self, group: &Group) -> Vec<Identity> {
+        self.groups
+            .get(group)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn subscription_count(&self) -> usize {
+        self.subs.len()
+    }
+
+    // ---- Preparazione -------------------------------------------------
+
+    pub fn prepare(&self, action: Action) -> Result<Plan> {
+        plan::validate(action, self.instance)
+    }
+
+    pub fn prepare_text(&self, text: &str) -> Result<Plan> {
+        self.prepare(parser::parse_action(text)?)
+    }
+
+    pub fn prepare_ast(&self, term: &Term) -> Result<Plan> {
+        self.prepare(decode::action(term)?)
+    }
+
+    // ---- Esecuzione ---------------------------------------------------
+
+    /// Prepara ed esegue un'azione testuale.
+    pub fn execute_text(&mut self, text: &str, params: Params) -> Result<Outcome> {
+        let plan = self.prepare_text(text)?;
+        self.execute(&plan, params)
+    }
+
+    pub fn registered(&self, name: &str) -> Result<Arc<Plan>> {
+        self.actions
+            .get(name)
+            .cloned()
+            .ok_or_else(|| fail("not_found", "unknown action"))
+    }
+
+    pub fn execute(&mut self, plan: &Plan, params: Params) -> Result<Outcome> {
+        self.run(plan, params, None)
+    }
+
+    pub fn run(&mut self, plan: &Plan, params: Params, lease: Option<(&Identity, &str)>) -> Result<Outcome> {
+        self.run_with(plan, params, lease, Edits::new())
+    }
+
+    fn run_with(
+        &mut self,
+        plan: &Plan,
+        params: Params,
+        lease: Option<(&Identity, &str)>,
+        mut edits: Edits,
+    ) -> Result<Outcome> {
+        if let Some((id, token)) = lease {
+            self.actors.authorize(id, token)?;
+        }
+        if plan.instance != self.instance {
+            return Err(Error::new(
+                "foreign_plan",
+                Phase::Validate,
+                "the plan was prepared by another instance",
+            ));
+        }
+        let mode = plan.action.mode;
+        self.check_params(plan, &params, mode != Mode::Validate)?;
+        if mode == Mode::Validate {
+            return Ok(Outcome {
+                output: Output::Validation {
+                    params: plan.params.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+                },
+                revision: self.revision,
+                committed: false,
+                notifications: Vec::new(),
+            });
+        }
+        self.check_references(&params)?;
+
+        let mut tx = Tx::new(&self.objects, &params);
+        tx.run(&plan.action)?;
+        self.react(&mut tx)?;
+        let Tx {
+            writes,
+            deleted,
+            mail,
+            events,
+            output,
+            ..
+        } = tx;
+
+        let mut changes = Vec::new();
+        for (identity, after) in writes {
+            let before = self.objects.get(&identity);
+            // Un oggetto cancellato e ricreato è un oggetto nuovo: riceve una
+            // versione nuova, così i riferimenti precedenti non valgono più.
+            let recreated = deleted.contains(&identity);
+            let same = match (before, &after) {
+                (Some(b), Some(a)) => !recreated && b.same_content(a),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                changes.push(Change {
+                    identity,
+                    before: before.cloned(),
+                    after,
+                });
+            }
+        }
+        for ch in &changes {
+            self.actors.guard(&ch.identity, lease)?;
+            if deleted.contains(&ch.identity) {
+                edits.retain(|slot, def| !matches!(slot,Slot::Message(id,_) if def.is_some() && id==&ch.identity));
+                self.actors.cleanup(&ch.identity, &mut edits);
+            } else {
+                self.actors.overrides(ch, &mut edits);
+            }
+        }
+        let has_mail = !mail.is_empty();
+        let now = actors::now();
+        let mut seq = self.actors.sequence.max(self.revision);
+        for (slot, value) in &edits {
+            if let (Slot::Message(_, n), Some(_)) = (slot, value) {
+                seq = seq.max(*n);
+            }
+        }
+        for (id, name, payload, delay) in mail {
+            seq = seq
+                .checked_add(1)
+                .ok_or_else(|| fail("overflow", "message sequence exhausted"))?;
+            let due = now
+                .checked_add(delay)
+                .ok_or_else(|| fail("overflow", "delay overflow"))?;
+            edits.insert(
+                Slot::Message(id, seq),
+                Some(Definition::Message {
+                    name,
+                    payload,
+                    due,
+                    every: None,
+                }),
+            );
+        }
+        if mode == Mode::Simulate {
+            self.persistence.batch(&changes, &edits)?;
+            self.views.check(&changes)?;
+            self.behavior.check(&changes)?;
+        }
+        let committed = !edits.is_empty() || !changes.is_empty() || !events.is_empty();
+        let new_rev = self
+            .revision
+            .checked_add(u64::from(committed))
+            .ok_or_else(|| fail("overflow", "revision exhausted"))?;
+        for ch in &mut changes {
+            if let Some(after) = &mut ch.after {
+                self.views.classify(&ch.identity, ch.before.as_ref(), after);
+                after.version = new_rev;
+            }
+        }
+
+        let simulate = mode == Mode::Simulate;
+        let output = self.resolve_output(output, &changes, new_rev, simulate)?;
+
+        if simulate {
+            return Ok(Outcome {
+                output: Output::Simulation {
+                    result: Box::new(output),
+                    changes,
+                    events,
+                },
+                revision: self.revision,
+                committed: false,
+                notifications: Vec::new(),
+            });
+        }
+        if !committed {
+            return Ok(Outcome {
+                output,
+                revision: self.revision,
+                committed: false,
+                notifications: Vec::new(),
+            });
+        }
+
+        let result = self.commit(changes, events, edits, output, false)?;
+        self.persistence.wake |= has_mail;
+        for id in deleted {
+            self.actors.release(&id);
+        }
+        Ok(result)
+    }
+
+    fn install(&mut self, slot: Slot, definition: Definition) {
+        match slot {
+            Slot::Index(..) | Slot::Dynamic(..) | Slot::Aggregate(..) => self.install_view(slot, definition),
+            Slot::Schema(ty) => {
+                if let Definition::Schema(schema) = definition {
+                    self.behavior.schemas.insert(ty, schema);
+                }
+            }
+            Slot::Action(_) | Slot::Handler(..) | Slot::Reaction(..) => {} // piano preparato prima del commit
+            Slot::Policy(ty) => {
+                if let Definition::Policy(policy) = definition {
+                    self.persistence.policies.insert(ty, policy);
+                }
+            }
+            _ => self.actors.install(slot, definition),
+        }
+    }
+
+    fn commit(
+        &mut self,
+        mut changes: Vec<Change>,
+        events: Vec<Event>,
+        edits: Edits,
+        output: Output,
+        virtual_time: bool,
+    ) -> Result<Outcome> {
+        let new_rev = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| fail("overflow", "revision exhausted"))?;
+        for ch in &mut changes {
+            if let Some(r) = &mut ch.after {
+                if r.version != new_rev {
+                    self.views.classify(&ch.identity, ch.before.as_ref(), r);
+                }
+                r.version = new_rev;
+            }
+        }
+        if !virtual_time {
+            self.behavior.check(&changes)?;
+            self.views.check(&changes)?;
+        }
+        self.persist(new_rev, &changes, &edits, virtual_time)?;
+        let mut entry = LogEntry {
+            revision: new_rev,
+            changes,
+            events,
+        };
+        self.revision = new_rev;
+        for (slot, value) in edits {
+            if value.is_none() || !matches!(slot, Slot::Message(..)) {
+                self.actors.remove(&slot);
+            }
+            if let Some(def) = value {
+                self.install(slot, def);
+            }
+        }
+        for ch in &entry.changes {
+            if let Some(before) = &ch.before {
+                self.views.index(&ch.identity, before, false);
+                for g in &before.groups {
+                    if let Some(set) = self.groups.get_mut(g) {
+                        set.remove(&ch.identity);
+                        if set.is_empty() {
+                            self.groups.remove(g);
+                        }
+                    }
+                }
+            }
+            match &ch.after {
+                Some(after) => {
+                    self.views.index(&ch.identity, after, true);
+                    for g in &after.groups {
+                        self.groups.entry(g.clone()).or_default().insert(ch.identity.clone());
+                    }
+                    self.objects.insert(ch.identity.clone(), after.clone());
+                }
+                None => {
+                    self.objects.remove(&ch.identity);
+                }
+            }
+        }
+        self.views.reduce(&mut entry, &mut self.groups);
+        let notifications = self.notifications_for(&entry);
+        // Riusa le stesse versioni immutabili delle notifiche, senza serializzarle.
+        // Espelli prima di inserire per evitare una riallocazione ad anello pieno.
+        if self.history_capacity() > 0 {
+            if self.history_count() == self.history_capacity() {
+                self.history.pop_front();
+            }
+            self.history.push_back(entry);
+        }
+        Ok(Outcome {
+            output,
+            revision: new_rev,
+            committed: true,
+            notifications,
+        })
+    }
+
+    fn check_params(&self, plan: &Plan, params: &Params, require_all: bool) -> Result<()> {
+        let err = |code, msg: String| Error::new(code, Phase::Validate, msg);
+        for name in params.keys() {
+            if !plan.params.contains_key(name) {
+                return Err(err(
+                    "unknown_param",
+                    format!("parameter `${name}` is not used by the action"),
+                ));
+            }
+        }
+        for (name, usage) in &plan.params {
+            match (usage, params.get(name)) {
+                (_, None) if require_all => {
+                    return Err(err("missing_param", format!("parameter `${name}` is missing")))
+                }
+                (_, None) => {}
+                (ParamUse::Value, Some(Param::Value(v))) => check_value(v)?,
+                (ParamUse::Object, Some(Param::Object(identity))) => check_name_len(&identity.ty, "type name")?,
+                (ParamUse::Object, Some(Param::Ref(snapshot))) => {
+                    if snapshot.instance != self.instance {
+                        return Err(Error::new(
+                            "foreign_reference",
+                            Phase::Validate,
+                            format!("parameter `${name}` refers to another database instance"),
+                        ));
+                    }
+                }
+                (ParamUse::Value, Some(_)) => {
+                    return Err(err(
+                        "invalid_param",
+                        format!("parameter `${name}` must be a scalar value"),
+                    ))
+                }
+                (ParamUse::Object, Some(_)) => {
+                    return Err(err(
+                        "invalid_param",
+                        format!("parameter `${name}` must be an object or a reference"),
+                    ))
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Compare-and-swap sulle versioni. Ogni `ObjectRef` passato a un'azione
+    /// afferma la versione osservata: se l'oggetto è cambiato, l'azione
+    /// fallisce prima di eseguire. Così un riferimento indica sempre lo stesso
+    /// stato, letto direttamente o attraverso EAL. Per agire sullo stato
+    /// corrente si passa l'identità.
+    fn check_references(&self, params: &Params) -> Result<()> {
+        let conflict = |msg: String| Error::new("revision_conflict", Phase::Execute, msg);
+        let mut seen: HashMap<&Identity, u64> = HashMap::new();
+        for (name, param) in params {
+            let Param::Ref(snapshot) = param else { continue };
+            if let Some(v) = seen.insert(&snapshot.identity, snapshot.version) {
+                if v != snapshot.version {
+                    return Err(conflict(format!(
+                        "two references to {} carry different versions",
+                        snapshot.identity
+                    )));
+                }
+            }
+            let current = self.objects.get(&snapshot.identity).map(|r| r.version);
+            if current != Some(snapshot.version) {
+                return Err(conflict(format!(
+                    "{} changed after version {} (parameter `${name}`)",
+                    snapshot.identity, snapshot.version
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_output(
+        &self,
+        pending: PendingOutput,
+        changes: &[Change],
+        new_rev: u64,
+        simulate: bool,
+    ) -> Result<Output> {
+        Ok(match pending {
+            PendingOutput::None => Output::None,
+            PendingOutput::Value(v) => Output::Value(v),
+            PendingOutput::Map(m) => Output::Map(m),
+            PendingOutput::Ref { identity, fields } => {
+                let record = match changes.iter().find(|c| c.identity == identity) {
+                    Some(ch) => ch.after.as_ref(),
+                    None => self.objects.get(&identity),
+                };
+                let record = record.ok_or_else(|| {
+                    Error::new(
+                        "not_found",
+                        Phase::Execute,
+                        format!("object {identity} does not exist at commit"),
+                    )
+                })?;
+                if simulate {
+                    // Un riferimento simulato porterebbe una versione mai confermata.
+                    Output::Map(
+                        project(&record.fields, fields.as_deref())
+                            .into_iter()
+                            .map(|(k, v)| (k.to_string(), v))
+                            .collect(),
+                    )
+                } else {
+                    Output::Ref(Arc::new(ObjectSnapshot::new(
+                        self.instance,
+                        identity,
+                        new_rev,
+                        record,
+                        fields.as_deref(),
+                    )))
+                }
+            }
+        })
+    }
+
+    fn notifications_for(&self, entry: &LogEntry) -> Vec<Notification> {
+        let mut candidates = BTreeSet::new();
+        for ch in &entry.changes {
+            for row in ch.before.iter().chain(ch.after.iter()) {
+                if let Some(w) = self.by_type.get(ch.identity.ty.as_str()) {
+                    w.candidates(row, &mut candidates);
+                }
+                if let Some(w) = self.by_object.get(&ch.identity) {
+                    w.candidates(row, &mut candidates);
+                }
+                for group in &row.groups {
+                    if let Some(w) = self.by_group.get(group) {
+                        w.candidates(row, &mut candidates);
+                    }
+                }
+            }
+        }
+        if !entry.events.is_empty() {
+            candidates.extend(&self.event_subs);
+        }
+        candidates
+            .into_iter()
+            .filter_map(|id| {
+                let sub = &self.subs[&id];
+                let changes = sub.changes_for(self.instance, entry);
+                (!changes.is_empty()).then_some(Notification {
+                    subscription: id,
+                    message: Message::Delta {
+                        revision: entry.revision,
+                        changes,
+                    },
+                })
+            })
+            .collect()
+    }
+
+    // ---- Sottoscrizioni ----------------------------------------------
+
+    pub fn parse_watch(text: &str) -> Result<WatchSpec> {
+        parser::parse_watch(text)
+    }
+
+    fn view_revision(&self, selector: &Selector) -> Result<u64> {
+        let groups = match selector.base() {
+            Selector::Group { group, .. } => std::slice::from_ref(group),
+            Selector::Intersection(groups) => groups.as_slice(),
+            _ => &[],
+        };
+        let mut created = 0;
+        for g in groups {
+            if g.name == views::DYNAMIC || g.name == views::TOTAL {
+                let rev = self
+                    .views
+                    .created
+                    .get(g)
+                    .ok_or_else(|| fail("not_found", "unknown view"))?;
+                created = created.max(*rev);
+            }
+        }
+        Ok(created)
+    }
+
+    fn candidates(&self, spec: &WatchSpec) -> Vec<Identity> {
+        let typed = match spec.selector.base() {
+            Selector::Type(ty) | Selector::Region { ty, .. } | Selector::Group { ty: Some(ty), .. } => Some(ty),
+            _ => None,
+        };
+        if let Selector::Region {
+            ty, x, x_field, radius, ..
+        } = spec.selector.base()
+        {
+            if let Some(ids) = self.views.between(ty, x_field, x - radius, x + radius) {
+                return ids;
+            }
+        }
+        let mut ids = match spec.selector.base() {
+            Selector::Object(id) => return vec![id.clone()],
+            Selector::Group { group, .. } => self.groups.get(group),
+            Selector::Intersection(groups) => groups
+                .iter()
+                .map(|g| self.groups.get(g))
+                .min_by_key(|s| s.map_or(0, |s| s.len()))
+                .flatten(),
+            Selector::Type(ty) | Selector::Region { ty, .. } => self.views.types.get(ty),
+            Selector::Events(_) | Selector::Where { .. } => None,
+        };
+        if let (Some(ty), Some((field, value))) = (typed, &spec.filter) {
+            if let Some(set) = self.views.index_set(ty, field, value) {
+                if set.map_or(0, |s| s.len()) < ids.map_or(0, |s| s.len()) {
+                    ids = set;
+                }
+            }
+        }
+        ids.into_iter().flatten().cloned().collect()
+    }
+
+    fn snapshot_rows(&self, sub: &Subscription) -> Vec<(Identity, Payload)> {
+        self.candidates(&sub.spec)
+            .into_iter()
+            .filter_map(|id| {
+                let record = self.objects.get(&id).or_else(|| self.views.rows.get(&id))?;
+                sub.visible(&id, record).then(|| {
+                    let payload = sub.payload(self.instance, self.revision, &id, record);
+                    (id, payload)
+                })
+            })
+            .collect()
+    }
+
+    pub fn snapshot(&self, mut spec: WatchSpec, delivery: Delivery) -> Result<Vec<(Identity, Payload)>> {
+        spec.validate()?;
+        spec.normalize();
+        self.view_revision(&spec.selector)?;
+        Ok(self.snapshot_rows(&Subscription { id: 0, spec, delivery }))
+    }
+
+    /// Registra una sottoscrizione e restituisce i primi messaggi da consegnare.
+    ///
+    /// Senza `since` il primo messaggio è lo snapshot alla revisione corrente.
+    /// Con `since` il motore legge dall'anello i commit successivi. Se la
+    /// storia necessaria non è più disponibile restituisce solo
+    /// `ResyncRequired` e non registra la sottoscrizione.
+    pub fn subscribe(
+        &mut self,
+        mut spec: WatchSpec,
+        delivery: Delivery,
+        since: Option<u64>,
+    ) -> Result<(u64, Vec<Notification>)> {
+        spec.validate()?;
+        spec.normalize();
+        if let Some(fields) = &spec.fields {
+            for f in fields {
+                check_name_len(f, "field name").map_err(|e| e.with_phase(Phase::Subscribe))?;
+            }
+        }
+        if let Some((f, v)) = &spec.filter {
+            check_name_len(f, "field name").map_err(|e| e.with_phase(Phase::Subscribe))?;
+            check_value(v).map_err(|e| e.with_phase(Phase::Subscribe))?;
+        }
+        let created = self.view_revision(&spec.selector)?;
+        let id = NEXT_SUBSCRIPTION.fetch_add(1, Ordering::Relaxed);
+        let sub = Subscription { id, spec, delivery };
+        let mut messages = Vec::new();
+        match since {
+            Some(cursor) => {
+                let oldest_cursor = self.revision - self.history_count();
+                if !(oldest_cursor.max(created)..=self.revision).contains(&cursor) {
+                    return Ok((
+                        id,
+                        vec![Notification {
+                            subscription: id,
+                            message: Message::ResyncRequired,
+                        }],
+                    ));
+                }
+                let start = (cursor - oldest_cursor) as usize;
+                for entry in self.history.range(start..) {
+                    let changes = sub.changes_for(self.instance, entry);
+                    if !changes.is_empty() {
+                        messages.push(Message::Delta {
+                            revision: entry.revision,
+                            changes,
+                        });
+                    }
+                }
+            }
+            None => {
+                let rows = self.snapshot_rows(&sub);
+                messages.push(Message::Snapshot {
+                    revision: self.revision,
+                    rows,
+                });
+            }
+        }
+        match sub.index_key() {
+            IndexKey::Type(ty) => {
+                self.by_type.entry(ty).or_default().insert(&sub);
+            }
+            IndexKey::Object(identity) => {
+                self.by_object.entry(identity).or_default().insert(&sub);
+            }
+            IndexKey::Group(group) => {
+                self.by_group.entry(group).or_default().insert(&sub);
+            }
+            IndexKey::Events => {
+                self.event_subs.insert(id);
+            }
+        }
+        self.subs.insert(id, sub);
+        Ok((
+            id,
+            messages
+                .into_iter()
+                .map(|message| Notification {
+                    subscription: id,
+                    message,
+                })
+                .collect(),
+        ))
+    }
+
+    /// Interrompe una sottoscrizione. Restituisce `false` se non esiste.
+    pub fn unsubscribe(&mut self, id: u64) -> bool {
+        let Some(sub) = self.subs.remove(&id) else { return false };
+        match sub.index_key() {
+            IndexKey::Type(ty) => remove_index(&mut self.by_type, &ty, &sub),
+            IndexKey::Object(identity) => remove_index(&mut self.by_object, &identity, &sub),
+            IndexKey::Group(group) => remove_index(&mut self.by_group, &group, &sub),
+            IndexKey::Events => {
+                self.event_subs.remove(&id);
+            }
+        }
+        true
+    }
+}
+
+fn remove_index<K: std::hash::Hash + Eq>(map: &mut HashMap<K, Watchers>, key: &K, sub: &Subscription) {
+    if map.get_mut(key).is_some_and(|set| set.remove(sub)) {
+        map.remove(key);
+    }
+}

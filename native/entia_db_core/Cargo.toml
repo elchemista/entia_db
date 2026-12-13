@@ -1,0 +1,15 @@
+[package]
+name = "entia_db_core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Motore di EntiaDB: linguaggio EAL, transazioni, persistenza e sottoscrizioni"
+
+[dependencies]
+redb = "5"
+serde = { version = "1", features = ["derive", "rc"] }
+postcard = { version = "1", features = ["use-std"] }
+miniz_oxide = "0.9"
+
+[dev-dependencies]
+tempfile = "3"

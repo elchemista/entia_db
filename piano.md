@@ -1,6 +1,7 @@
 # Piano di sviluppo di EntiaDB
 
-**Stato** · Proposta da approvare. Nessuna fase di implementazione è iniziata.
+**Stato** · Prima versione implementata. Le caselle segnate sono coperte da
+test Cargo o ExUnit. Le note in corsivo indicano cosa manca nelle voci aperte.
 
 Il primo traguardo è un database embedded a nodo singolo. Elixir invia a Rust
 un'azione composta, passa gli oggetti per riferimento e riceve solo il risultato
@@ -49,90 +50,107 @@ confine Rustler prima di costruire il motore completo.
 
 ### 0.1 · Prima prova dei riferimenti con Mix, Rustler e Cargo
 
-- [ ] Creare il progetto Mix `:entia_db` con modulo pubblico `EntiaDB` e
+- [x] Creare il progetto Mix `:entia_db` con modulo pubblico `EntiaDB` e
   modulo interno `EntiaDB.Native`. Creare le crate `entia_db_core` e
   `entia_db_nif`. Solo la seconda dipenderà da Rustler.
-- [ ] Definire i tipi supportati per ID, chiavi e valori, i limiti di
+- [x] Definire i tipi supportati per ID, chiavi e valori, i limiti di
   dimensione e gli errori pubblici. Stabilire la matrice di versioni supportate.
-- [ ] Limitare l'interfaccia nativa a `open`, `prepare`, `execute`, `subscribe`,
+  *ID e chiavi: interi a 64 bit o stringhe. Valori: `nil`, booleani, interi,
+  float finiti, stringhe. Limiti in `value.rs`, codici in `error.rs`, versioni
+  provate nel README. Una matrice CI su più versioni resta da allestire.*
+- [x] Limitare l'interfaccia nativa a `open`, `prepare`, `execute`, `subscribe`,
   `unsubscribe` e `close`. Realizzare per prima una prova con una risorsa
   immutabile che due processi possono condividere e leggere per proiezione.
 - [ ] Provare da ExUnit la chiusura, la morte di un processo, input errati
   e un binary ancora in uso dopo la chiusura. Verificare che la memoria
   nativa torni disponibile dopo il rilascio dell'ultimo riferimento.
+  *Fatto tranne la misura della memoria nativa liberata.*
 
 ### 0.2 · Identità e persistenza
 
-- [ ] Valutare per primo redb con una prova di commit atomico e riapertura.
+- [x] Valutare per primo redb con una prova di commit atomico e riapertura.
   Tenere Fjall come alternativa se emergono limiti misurabili. Scegliere
   un solo backend per P0 e documentare formato su disco e versione.
-- [ ] Implementare creazione, lettura, modifica parziale, rimozione di campi
+  *Scelto redb 5 dietro il trait `Storage`. Il formato è descritto in
+  `store.rs`. Il confronto misurato con Fjall resta da fare.*
+- [x] Implementare creazione, lettura, modifica parziale, rimozione di campi
   e cancellazione. Distinguere oggetto assente, ID duplicato e conflitto
   di revisione. Partire dalla modalità `durable`.
-- [ ] Riaprire il database dopo chiusura regolare e arresto improvviso.
+- [x] Riaprire il database dopo chiusura regolare e arresto improvviso.
   Verificare che le scritture confermate siano integre e che cancellare e
   ricreare lo stesso ID non renda valida una vecchia revisione.
 
 ### 0.3 · Linguaggio e piani preparati
 
-- [ ] Definire nel core un AST versionato e un insieme chiuso di istruzioni
+- [x] Definire nel core un AST versionato e un insieme chiuso di istruzioni
   tipizzate. Iniziare con lettura, proiezione e aggiornamento condizionale.
   Aggiungere il testo sullo stesso percorso di validazione e pianificazione.
 - [ ] Preparare una volta il piano e legare i parametri a ogni esecuzione.
   Verificare che il riuso eviti il parsing e rispetti revoche dei permessi,
   cambi di schema e limiti di costo. Rifiutare i piani di altre istanze.
-- [ ] Confrontare testo, AST e piano su dati iniziali identici. A parità
+  *Riuso senza parsing e rifiuto dei piani di altre istanze sono fatti.
+  Permessi, schema e quindi `stale_plan` arriveranno con il catalogo.*
+- [x] Confrontare testo, AST e piano su dati iniziali identici. A parità
   di input devono coincidere risultati, errori semantici ed effetti.
   Verificare errori sintattici, argomenti duplicati e valori fuori intervallo.
 
-### 0.4 · Transazioni, revisioni e registro delle modifiche
+### 0.4 · Transazioni, revisioni e storico circolare
 
-- [ ] Eseguire un blocco `ATOMIC` con una chiamata a `execute`. Controllare
+- [x] Eseguire un blocco `ATOMIC` con una chiamata a `execute`. Controllare
   i riferimenti in scrittura con compare-and-swap sulla versione dell'oggetto.
   Valutare `REQUIRE`, modifiche, `EMIT` e `RETURN` nell'ordine dichiarato.
   Consegnare il risultato solo dopo il commit.
-- [ ] Assegnare una revisione globale crescente per transazione che modifica
-  lo stato o registra eventi espliciti. Salvare dati, indici, revisione,
-  eventi e registro nello stesso commit. Pubblicare solo dopo il successo.
+- [x] Assegnare una revisione globale crescente per transazione che modifica
+  lo stato o registra eventi espliciti. Salvare su redb lo stato corrente e
+  la revisione nello stesso commit. Aggiornare gli indici in memoria,
+  lo storico e le notifiche solo dopo il successo.
   Errori e operazioni prive di effetto lasciano invariati revisione e flussi.
-- [ ] Provare `VALIDATE` e `SIMULATE` senza modificare dati o notificare
+- [x] Provare `VALIDATE` e `SIMULATE` senza modificare dati o notificare
   osservatori. Modificare lo stato tra anteprima ed esecuzione reale
   e verificare che il motore rivaluti le condizioni.
-- [ ] Conservare nel registro le informazioni necessarie per ricostruire
-  ingressi, uscite e differenze fra campi. Definire un limite di conservazione
-  e rendere identificabile il primo cursore ancora valido.
-- [ ] Provare un trasferimento fra due colonie con errore sulla seconda
+- [x] Conservare in un anello in RAM gli ultimi N commit per ricostruire
+  ingressi, uscite, differenze ed eventi. `history` imposta la capacità
+  all'apertura e accetta zero. `EntiaDB.info/1` espone `history_capacity`,
+  `history_count` e `log_start`. Il primo cursore valido è `log_start - 1`.
+- [x] Provare un trasferimento fra due colonie con errore sulla seconda
   scrittura. Nessun saldo deve cambiare. Con due writer che indicano la stessa
   revisione attesa, solo uno deve riuscire.
 
 ### 0.5 · Gruppi multipli e indici secondari
 
-- [ ] Mantenere sia gruppo → oggetti sia oggetto → gruppi. Rendere
+- [x] Mantenere sia gruppo → oggetti sia oggetto → gruppi. Rendere
   idempotenti ingresso e uscita. Eliminare tutte le appartenenze insieme
   all'oggetto. L'uscita da un gruppo lascia intatti gli altri.
 - [ ] Introdurre indici di uguaglianza dichiarati per tipo e campo scalare.
   Gestire creazione dell'indice sui dati esistenti, cambio di valore,
-  rimozione del campo e cancellazione dell'oggetto.
+  rimozione del campo e cancellazione dell'oggetto. *Non iniziato.*
 - [ ] Confrontare risultati indicizzati e scansione di riferimento dopo
   sequenze casuali di commit, rollback e riaperture. Verificare che due
   gruppi contenenti la stessa identità restituiscano lo stesso stato.
+  *Fatto per l'indice dei gruppi. Da estendere agli indici di uguaglianza.*
 
 ### 0.6 · Sottoscrizioni, proiezioni e recupero
 
 - [ ] Compilare `WATCH` e i selettori strutturati nello stesso piano.
   Indicizzare per oggetto, gruppo e dipendenze del filtro. Verificare
   ingresso e uscita quando cambia un campo usato solo nel predicato.
+  *Fatto tranne l'indice sulle dipendenze del filtro: oggi si valutano le
+  sottoscrizioni dell'oggetto e dei gruppi toccati dal commit.*
 - [ ] Consegnare `:delta`, `:reference`, `:binary` e `:materialized` mantenendo
   identiche le revisioni osservate. Verificare il replay di uno snapshot
   storico anche dopo una modifica ulteriore o la cancellazione dell'oggetto.
-- [ ] Realizzare il protocollo descritto sotto, il replay entro la finestra
+  *Manca solo `:binary`.*
+- [x] Realizzare il protocollo descritto sotto, il replay entro la finestra
   disponibile e la cancellazione esplicita o alla morte dell'osservatore.
 - [ ] Provare commit prima, durante e dopo lo snapshot, un osservatore
-  lento e una disconnessione oltre la finestra del registro. Confrontare
+  lento e una disconnessione oltre la finestra dell'anello. Confrontare
   la vista ricostruita con lo stato effettivo a parità di revisione.
+  *Verificati la rotazione dell'anello e il confronto su 300 commit casuali.
+  Snapshot e commit sono serializzati dal lock dell'istanza. Mancano
+  crediti e limiti per gli osservatori lenti.*
 - [ ] Provare la cache ETS facoltativa con due gruppi che condividono F6.
   Verificare uscita da un solo gruppo, arresto del processo, duplicati e
-  sostituzione della vista dopo una risincronizzazione.
+  sostituzione della vista dopo una risincronizzazione. *Non iniziato.*
 
 ## 3. Contratto di sottoscrizione
 
@@ -151,9 +169,9 @@ aggregazioni e regioni estenderanno la stessa operazione.
 **Passaggio dallo snapshot ai delta.** Nello stesso punto di sincronizzazione
 dei commit, acquisire una vista alla revisione R e registrare il cursore per
 le revisioni successive. Rilasciare il vincolo prima di serializzare la vista.
-Inviare prima lo snapshot, poi leggere dal registro le modifiche successive a R.
+Inviare prima lo snapshot, poi leggere dall'anello le modifiche successive a R.
 Usare un unico percorso ordinato per recupero e consegna in tempo reale.
-Se il registro supera il cursore, richiedere la risincronizzazione.
+Se l'anello supera il cursore, richiedere la risincronizzazione.
 
 **Differenze visibili.** Confrontare lo stato prima e dopo l'intera
 transazione. Un ingresso consegna identità e campi richiesti. Un'uscita
@@ -168,12 +186,11 @@ l'accumulo nella mailbox BEAM. Riservare un canale per il segnale di
 risincronizzazione. Un osservatore in ritardo non deve bloccare il commit
 né gli altri osservatori.
 
-**Ripresa.** Associare il cursore all'identità persistente del database, al selettore,
-alla proiezione, ai filtri di evento, ai permessi, alla modalità di consegna
-e all'ultima revisione applicata dal consumatore. Dopo un riavvio ricreare
-le risorse native e verificare la validità del cursore. Riprendere
-dalla revisione successiva solo se il contesto coincide e la storia necessaria
-è ancora disponibile. In caso contrario richiedere un nuovo snapshot.
+**Ripresa.** Il client conserva la revisione applicata insieme all'identità
+del database, al selettore e alla proiezione. Il motore controlla che
+`since` sia compreso tra `revision - history_count` e `revision` incluse.
+All'apertura `history_count` è zero. Con un cursore precedente il client
+riceve `resync_required` e si risottoscrive senza `since` per avere lo snapshot.
 
 ## 4. Prova di accettazione con Atlas
 
@@ -195,27 +212,30 @@ La missione 5 continua a contenere F6. Il riferimento iniziale deve restituire
 ancora 500, mentre una lettura corrente restituisce 450. Ripetere la scrittura
 con il vecchio riferimento deve produrre un conflitto senza alcun effetto.
 Con un riferimento aggiornato ma settore di origine errato, verificare il
-rollback anche del decremento. Riavviare e recuperare dal cursore precedente
-al viaggio. Il consumatore deve osservare un solo trasferimento confermato.
+rollback anche del decremento. Prima della chiusura, il replay dal cursore
+precedente al viaggio restituisce un solo trasferimento. Dopo il riavvio lo
+stesso cursore richiede una risincronizzazione e lo snapshot mostra F6
+nel settore 13 con 450 unità di carburante.
 
 ## 5. Persistenza per tipo
 
 | Modalità | Garanzia proposta | Introduzione |
 | --- | --- | --- |
-| `durable` | Conferma dopo commit durevole di dati e registro. | P0 |
+| `durable` | Conferma dopo commit durevole dello stato corrente e della revisione. Storico in RAM. | P0 |
 | `memory` | Stato e modifiche rimangono in RAM e scompaiono al riavvio. | P1 |
 | `buffered` | Conferma in memoria e scrittura raggruppata a intervallo configurabile. Un arresto può perdere gli ultimi commit confermati. | P1 |
 
 Prima di abilitare più modalità, definire il comportamento di batch misti,
 indici e cursori dopo il riavvio. La proposta iniziale è rifiutare i batch
 con modalità diverse e invalidare i cursori che dipendono da dati persi.
-Verificare anche che il registro persistente non conservi dati volatili.
+Verificare anche che redb non conservi dati volatili.
 
 ## 6. Estensioni successive
 
 | Priorità | Funzionalità | Prova di accettazione |
 | --- | --- | --- |
-| P1 | Catalogo persistente, `DEFINE ACTION`, `EXECUTE`, `DESCRIBE`, `LIST`, `EXPLAIN` | Riaprire e richiamare un'azione per nome. Verificare visibilità per chiamante e invalidazione dei piani superati. |
+| P1 | Catalogo persistente, `DEFINE ACTION`, `EXECUTE` | Riaprire e richiamare un'azione per nome. Verificare visibilità per chiamante e invalidazione dei piani superati. |
+| P1 | [Dizionario di servizio per l'attore](docs/azioni.md#dizionari-di-servizio) | Restituire in una chiamata il dizionario completo per il contesto, inclusi gli esempi. Verificare che un comando Atlas e la corrispondente richiesta strutturata GIP selezionino la stessa azione. *Implementato nel livello Elixir e coperto da `test/service_test.exs`. I servizi non sono ancora persistenti né filtrati per permessi.* |
 | P1 | Relazioni tipizzate, indici diretti e inversi, selettore per relazione | Collegare una flotta al comandante, osservare l'arco entrante e verificare la pulizia alla cancellazione. |
 | P1 | Intersezioni e gruppi dinamici indicizzati per tipo e campi dei predicati | Una flotta entra sotto 30 punti salute ed esce quando torna a 30. Un cambio di carburante non rivaluta quel predicato. |
 | P1 | Aggregazioni incrementali per gruppo e chiave con `sum`, `count`, `min`, `max` e `avg` | Confrontare con il ricalcolo completo dopo ingressi, uscite, valori duplicati e rimozione dell'ultimo minimo. |
@@ -228,13 +248,13 @@ Verificare anche che il registro persistente non conservi dati volatili.
 
 Restano da prioritizzare namespace, indici univoci, letture storiche,
 gruppi virtuali basati su relazioni e viste materializzate generiche.
-La durata del registro per il replay e quella di un eventuale archivio
-storico saranno decisioni separate.
+Il replay resta limitato all'anello in memoria dell'istanza aperta.
 
 ## 7. Verifiche prima del rilascio P0
 
-- [ ] Eseguire i test del core Rust, i test di integrazione ExUnit e le
+- [x] Eseguire i test del core Rust, i test di integrazione ExUnit e le
   prove di riavvio su un database temporaneo. Automatizzare format e lint.
+  *`mix check`.*
 - [ ] Misurare latenza dei commit e dei delta ai percentili 50, 95 e 99,
   byte per notifica, memoria per osservatore e tempi di riapertura.
 - [ ] Variare separatamente numero di oggetti, gruppi per oggetto,

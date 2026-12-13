@@ -1,0 +1,461 @@
+//! Comandi di catalogo, viste, timer e mailbox condivisi dagli adattatori.
+use super::*;
+use crate::Fields;
+use actors::now;
+use catalog::Clock;
+use std::time::Instant;
+
+pub enum Reply {
+    Done,
+    Result(Output),
+    Identities(Vec<Identity>),
+    Rows(Vec<(Identity, Payload)>),
+    Lease(String),
+    Pending(Option<u64>),
+    Mail(u64, String, Fields),
+    Number(u64),
+    Fields(Fields),
+    Actions(Vec<String>),
+}
+
+fn invalid(message: &str) -> Error {
+    fail("invalid_param", message)
+}
+fn name(t: &Term) -> Result<String> {
+    let s = t.as_name().ok_or_else(|| invalid("expected a name"))?;
+    check_name_len(s, "name")?;
+    Ok(s.into())
+}
+fn scalar(t: &Term) -> Result<Value> {
+    let v = decode::scalar(t).ok_or_else(|| invalid("expected a scalar"))?;
+    check_value(&v)?;
+    Ok(v)
+}
+fn number(t: &Term) -> Result<Value> {
+    let value = scalar(t)?;
+    views::number(&value).ok_or_else(|| invalid("expected a number"))?;
+    Ok(value)
+}
+fn integer(t: &Term) -> Result<i64> {
+    if let Term::Int(n) = t {
+        Ok(*n)
+    } else {
+        Err(invalid("expected an integer"))
+    }
+}
+fn positive(t: &Term) -> Result<i64> {
+    let n = integer(t)?;
+    if n <= 0 {
+        return Err(invalid("expected a positive duration"));
+    }
+    Ok(n)
+}
+fn fields(t: &Term) -> Result<Fields> {
+    let Term::Map(pairs) = t else {
+        return Err(invalid("expected a map"));
+    };
+    if pairs.len() > crate::value::limits::MAX_FIELDS_PER_OBJECT {
+        return Err(fail("limit_exceeded", "too many fields"));
+    }
+    let mut m = Fields::new();
+    for (k, v) in pairs {
+        if m.insert(name(k)?, scalar(v)?).is_some() {
+            return Err(fail("duplicate_argument", "duplicate field"));
+        }
+    }
+    Ok(m)
+}
+
+impl Database {
+    fn existing(&self, id: &Identity) -> Result<&Record> {
+        self.objects
+            .get(id)
+            .ok_or_else(|| fail("not_found", format!("missing object {id}")))
+    }
+
+    fn patch(&self, id: &Identity, values: Fields) -> Result<Vec<Change>> {
+        let before = self.existing(id)?;
+        let mut after = before.clone();
+        Arc::make_mut(&mut after.fields).extend(values);
+        if after.fields.len() > crate::value::limits::MAX_FIELDS_PER_OBJECT {
+            return Err(fail("limit_exceeded", "too many fields"));
+        }
+        Ok(if before.same_content(&after) {
+            vec![]
+        } else {
+            vec![Change {
+                identity: id.clone(),
+                before: Some(before.clone()),
+                after: Some(after),
+            }]
+        })
+    }
+
+    pub fn command(&mut self, cmd: &Term) -> Result<(Reply, Vec<Notification>)> {
+        let Term::Tuple(items) = cmd else {
+            return Err(invalid("expected command tuple"));
+        };
+        let Some((tag, args)) = items.split_first() else {
+            return Err(invalid("empty command"));
+        };
+        let read = |r| Ok((r, vec![]));
+        let mut edits = Edits::new();
+        let mut changes = Vec::new();
+        let mut output = Reply::Done;
+        let mut prepared = None;
+        match (tag.as_name(), args) {
+            (Some("policies"), [pairs]) => {
+                let mut seen = BTreeSet::new();
+                for (ty, mode) in decode::pairs(pairs, "persistence")? {
+                    let ty = name(ty)?;
+                    if !seen.insert(ty.clone()) {
+                        return Err(fail("duplicate_argument", "duplicate type policy"));
+                    }
+                    let policy = match mode {
+                        Term::Atom(m) if m == "memory" => catalog::Policy::Memory,
+                        Term::Atom(m) if m == "durable" => catalog::Policy::Durable,
+                        Term::Tuple(pair) if pair.len() == 2 && pair[0].is_atom("buffered") => {
+                            let ms = positive(&pair[1])?;
+                            if ms > u32::MAX as i64 {
+                                return Err(invalid("buffer interval too large"));
+                            }
+                            catalog::Policy::Buffered(ms as u64)
+                        }
+                        _ => return Err(invalid("expected :memory, :durable or {:buffered, ms}")),
+                    };
+                    if self.persistence.policy(&ty) == policy {
+                        continue;
+                    }
+                    if self.views.types.contains_key(&ty) {
+                        return Err(invalid("set the policy before creating objects of this type"));
+                    }
+                    edits.insert(Slot::Policy(ty), Some(Definition::Policy(policy)));
+                }
+                if edits.is_empty() {
+                    return read(Reply::Done);
+                }
+                self.flush()?;
+            }
+            (Some("flush"), []) => {
+                self.flush()?;
+                return read(Reply::Done);
+            }
+            (Some("define"), [n, Term::Str(src)]) => {
+                edits.insert(Slot::Action(name(n)?), Some(Definition::Action(src.clone())));
+            }
+            (Some("handler"), [ty, n, Term::Str(src)]) => {
+                edits.insert(
+                    Slot::Handler(name(ty)?, name(n)?),
+                    Some(Definition::Action(src.clone())),
+                );
+            }
+            (Some("reaction"), [ty, n, op, field, rhs, Term::Str(src)]) => {
+                let op = name(op)?;
+                if !matches!(op.as_str(), "lt" | "le" | "gt" | "ge" | "eq" | "ne") {
+                    return Err(invalid("unknown predicate"));
+                }
+                edits.insert(
+                    Slot::Reaction(name(ty)?, name(n)?),
+                    Some(Definition::Reaction {
+                        field: name(field)?,
+                        rhs: scalar(rhs)?,
+                        op,
+                        src: src.clone(),
+                    }),
+                );
+            }
+            (Some("schema"), [ty, Term::Map(fields)]) => {
+                let ty = name(ty)?;
+                let mut schema = BTreeMap::new();
+                for (field, kind) in fields {
+                    let kind = name(kind)?;
+                    if !matches!(kind.as_str(), "integer" | "float" | "number" | "boolean" | "string") {
+                        return Err(invalid("unsupported field type"));
+                    }
+                    if schema.insert(name(field)?, kind).is_some() {
+                        return Err(invalid("duplicate field"));
+                    }
+                }
+                for id in self.views.types.get(&ty).into_iter().flatten() {
+                    behavior::check_schema(&schema, &self.objects[id])?;
+                    if let Some(clocks) = self.actors.clocks.get(id) {
+                        for field in clocks.keys() {
+                            if schema.get(field).is_some_and(|k| k != "number") {
+                                return Err(invalid("temporal fields require type number"));
+                            }
+                        }
+                    }
+                }
+                edits.insert(Slot::Schema(ty), Some(Definition::Schema(schema)));
+            }
+            (Some("actions"), []) => return read(Reply::Actions(self.actions.keys().cloned().collect())),
+            (Some("tick"), []) => {
+                self.actors.leases.retain(|_, l| l.deadline > Instant::now());
+                return read(Reply::Pending(self.delay()));
+            }
+            (Some("snapshot"), [selector, opts, mode]) => {
+                let delivery = match mode.as_name() {
+                    Some("binary") => Delivery::Binary,
+                    Some("reference") => Delivery::Reference,
+                    Some("materialized") => Delivery::Materialized,
+                    _ => return Err(invalid("invalid snapshot delivery")),
+                };
+                return read(Reply::Rows(self.snapshot(decode::watch(selector, opts)?, delivery)?));
+            }
+            (Some("members"), [group]) => {
+                let group = decode::group_key(group)?;
+                self.view_revision(&Selector::Group {
+                    group: group.clone(),
+                    ty: None,
+                })?;
+                return read(Reply::Identities(self.members(&group)));
+            }
+            (Some("at"), [target, revision]) => {
+                let id = decode::identity(target)?;
+                let rev = u64::try_from(integer(revision)?).map_err(|_| invalid("negative revision"))?;
+                if rev > self.revision || rev < self.revision - self.history_count() {
+                    return Err(fail("not_found", "revision outside the history ring"));
+                }
+                let mut record = self.objects.get(&id);
+                for entry in self.history.iter().rev().take_while(|e| e.revision > rev) {
+                    if let Some(ch) = entry.changes.iter().find(|c| c.identity == id) {
+                        record = ch.before.as_ref();
+                    }
+                }
+                return read(Reply::Fields(
+                    (*record
+                        .ok_or_else(|| fail("not_found", "object missing at revision"))?
+                        .fields)
+                        .clone(),
+                ));
+            }
+            (Some("lookup"), [ty, field, value]) => {
+                let ids = self
+                    .views
+                    .lookup(&name(ty)?, &name(field)?, &scalar(value)?)
+                    .ok_or_else(|| fail("not_found", "index does not exist"))?;
+                return read(Reply::Identities(ids));
+            }
+            (Some("index"), [ty, field, Term::Bool(unique)]) => {
+                let (ty, field) = (name(ty)?, name(field)?);
+                if self.views.indexed(&ty, &field) {
+                    return Err(fail("already_exists", "index exists"));
+                }
+                if *unique {
+                    let mut seen = BTreeSet::new();
+                    for id in self.views.types.get(&ty).into_iter().flatten() {
+                        if self.actors.clocks.get(id).is_some_and(|c| c.contains_key(&field)) {
+                            return Err(invalid("unique index on temporal field"));
+                        }
+                        if let Some(v) = self.objects[id].fields.get(&field) {
+                            if !seen.insert(views::Scalar(v.clone())) {
+                                return Err(fail("unique_conflict", "existing duplicates"));
+                            }
+                        }
+                    }
+                }
+                edits.insert(Slot::Index(ty, field), Some(Definition::Index { unique: *unique }));
+            }
+            (Some("dynamic"), [n, ty, op, field, value]) => {
+                let (n, ty, op, field, value) = (name(n)?, name(ty)?, name(op)?, name(field)?, scalar(value)?);
+                if !matches!(op.as_str(), "lt" | "le" | "gt" | "ge" | "eq" | "ne") {
+                    return Err(invalid("unknown predicate"));
+                }
+                if self.views.created.contains_key(&views::named(views::DYNAMIC, &n)) {
+                    return Err(fail("already_exists", "dynamic group exists"));
+                }
+                edits.insert(Slot::Dynamic(n), Some(Definition::Dynamic { ty, op, field, value }));
+            }
+            (Some("aggregate"), [n, g, op, field, by]) => {
+                let (n, group, op) = (name(n)?, decode::group_key(g)?, name(op)?);
+                if !matches!(op.as_str(), "count" | "sum" | "min" | "max" | "avg") || group.name == views::TOTAL {
+                    return Err(invalid("invalid aggregate"));
+                }
+                self.view_revision(&Selector::Group {
+                    group: group.clone(),
+                    ty: None,
+                })?;
+                if self.views.created.contains_key(&views::named(views::TOTAL, &n)) {
+                    return Err(fail("already_exists", "aggregate exists"));
+                }
+                let field = if op == "count" && matches!(field, Term::Nil | Term::Bool(true)) {
+                    None
+                } else {
+                    Some(name(field)?)
+                };
+                let by = if *by == Term::Nil { None } else { Some(name(by)?) };
+                edits.insert(Slot::Aggregate(n), Some(Definition::Aggregate { group, op, field, by }));
+            }
+            (Some("temporal"), [target, f, initial, rate, step, min, max, start]) => {
+                let id = decode::identity(target)?;
+                let field = name(f)?;
+                self.actors.guard(&id, None)?;
+                if self
+                    .behavior
+                    .schemas
+                    .get(id.ty.as_str())
+                    .and_then(|schema| schema.get(&field))
+                    .is_some_and(|k| k != "number")
+                {
+                    return Err(invalid("temporal fields require type number"));
+                }
+                if self.views.unique(&id.ty, &field) {
+                    return Err(invalid("temporal fields cannot be unique"));
+                }
+                let bound = |t: &Term| if *t == Term::Nil { Ok(None) } else { number(t).map(Some) };
+                let clock = Clock {
+                    initial: number(initial)?,
+                    rate: number(rate)?,
+                    step: positive(step)?,
+                    start: if *start == Term::Nil { now() } else { integer(start)? },
+                    min: bound(min)?,
+                    max: bound(max)?,
+                };
+                if clock
+                    .min
+                    .as_ref()
+                    .zip(clock.max.as_ref())
+                    .is_some_and(|(lo, hi)| views::matches(lo, "gt", hi))
+                {
+                    return Err(invalid("min exceeds max"));
+                }
+                changes = self.patch(&id, Fields::from([(field.clone(), clock.sample(now()).0)]))?;
+                edits.insert(Slot::Temporal(id, field), Some(Definition::Temporal(clock)));
+            }
+            (Some("ttl"), [target, ms]) => {
+                let id = decode::identity(target)?;
+                self.existing(&id)?;
+                self.actors.guard(&id, None)?;
+                let expires = if *ms == Term::Nil {
+                    None
+                } else {
+                    Some(Definition::Expires(
+                        now()
+                            .checked_add(positive(ms)?)
+                            .ok_or_else(|| invalid("ttl overflow"))?,
+                    ))
+                };
+                edits.insert(Slot::Expires(id), expires);
+            }
+            (Some("send"), [target, n, payload, due, repeat, filter]) => {
+                let name = name(n)?;
+                let payload = fields(payload)?;
+                let every = if *repeat == Term::Nil {
+                    None
+                } else {
+                    Some(positive(repeat)?)
+                };
+                let due = if *due == Term::Nil { now() } else { integer(due)? };
+                let mut spec = decode::watch(target, filter)?;
+                spec.validate()?;
+                self.view_revision(&spec.selector)?;
+                spec.normalize();
+                if matches!(spec.selector.base(), Selector::Events(_)) {
+                    return Err(invalid("invalid mailbox destination"));
+                }
+                let direct = matches!(spec.selector.base(), Selector::Object(_));
+                let sub = Subscription {
+                    id: 0,
+                    spec,
+                    delivery: Delivery::Delta,
+                };
+                let mut seq = self.actors.sequence.max(self.revision);
+                let mut count = 0;
+                let bytes = name.len()
+                    + payload
+                        .iter()
+                        .map(|(key, v)| {
+                            key.len()
+                                + match v {
+                                    Value::Str(s) => s.len(),
+                                    _ => 8,
+                                }
+                        })
+                        .sum::<usize>();
+                for id in self.candidates(&sub.spec) {
+                    let r = self.existing(&id)?;
+                    if !sub.visible(&id, r) {
+                        continue;
+                    }
+                    count += 1;
+                    if count > crate::value::limits::MAX_TOUCHED_OBJECTS
+                        || bytes.saturating_mul(count) > 64 * 1024 * 1024
+                    {
+                        return Err(fail("limit_exceeded", "mailbox fan-out too large"));
+                    }
+                    seq = seq
+                        .checked_add(1)
+                        .ok_or_else(|| fail("overflow", "message sequence exhausted"))?;
+                    edits.insert(
+                        Slot::Message(id, seq),
+                        Some(Definition::Message {
+                            name: name.clone(),
+                            payload: payload.clone(),
+                            due,
+                            every,
+                        }),
+                    );
+                }
+                if count == 0 {
+                    return read(Reply::Number(0));
+                }
+                output = Reply::Number(if direct { seq } else { count as u64 });
+            }
+            (Some("claim"), [target, duration, token]) => {
+                let id = decode::identity(target)?;
+                self.existing(&id)?;
+                let renew = match token {
+                    Term::Nil => None,
+                    Term::Str(t) => Some(t.as_str()),
+                    _ => return Err(invalid("token")),
+                };
+                return read(Reply::Lease(self.actors.claim(
+                    id,
+                    positive(duration)? as u64,
+                    renew,
+                )?));
+            }
+            (Some("release"), [target, Term::Str(token)]) => {
+                let id = decode::identity(target)?;
+                self.actors.authorize(&id, token)?;
+                self.actors.release(&id);
+                return read(Reply::Done);
+            }
+            (Some("peek"), [target, Term::Str(token)]) => {
+                let id = decode::identity(target)?;
+                self.actors.authorize(&id, token)?;
+                if let Some(((due, n), Definition::Message { name, payload, .. })) =
+                    self.actors.queues.get(&id).and_then(|q| q.first_key_value())
+                {
+                    let delay = due.saturating_sub(now());
+                    if delay > 0 {
+                        return read(Reply::Pending(Some(delay as u64)));
+                    }
+                    self.actors.leases.get_mut(&id).unwrap().inflight = Some((*due, *n));
+                    return read(Reply::Mail(*n, name.clone(), payload.clone()));
+                }
+                return read(Reply::Pending(None));
+            }
+            (Some("ack"), [target, Term::Str(token), seq, update, Term::Bool(repeat)]) => {
+                let update = if *update == Term::Nil {
+                    None
+                } else {
+                    Some(fields(update)?)
+                };
+                let out = self.handle_mail(decode::identity(target)?, token, integer(seq)? as u64, update, *repeat)?;
+                return Ok((Reply::Result(out.output), out.notifications));
+            }
+            _ => return Err(invalid("invalid command or arguments")),
+        }
+        for (slot, definition) in &edits {
+            if let Some(def @ (Definition::Action(_) | Definition::Reaction { .. })) = definition {
+                prepared = Some(self.compile_program(slot, def)?);
+            }
+        }
+        let outcome = self.commit(changes, vec![], edits, Output::None, false)?;
+        if let Some(program) = prepared {
+            self.install_program(program);
+        }
+        Ok((output, outcome.notifications))
+    }
+}

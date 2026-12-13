@@ -1,0 +1,17 @@
+[package]
+name = "entia_db_nif"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Adattatore Rustler di EntiaDB"
+
+[lib]
+name = "entia_db_nif"
+crate-type = ["cdylib"]
+# La NIF si collega ai simboli della BEAM: si prova con ExUnit.
+test = false
+doctest = false
+
+[dependencies]
+entia_db_core = { path = "../entia_db_core" }
+rustler = "0.39"

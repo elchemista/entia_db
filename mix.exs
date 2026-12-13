@@ -1,0 +1,45 @@
+defmodule EntiaDB.MixProject do
+  use Mix.Project
+
+  @version "0.1.1"
+
+  def project do
+    [
+      app: :entia_db,
+      version: @version,
+      elixir: "~> 1.17",
+      start_permanent: Mix.env() == :prod,
+      deps: deps(),
+      aliases: aliases(),
+      description: "Database reattivo a oggetti per Elixir con motore Rust",
+      docs: [main: "EntiaDB"]
+    ]
+  end
+
+  def cli do
+    [preferred_envs: [check: :test]]
+  end
+
+  def application do
+    [extra_applications: [:logger], mod: {EntiaDB.Application, []}]
+  end
+
+  # `mix check` esegue format, lint e test di Rust ed Elixir.
+  defp aliases do
+    [
+      check: [
+        "format --check-formatted",
+        "cmd --cd native cargo fmt --all --check",
+        "cmd --cd native cargo clippy --workspace --all-targets -- -D warnings",
+        "cmd --cd native cargo test --workspace",
+        "test"
+      ]
+    ]
+  end
+
+  defp deps do
+    [
+      {:rustler, "~> 0.38.0", runtime: false}
+    ]
+  end
+end

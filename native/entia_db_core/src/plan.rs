@@ -1,0 +1,258 @@
+//! Validazione dell'AST e piani preparati.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::ast::*;
+use crate::error::{Error, Phase, Result};
+use crate::value::{check_name_len, check_value, limits};
+
+/// Uso di un parametro nell'azione.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamUse {
+    /// Valore scalare: `$cost`.
+    Value,
+    /// Oggetto: identità `{:object, tipo, id}` o `ObjectRef`.
+    Object,
+}
+
+/// Piano verificato e riutilizzabile, legato all'istanza che lo ha preparato.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Plan {
+    pub(crate) instance: u64,
+    pub action: Action,
+    pub params: BTreeMap<String, ParamUse>,
+}
+
+impl Plan {
+    pub fn instance(&self) -> u64 {
+        self.instance
+    }
+}
+
+/// Verifica forma, nomi, limiti e uso dei parametri. Testo e AST passano da qui.
+pub fn validate(mut action: Action, instance: u64) -> Result<Plan> {
+    if action.stmts.len() > limits::MAX_STATEMENTS {
+        return Err(Error::new(
+            "limit_exceeded",
+            Phase::Validate,
+            format!("an action is limited to {} statements", limits::MAX_STATEMENTS),
+        ));
+    }
+    let mut v = Validator {
+        params: BTreeMap::new(),
+    };
+    let mut results = 0;
+    let mut emits = 0;
+    for stmt in &mut action.stmts {
+        let loc = stmt.loc.clone();
+        v.stmt(&mut stmt.kind).map_err(|e| loc.attach(e))?;
+        if stmt.kind.produces_result() {
+            results += 1;
+            if results > 1 {
+                return Err(loc.attach(Error::new(
+                    "duplicate_argument",
+                    Phase::Validate,
+                    "an action can produce only one result (GET or RETURN)",
+                )));
+            }
+        }
+        if matches!(stmt.kind, StmtKind::Emit { .. }) {
+            emits += 1;
+            if emits > limits::MAX_EVENTS {
+                return Err(loc.attach(Error::new(
+                    "limit_exceeded",
+                    Phase::Validate,
+                    "too many EMIT statements",
+                )));
+            }
+        }
+    }
+    Ok(Plan {
+        instance,
+        action,
+        params: v.params,
+    })
+}
+
+struct Validator {
+    params: BTreeMap<String, ParamUse>,
+}
+
+fn unique_names<'a>(names: impl Iterator<Item = &'a String>, what: &str) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for n in names {
+        check_name_len(n, what)?;
+        if !seen.insert(n.as_str()) {
+            return Err(Error::new(
+                "duplicate_argument",
+                Phase::Validate,
+                format!("{what} `{n}` given twice"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl Validator {
+    fn param(&mut self, name: &str, usage: ParamUse) -> Result<()> {
+        check_name_len(name, "parameter name")?;
+        match self.params.get(name) {
+            Some(prev) if *prev != usage => Err(Error::new(
+                "invalid_param",
+                Phase::Validate,
+                format!("parameter `${name}` is used both as an object and as a value"),
+            )),
+            _ => {
+                self.params.insert(name.to_string(), usage);
+                Ok(())
+            }
+        }
+    }
+
+    fn stmt(&mut self, kind: &mut StmtKind) -> Result<()> {
+        match kind {
+            StmtKind::Require(e) => self.expr(e),
+            StmtKind::Create { target, fields } | StmtKind::Update { target, fields } => {
+                self.target(target)?;
+                self.assigns(fields, "field")
+            }
+            StmtKind::Get { target, fields, .. } | StmtKind::ReturnRef { target, fields } => {
+                self.target(target)?;
+                if let Some(f) = fields {
+                    unique_names(f.iter(), "field")?;
+                }
+                Ok(())
+            }
+            StmtKind::Delete(target) => self.target(target),
+            StmtKind::Set { field, value: e }
+            | StmtKind::Increase { field, by: e }
+            | StmtKind::Decrease { field, by: e } => {
+                self.field(field)?;
+                self.expr(e)
+            }
+            StmtKind::Remove(field) => self.field(field),
+            StmtKind::Link {
+                source, target, kind, ..
+            } => {
+                self.target(source)?;
+                self.target(target)?;
+                check_name_len(kind, "relation")
+            }
+            StmtKind::Join { target, group } | StmtKind::Leave { target, group } => {
+                self.target(target)?;
+                self.group(group)
+            }
+            StmtKind::Move { target, from, to } => {
+                self.target(target)?;
+                self.group(from)?;
+                self.group(to)
+            }
+            StmtKind::Send {
+                target,
+                name,
+                fields,
+                delay_ms,
+            } => {
+                if *delay_ms < 0 {
+                    return Err(Error::new("invalid_param", Phase::Validate, "negative delay"));
+                }
+                self.target(target)?;
+                check_name_len(name, "message name")?;
+                self.assigns(fields, "message field")
+            }
+            StmtKind::Emit { name, fields } => {
+                check_name_len(name, "event name")?;
+                self.assigns(fields, "event field")
+            }
+            StmtKind::Return(items) => {
+                for item in items.iter() {
+                    self.expr(&item.expr)?;
+                }
+                if items.len() > 1 || items[0].name.is_some() {
+                    for item in items.iter_mut() {
+                        if item.name.is_none() {
+                            item.name = Some(default_name(&item.expr).ok_or_else(|| {
+                                Error::new(
+                                    "syntax_error",
+                                    Phase::Validate,
+                                    "a computed RETURN value needs a name: use `AS name`",
+                                )
+                            })?);
+                        }
+                    }
+                    unique_names(items.iter().filter_map(|i| i.name.as_ref()), "result name")?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn assigns(&mut self, fields: &Assigns, what: &str) -> Result<()> {
+        unique_names(fields.iter().map(|(n, _)| n), what)?;
+        if fields.len() > limits::MAX_FIELDS_PER_OBJECT {
+            return Err(Error::new("limit_exceeded", Phase::Validate, "too many fields"));
+        }
+        for (n, e) in fields {
+            if n == "id" {
+                return Err(Error::new(
+                    "invalid_ast",
+                    Phase::Validate,
+                    "`id` is part of the identity and cannot be used as a field",
+                ));
+            }
+            self.expr(e)?;
+        }
+        Ok(())
+    }
+
+    fn target(&mut self, target: &Target) -> Result<()> {
+        match target {
+            Target::Param(p) => self.param(p, ParamUse::Object),
+            Target::Literal { ty, id } => {
+                check_name_len(ty, "type name")?;
+                self.expr(id)
+            }
+        }
+    }
+
+    fn field(&mut self, field: &FieldRef) -> Result<()> {
+        check_name_len(&field.field, "field name")?;
+        self.target(&field.target)
+    }
+
+    fn group(&mut self, group: &GroupRef) -> Result<()> {
+        check_name_len(&group.name, "group name")?;
+        self.expr(&group.key)
+    }
+
+    fn expr(&mut self, e: &Expr) -> Result<()> {
+        match e {
+            Expr::Lit(v) => check_value(v),
+            Expr::Param(p) => self.param(p, ParamUse::Value),
+            Expr::Field(f) => self.field(f),
+            Expr::Id(t) | Expr::Exists(t) => self.target(t),
+            Expr::Not(a) | Expr::Neg(a) => self.expr(a),
+            Expr::Bin(_, a, b) => {
+                self.expr(a)?;
+                self.expr(b)
+            }
+            Expr::Is(t, ty) => {
+                check_name_len(ty, "type name")?;
+                self.target(t)
+            }
+            Expr::InGroup(t, g) => {
+                self.target(t)?;
+                self.group(g)
+            }
+        }
+    }
+}
+
+fn default_name(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Field(f) => Some(f.field.clone()),
+        Expr::Id(_) => Some("id".to_string()),
+        Expr::Param(p) => Some(p.clone()),
+        _ => None,
+    }
+}

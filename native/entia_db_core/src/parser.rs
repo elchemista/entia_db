@@ -1,0 +1,791 @@
+//! Parser a discesa ricorsiva per il testo EAL. Produce lo stesso AST
+//! accettato in forma strutturata.
+
+use crate::ast::*;
+use crate::error::{Error, Phase, Pos, Result};
+use crate::lexer::{tokenize, Tok, Token};
+use crate::subscription::{EventMask, Selector, WatchSpec};
+use crate::value::{limits, Group, Identity, Key, Value};
+
+/// Analizza un'azione: `[VALIDATE | SIMULATE] (ATOMIC … END | istruzione)`.
+pub fn parse_action(src: &str) -> Result<Action> {
+    let mut p = Parser::new(src)?;
+    let mode = if p.eat_kw("VALIDATE") {
+        Mode::Validate
+    } else if p.eat_kw("SIMULATE") {
+        Mode::Simulate
+    } else {
+        Mode::Execute
+    };
+    let action = if p.eat_kw("ATOMIC") {
+        let mut stmts = Vec::new();
+        p.skip_semis();
+        while !p.at_kw("END") {
+            if p.peek() == &Tok::Eof {
+                return Err(p.err("expected `END` to close the `ATOMIC` block"));
+            }
+            stmts.push(p.stmt()?);
+            p.skip_semis();
+        }
+        p.expect_kw("END")?;
+        Action {
+            mode,
+            atomic: true,
+            stmts,
+        }
+    } else {
+        let stmt = p.stmt()?;
+        Action {
+            mode,
+            atomic: false,
+            stmts: vec![stmt],
+        }
+    };
+    p.skip_semis();
+    p.expect_eof()?;
+    Ok(action)
+}
+
+/// Analizza una sottoscrizione `WATCH`.
+pub fn parse_watch(src: &str) -> Result<WatchSpec> {
+    let mut p = Parser::new(src)?;
+    p.expect_kw("WATCH")?;
+    let selector = if p.at_kw("AGGREGATE") || p.at_kw("DYNAMIC") {
+        let kind = if p.eat_kw("DYNAMIC") {
+            crate::db::views::DYNAMIC
+        } else {
+            p.expect_kw("AGGREGATE")?;
+            crate::db::views::TOTAL
+        };
+        Selector::Group {
+            ty: None,
+            group: crate::db::views::named(kind, &p.name("view name")?),
+        }
+    } else if p.eat_kw("RELATIONS") {
+        let incoming = p.eat_kw("INCOMING");
+        if !incoming {
+            p.expect_kw("OUTGOING")?;
+        }
+        let kind = p.name("relation name")?;
+        p.expect_kw("OF")?;
+        let ty = p.name("type")?;
+        p.expect(Tok::LParen)?;
+        let id = Identity::new(ty, p.literal_key()?);
+        p.expect(Tok::RParen)?;
+        Selector::Group {
+            ty: None,
+            group: crate::relation::edge(&id, &kind, incoming),
+        }
+    } else if p.eat_kw("EVENTS") {
+        match p.peek().clone() {
+            Tok::Str(name) => {
+                p.next();
+                Selector::Events(Some(name))
+            }
+            _ => Selector::Events(None),
+        }
+    } else if p.eat_kw("IN") {
+        let mut groups = vec![p.literal_group()?];
+        while p.eat_kw("AND") {
+            groups.push(p.literal_group()?);
+        }
+        if groups.len() == 1 {
+            Selector::Group {
+                ty: None,
+                group: groups.remove(0),
+            }
+        } else {
+            Selector::Intersection(groups)
+        }
+    } else if p.peek() == &Tok::Star {
+        p.next();
+        p.expect_kw("IN")?;
+        Selector::Group {
+            ty: None,
+            group: p.literal_group()?,
+        }
+    } else {
+        let ty = p.name("an object type")?;
+        if p.peek() == &Tok::LParen {
+            p.next();
+            let key = p.literal_key()?;
+            p.expect(Tok::RParen)?;
+            Selector::Object(Identity::new(ty, key))
+        } else if p.eat_kw("IN") {
+            Selector::Group {
+                ty: Some(ty),
+                group: p.literal_group()?,
+            }
+        } else {
+            Selector::Type(ty)
+        }
+    };
+    let mut spec = WatchSpec {
+        selector,
+        filter: None,
+        fields: None,
+        on: EventMask::ALL,
+    };
+    let mut seen_where = false;
+    let mut seen_return = false;
+    let mut seen_on = false;
+    loop {
+        let pos = p.pos();
+        if p.eat_kw("WHERE") {
+            if std::mem::replace(&mut seen_where, true) {
+                return Err(dup("WHERE", pos));
+            }
+            let field = p.name("a field name")?;
+            let op = match p.peek() {
+                Tok::Eq => "eq",
+                Tok::Ne => "ne",
+                Tok::Lt => "lt",
+                Tok::Le => "le",
+                Tok::Gt => "gt",
+                Tok::Ge => "ge",
+                _ => return Err(p.err("expected a comparison operator")),
+            };
+            p.next();
+            spec.predicate(op, field, p.literal_value()?)?;
+        } else if p.eat_kw("RETURN") {
+            if std::mem::replace(&mut seen_return, true) {
+                return Err(dup("RETURN", pos));
+            }
+            spec.fields = Some(p.name_list()?);
+        } else if p.eat_kw("ON") {
+            if std::mem::replace(&mut seen_on, true) {
+                return Err(dup("ON", pos));
+            }
+            let mut mask = EventMask::NONE;
+            loop {
+                let pos = p.pos();
+                let flag = if p.eat_kw("ENTER") {
+                    &mut mask.enter
+                } else if p.eat_kw("CHANGE") {
+                    &mut mask.change
+                } else if p.eat_kw("EXIT") {
+                    &mut mask.exit
+                } else {
+                    return Err(p.err("expected `ENTER`, `CHANGE` or `EXIT`"));
+                };
+                if std::mem::replace(flag, true) {
+                    return Err(Error::new("duplicate_argument", Phase::Parse, "event kind listed twice").at(pos));
+                }
+                if p.peek() != &Tok::Comma {
+                    break;
+                }
+                p.next();
+            }
+            spec.on = mask;
+        } else {
+            break;
+        }
+    }
+    p.skip_semis();
+    p.expect_eof()?;
+    Ok(spec)
+}
+
+fn dup(clause: &str, pos: Pos) -> Error {
+    Error::new("duplicate_argument", Phase::Parse, format!("`{clause}` given twice")).at(pos)
+}
+
+const KEYWORDS: &[&str] = &[
+    "ATOMIC", "END", "VALIDATE", "SIMULATE", "REQUIRE", "CREATE", "WITH", "GET", "REF", "FIELDS", "UPDATE", "SET",
+    "TO", "REMOVE", "INCREASE", "DECREASE", "BY", "DELETE", "JOIN", "LEAVE", "MOVE", "FROM", "GROUP", "EMIT", "RETURN",
+    "AS", "IS", "IN", "EXISTS", "NOT", "AND", "OR", "TRUE", "FALSE", "NULL", "WATCH", "WHERE", "ON", "ENTER", "CHANGE",
+    "EXIT", "EVENTS",
+];
+
+struct Parser {
+    toks: Vec<Token>,
+    i: usize,
+    depth: usize,
+}
+
+impl Parser {
+    fn new(src: &str) -> Result<Self> {
+        Ok(Parser {
+            toks: tokenize(src)?,
+            i: 0,
+            depth: 0,
+        })
+    }
+
+    fn peek(&self) -> &Tok {
+        &self.toks[self.i].tok
+    }
+
+    fn peek_at(&self, n: usize) -> &Tok {
+        &self.toks[(self.i + n).min(self.toks.len() - 1)].tok
+    }
+
+    fn pos(&self) -> Pos {
+        self.toks[self.i].pos
+    }
+
+    fn next(&mut self) -> Tok {
+        let t = self.toks[self.i].tok.clone();
+        if self.i < self.toks.len() - 1 {
+            self.i += 1;
+        }
+        t
+    }
+
+    fn err(&self, msg: impl Into<String>) -> Error {
+        let msg = msg.into();
+        Error::new(
+            "syntax_error",
+            Phase::Parse,
+            format!("{msg}, found {}", self.peek().describe()),
+        )
+        .at(self.pos())
+    }
+
+    fn at_kw(&self, kw: &str) -> bool {
+        matches!(self.peek(), Tok::Ident(w) if w.eq_ignore_ascii_case(kw))
+    }
+
+    fn eat_kw(&mut self, kw: &str) -> bool {
+        if self.at_kw(kw) {
+            self.next();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_kw(&mut self, kw: &str) -> Result<()> {
+        if self.eat_kw(kw) {
+            Ok(())
+        } else {
+            Err(self.err(format!("expected `{kw}`")))
+        }
+    }
+
+    fn expect(&mut self, tok: Tok) -> Result<()> {
+        if *self.peek() == tok {
+            self.next();
+            Ok(())
+        } else {
+            Err(self.err(format!("expected {}", tok.describe())))
+        }
+    }
+
+    fn expect_eof(&mut self) -> Result<()> {
+        if *self.peek() == Tok::Eof {
+            Ok(())
+        } else {
+            Err(self.err("expected end of input"))
+        }
+    }
+
+    fn skip_semis(&mut self) {
+        while *self.peek() == Tok::Semi {
+            self.next();
+        }
+    }
+
+    /// Nome di tipo, campo o gruppo. Accetta qualsiasi identificatore,
+    /// comprese le parole chiave, perché la posizione lo rende univoco.
+    fn name(&mut self, what: &str) -> Result<String> {
+        match self.peek().clone() {
+            Tok::Ident(w) => {
+                if w.len() > limits::MAX_NAME_BYTES {
+                    return Err(Error::new("limit_exceeded", Phase::Parse, "name too long").at(self.pos()));
+                }
+                self.next();
+                Ok(w)
+            }
+            _ => Err(self.err(format!("expected {what}"))),
+        }
+    }
+
+    fn name_list(&mut self) -> Result<Vec<String>> {
+        let mut names = vec![self.name("a field name")?];
+        while *self.peek() == Tok::Comma {
+            self.next();
+            names.push(self.name("a field name")?);
+        }
+        Ok(names)
+    }
+
+    fn enter(&mut self) -> Result<()> {
+        self.depth += 1;
+        if self.depth > limits::MAX_DEPTH {
+            return Err(Error::new("limit_exceeded", Phase::Parse, "expression nested too deeply").at(self.pos()));
+        }
+        Ok(())
+    }
+
+    fn stmt(&mut self) -> Result<Stmt> {
+        let pos = self.pos();
+        let kw = match self.peek() {
+            Tok::Ident(w) => w.to_ascii_uppercase(),
+            _ => return Err(self.err("expected a statement")),
+        };
+        self.next();
+        let kind = match kw.as_str() {
+            "REQUIRE" => StmtKind::Require(self.expr()?),
+            "CREATE" => {
+                let target = self.target()?;
+                let fields = if self.eat_kw("WITH") {
+                    self.assigns()?
+                } else {
+                    Vec::new()
+                };
+                StmtKind::Create { target, fields }
+            }
+            "GET" => {
+                let as_ref = self.eat_kw("REF");
+                let target = self.target()?;
+                let fields = if self.eat_kw("FIELDS") {
+                    Some(self.name_list()?)
+                } else {
+                    None
+                };
+                StmtKind::Get { target, fields, as_ref }
+            }
+            "UPDATE" => {
+                let target = self.target()?;
+                self.expect_kw("SET")?;
+                StmtKind::Update {
+                    target,
+                    fields: self.assigns()?,
+                }
+            }
+            "DELETE" => StmtKind::Delete(self.target()?),
+            "SET" => {
+                let field = self.field_ref()?;
+                self.expect_kw("TO")?;
+                StmtKind::Set {
+                    field,
+                    value: self.expr()?,
+                }
+            }
+            "REMOVE" => StmtKind::Remove(self.field_ref()?),
+            "INCREASE" | "DECREASE" => {
+                let field = self.field_ref()?;
+                self.expect_kw("BY")?;
+                let by = self.expr()?;
+                if kw == "INCREASE" {
+                    StmtKind::Increase { field, by }
+                } else {
+                    StmtKind::Decrease { field, by }
+                }
+            }
+            "LINK" | "UNLINK" => {
+                let source = self.target()?;
+                let remove = kw == "UNLINK";
+                self.expect_kw(if remove { "FROM" } else { "TO" })?;
+                let target = self.target()?;
+                self.expect_kw("AS")?;
+                StmtKind::Link {
+                    source,
+                    target,
+                    kind: self.name("relation")?,
+                    remove,
+                }
+            }
+            "JOIN" => {
+                let target = self.target()?;
+                self.expect_kw("TO")?;
+                StmtKind::Join {
+                    target,
+                    group: self.group()?,
+                }
+            }
+            "LEAVE" => {
+                let target = self.target()?;
+                self.expect_kw("FROM")?;
+                StmtKind::Leave {
+                    target,
+                    group: self.group()?,
+                }
+            }
+            "MOVE" => {
+                let target = self.target()?;
+                self.expect_kw("FROM")?;
+                let from = self.group()?;
+                self.expect_kw("TO")?;
+                StmtKind::Move {
+                    target,
+                    from,
+                    to: self.group()?,
+                }
+            }
+            "SEND" => {
+                let name = match self.next() {
+                    Tok::Str(s) | Tok::Ident(s) => s,
+                    _ => {
+                        self.i -= 1;
+                        return Err(self.err("expected a message name"));
+                    }
+                };
+                self.expect_kw("TO")?;
+                let target = self.target()?;
+                let fields = if self.eat_kw("WITH") {
+                    self.assigns()?
+                } else {
+                    Vec::new()
+                };
+                let delay_ms = if self.eat_kw("AFTER") {
+                    let Value::Int(n) = self.literal_value()? else {
+                        return Err(self.err("expected an integer delay"));
+                    };
+                    let unit = if self.eat_kw("SECONDS") {
+                        1000
+                    } else if self.eat_kw("MINUTES") {
+                        60000
+                    } else {
+                        self.expect_kw("MILLISECONDS")?;
+                        1
+                    };
+                    n.checked_mul(unit).ok_or_else(|| self.err("delay overflow"))?
+                } else {
+                    0
+                };
+                StmtKind::Send {
+                    target,
+                    name,
+                    fields,
+                    delay_ms,
+                }
+            }
+            "EMIT" => {
+                let name = match self.next() {
+                    Tok::Str(s) | Tok::Ident(s) => s,
+                    _ => {
+                        self.i -= 1;
+                        return Err(self.err("expected an event name"));
+                    }
+                };
+                let fields = if self.eat_kw("WITH") {
+                    self.assigns()?
+                } else {
+                    Vec::new()
+                };
+                StmtKind::Emit { name, fields }
+            }
+            "RETURN" => {
+                if self.eat_kw("REF") {
+                    let target = self.target()?;
+                    let fields = if self.eat_kw("FIELDS") {
+                        Some(self.name_list()?)
+                    } else {
+                        None
+                    };
+                    StmtKind::ReturnRef { target, fields }
+                } else {
+                    let mut items = vec![self.return_item()?];
+                    while *self.peek() == Tok::Comma {
+                        self.next();
+                        items.push(self.return_item()?);
+                    }
+                    StmtKind::Return(items)
+                }
+            }
+            _ => {
+                self.i -= 1;
+                return Err(self.err("expected a statement"));
+            }
+        };
+        Ok(Stmt {
+            kind,
+            loc: Loc::Text(pos),
+        })
+    }
+
+    fn return_item(&mut self) -> Result<ReturnItem> {
+        let expr = self.expr()?;
+        let name = if self.eat_kw("AS") {
+            Some(self.name("a result name")?)
+        } else {
+            None
+        };
+        Ok(ReturnItem { expr, name })
+    }
+
+    fn assigns(&mut self) -> Result<Assigns> {
+        let mut out = Vec::new();
+        loop {
+            let name = self.name("a field name")?;
+            self.expect(Tok::Eq)?;
+            out.push((name, self.expr()?));
+            if *self.peek() != Tok::Comma {
+                return Ok(out);
+            }
+            self.next();
+        }
+    }
+
+    fn target(&mut self) -> Result<Target> {
+        match self.peek().clone() {
+            Tok::Param(name) => {
+                self.next();
+                Ok(Target::Param(name))
+            }
+            Tok::Ident(ty) if *self.peek_at(1) == Tok::LParen => {
+                self.next();
+                self.next();
+                let id = self.expr()?;
+                self.expect(Tok::RParen)?;
+                Ok(Target::Literal { ty, id: Box::new(id) })
+            }
+            _ => Err(self.err("expected an object (`$param` or `type(id)`)")),
+        }
+    }
+
+    fn field_ref(&mut self) -> Result<FieldRef> {
+        let target = self.target()?;
+        self.expect(Tok::Dot)?;
+        let field = self.name("a field name")?;
+        if field == "id" {
+            return Err(Error::new(
+                "syntax_error",
+                Phase::Parse,
+                "`id` is part of the identity and cannot be modified",
+            )
+            .at(self.pos()));
+        }
+        Ok(FieldRef { target, field })
+    }
+
+    fn group(&mut self) -> Result<GroupRef> {
+        self.expect_kw("GROUP")?;
+        let name = self.name("a group name")?;
+        self.expect(Tok::LParen)?;
+        let key = self.expr()?;
+        self.expect(Tok::RParen)?;
+        Ok(GroupRef { name, key })
+    }
+
+    fn literal_group(&mut self) -> Result<Group> {
+        self.expect_kw("GROUP")?;
+        let name = self.name("a group name")?;
+        self.expect(Tok::LParen)?;
+        let key = self.literal_key()?;
+        self.expect(Tok::RParen)?;
+        Ok(Group::new(name, key))
+    }
+
+    fn literal_key(&mut self) -> Result<Key> {
+        let pos = self.pos();
+        Key::from_value(&self.literal_value()?).map_err(|e| e.with_phase(Phase::Parse).at(pos))
+    }
+
+    fn literal_value(&mut self) -> Result<Value> {
+        let neg = if *self.peek() == Tok::Minus {
+            self.next();
+            true
+        } else {
+            false
+        };
+        let pos = self.pos();
+        let v = match self.next() {
+            Tok::Int(i) => int_literal(i, neg, pos)?,
+            Tok::Float(x) => Value::Float(if neg { -x } else { x }),
+            Tok::Str(s) if !neg => Value::str(&s),
+            Tok::Ident(w) if !neg && w.eq_ignore_ascii_case("TRUE") => Value::Bool(true),
+            Tok::Ident(w) if !neg && w.eq_ignore_ascii_case("FALSE") => Value::Bool(false),
+            Tok::Ident(w) if !neg && w.eq_ignore_ascii_case("NULL") => Value::Null,
+            _ => {
+                self.i -= 1;
+                return Err(self.err("expected a literal value"));
+            }
+        };
+        Ok(v)
+    }
+
+    // expr := or
+    fn expr(&mut self) -> Result<Expr> {
+        self.enter()?;
+        let e = self.or_expr();
+        self.depth -= 1;
+        e
+    }
+
+    fn or_expr(&mut self) -> Result<Expr> {
+        let mut left = self.and_expr()?;
+        while self.eat_kw("OR") {
+            let right = self.and_expr()?;
+            left = Expr::Bin(BinOp::Or, Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn and_expr(&mut self) -> Result<Expr> {
+        let mut left = self.not_expr()?;
+        while self.eat_kw("AND") {
+            let right = self.not_expr()?;
+            left = Expr::Bin(BinOp::And, Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn not_expr(&mut self) -> Result<Expr> {
+        if self.eat_kw("NOT") {
+            self.enter()?;
+            let inner = self.not_expr()?;
+            self.depth -= 1;
+            return Ok(Expr::Not(Box::new(inner)));
+        }
+        self.cmp_expr()
+    }
+
+    fn cmp_expr(&mut self) -> Result<Expr> {
+        let left = self.add_expr()?;
+        let op = match self.peek() {
+            Tok::Eq => BinOp::Eq,
+            Tok::Ne => BinOp::Ne,
+            Tok::Lt => BinOp::Lt,
+            Tok::Le => BinOp::Le,
+            Tok::Gt => BinOp::Gt,
+            Tok::Ge => BinOp::Ge,
+            _ => return Ok(left),
+        };
+        self.next();
+        let right = self.add_expr()?;
+        if matches!(self.peek(), Tok::Eq | Tok::Ne | Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge) {
+            return Err(self.err("comparisons cannot be chained"));
+        }
+        Ok(Expr::Bin(op, Box::new(left), Box::new(right)))
+    }
+
+    fn add_expr(&mut self) -> Result<Expr> {
+        let mut left = self.mul_expr()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Plus => BinOp::Add,
+                Tok::Minus => BinOp::Sub,
+                _ => return Ok(left),
+            };
+            self.next();
+            let right = self.mul_expr()?;
+            left = Expr::Bin(op, Box::new(left), Box::new(right));
+        }
+    }
+
+    fn mul_expr(&mut self) -> Result<Expr> {
+        let mut left = self.unary()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Star => BinOp::Mul,
+                Tok::Slash => BinOp::Div,
+                _ => return Ok(left),
+            };
+            self.next();
+            let right = self.unary()?;
+            left = Expr::Bin(op, Box::new(left), Box::new(right));
+        }
+    }
+
+    fn unary(&mut self) -> Result<Expr> {
+        if *self.peek() == Tok::Minus {
+            let pos = self.pos();
+            self.next();
+            if let Tok::Int(i) = *self.peek() {
+                self.next();
+                return Ok(Expr::Lit(int_literal(i, true, pos)?));
+            }
+            if let Tok::Float(x) = *self.peek() {
+                self.next();
+                return Ok(Expr::Lit(Value::Float(-x)));
+            }
+            self.enter()?;
+            let inner = self.unary()?;
+            self.depth -= 1;
+            return Ok(Expr::Neg(Box::new(inner)));
+        }
+        self.primary()
+    }
+
+    fn primary(&mut self) -> Result<Expr> {
+        let pos = self.pos();
+        match self.peek().clone() {
+            Tok::Int(i) => {
+                self.next();
+                Ok(Expr::Lit(int_literal(i, false, pos)?))
+            }
+            Tok::Float(x) => {
+                self.next();
+                Ok(Expr::Lit(Value::Float(x)))
+            }
+            Tok::Str(s) => {
+                self.next();
+                Ok(Expr::Lit(Value::str(&s)))
+            }
+            Tok::LParen => {
+                self.next();
+                let e = self.expr()?;
+                self.expect(Tok::RParen)?;
+                Ok(e)
+            }
+            Tok::Ident(w) if w.eq_ignore_ascii_case("TRUE") => {
+                self.next();
+                Ok(Expr::Lit(Value::Bool(true)))
+            }
+            Tok::Ident(w) if w.eq_ignore_ascii_case("FALSE") => {
+                self.next();
+                Ok(Expr::Lit(Value::Bool(false)))
+            }
+            Tok::Ident(w) if w.eq_ignore_ascii_case("NULL") => {
+                self.next();
+                Ok(Expr::Lit(Value::Null))
+            }
+            Tok::Ident(w) if w.eq_ignore_ascii_case("EXISTS") => {
+                self.next();
+                Ok(Expr::Exists(self.target()?))
+            }
+            Tok::Param(_) | Tok::Ident(_) => {
+                if let Tok::Ident(w) = self.peek() {
+                    let upper = w.to_ascii_uppercase();
+                    if KEYWORDS.contains(&upper.as_str()) && *self.peek_at(1) != Tok::LParen {
+                        return Err(self.err("expected an expression"));
+                    }
+                }
+                let target = self.target()?;
+                self.target_suffix(target)
+            }
+            _ => Err(self.err("expected an expression")),
+        }
+    }
+
+    fn target_suffix(&mut self, target: Target) -> Result<Expr> {
+        if *self.peek() == Tok::Dot {
+            self.next();
+            let field = self.name("a field name")?;
+            return Ok(if field == "id" {
+                Expr::Id(target)
+            } else {
+                Expr::Field(FieldRef { target, field })
+            });
+        }
+        if self.eat_kw("IS") {
+            return Ok(Expr::Is(target, self.name("an object type")?));
+        }
+        if self.at_kw("IN") && matches!(self.peek_at(1), Tok::Ident(w) if w.eq_ignore_ascii_case("GROUP")) {
+            self.next();
+            return Ok(Expr::InGroup(target, Box::new(self.group()?)));
+        }
+        match target {
+            Target::Param(name) => Ok(Expr::Param(name)),
+            Target::Literal { .. } => {
+                Err(self.err("an object cannot be used as a value; use `.field`, `.id`, `IS` or `IN group`"))
+            }
+        }
+    }
+}
+
+fn int_literal(i: u64, neg: bool, pos: Pos) -> Result<Value> {
+    let out_of_range = || Error::new("out_of_range", Phase::Parse, "integer literal out of range").at(pos);
+    if neg {
+        if i == (i64::MAX as u64) + 1 {
+            Ok(Value::Int(i64::MIN))
+        } else {
+            i64::try_from(i).map(|v| Value::Int(-v)).map_err(|_| out_of_range())
+        }
+    } else {
+        i64::try_from(i).map(Value::Int).map_err(|_| out_of_range())
+    }
+}

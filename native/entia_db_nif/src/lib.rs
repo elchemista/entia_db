@@ -1,0 +1,1101 @@
+//! Adattatore Rustler di EntiaDB.
+//!
+//! Espone sei operazioni: `open`, `prepare`, `execute`, `subscribe`,
+//! `unsubscribe` e `close`. Il linguaggio e l'esecutore vivono in
+//! `entia_db_core`; qui si convertono solo termini, risorse ed errori.
+//! I nomi forniti dagli utenti restano binary: l'adattatore crea atomi solo
+//! dall'insieme chiuso dei codici di errore.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use entia_db_core as core;
+use rustler::types::tuple::{get_tuple, make_tuple};
+use rustler::{Atom, Encoder, Env, LocalPid, MapIterator, Monitor, Resource, ResourceArc, Term, TermType};
+
+mod atoms {
+    rustler::atoms! {
+        ok, error, nil, object, snapshot, delta, resync_required, enter, change, exit, event,
+        registered, wake, command, leased, pending, mail, binary, demand, aggregate,
+        delta_mode = "delta", reference, materialized,
+        fetch, fields, info, id, identity, revision, version, projection, instance, db_id,
+        log_start, history_capacity, history_count, objects, subscriptions, closed, result, changes, events, before, after,
+        params, value, all, unknown, group, groups, mode, validate, simulate,
+        execute_mode = "execute"
+    }
+}
+
+// ---- Risorse ----------------------------------------------------------
+
+struct Subscriber {
+    pid: LocalPid,
+    monitor: Option<Monitor>,
+    window: Option<u64>,
+    unacked: u64,
+}
+
+struct DbState {
+    db: Option<core::Database>,
+    subscribers: HashMap<u64, Subscriber>,
+    /// Messaggi pronti, in ordine di revisione, da inviare dopo il rilascio
+    /// del lock del database.
+    outbox: Vec<Outgoing>,
+}
+
+struct Outgoing {
+    pid: LocalPid,
+    id: u64,
+    message: core::Message,
+}
+
+/// Accesso al database con consegna differita delle notifiche.
+///
+/// Sotto il lock del database si fa solo la contabilità delle consegne. Alla
+/// fine della sessione, anche dopo un errore, si acquisisce il lock di
+/// consegna prima di rilasciare quello del database: la sessione successiva
+/// può eseguire il proprio commit mentre questa codifica e invia, ma i suoi
+/// messaggi partono solo dopo, nell'ordine delle revisioni.
+struct Session<'e, 'r> {
+    env: Env<'e>,
+    resource: &'r DbResource,
+    guard: Option<MutexGuard<'r, DbState>>,
+}
+
+impl<'e, 'r> Session<'e, 'r> {
+    fn new(env: Env<'e>, db: &'r DbResource) -> Self {
+        Session {
+            env,
+            resource: db,
+            guard: Some(db.lock()),
+        }
+    }
+}
+
+impl std::ops::Deref for Session<'_, '_> {
+    type Target = DbState;
+    fn deref(&self) -> &DbState {
+        self.guard.as_ref().expect("session is open")
+    }
+}
+
+impl std::ops::DerefMut for Session<'_, '_> {
+    fn deref_mut(&mut self) -> &mut DbState {
+        self.guard.as_mut().expect("session is open")
+    }
+}
+
+impl Drop for Session<'_, '_> {
+    fn drop(&mut self) {
+        let Some(mut guard) = self.guard.take() else { return };
+        let outbox = std::mem::take(&mut guard.outbox);
+        if outbox.is_empty() {
+            return;
+        }
+        let order = self.resource.delivery.lock().unwrap_or_else(|e| e.into_inner());
+        drop(guard);
+        for out in outbox {
+            let _ = self.env.send(&out.pid, encode_message(self.env, out.id, &out.message));
+        }
+        drop(order);
+    }
+}
+
+pub struct DbResource {
+    state: Mutex<DbState>,
+    /// Serializza l'invio delle notifiche fuori dal lock del database.
+    delivery: Mutex<()>,
+    /// Istanza del core, letta senza lock da `prepare`.
+    instance: u64,
+    closed: AtomicBool,
+    /// Sottoscrittori morti in attesa di rimozione. Il callback `down` gira
+    /// su uno scheduler normale e non deve attendere il lock del database,
+    /// che può restare acquisito per tutta la durata di un commit durevole.
+    pending_down: Mutex<Vec<Monitor>>,
+}
+
+impl DbResource {
+    /// Acquisisce il database e applica le rimozioni rimaste in sospeso.
+    fn lock(&self) -> MutexGuard<'_, DbState> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.apply_pending_down(&mut state);
+        state
+    }
+
+    fn apply_pending_down(&self, state: &mut DbState) {
+        let monitors = std::mem::take(&mut *self.pending_down.lock().unwrap_or_else(|e| e.into_inner()));
+        for monitor in monitors {
+            let ids: Vec<u64> = state
+                .subscribers
+                .iter()
+                .filter(|(_, s)| s.monitor == Some(monitor))
+                .map(|(id, _)| *id)
+                .collect();
+            for id in ids {
+                state.subscribers.remove(&id);
+                if let Some(db) = state.db.as_mut() {
+                    db.unsubscribe(id);
+                }
+            }
+        }
+    }
+}
+
+#[rustler::resource_impl]
+impl Resource for DbResource {
+    const IMPLEMENTS_DOWN: bool = true;
+
+    /// Alla morte di un sottoscrittore rilascia le sue sottoscrizioni: subito
+    /// se il database è libero, altrimenti alla prossima acquisizione del lock.
+    fn down<'a>(&'a self, _env: Env<'a>, _pid: LocalPid, monitor: Monitor) {
+        self.pending_down
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(monitor);
+        if let Ok(mut state) = self.state.try_lock() {
+            self.apply_pending_down(&mut state);
+        }
+    }
+}
+
+struct BinaryResource(Arc<Vec<u8>>);
+#[rustler::resource_impl]
+impl Resource for BinaryResource {}
+
+fn encode_binary<'a>(env: Env<'a>, bytes: Arc<Vec<u8>>) -> Term<'a> {
+    ResourceArc::new(BinaryResource(bytes))
+        .make_binary(env, |r| r.0.as_slice())
+        .encode(env)
+}
+
+pub struct PlanResource {
+    plan: core::Plan,
+}
+
+#[rustler::resource_impl]
+impl Resource for PlanResource {}
+
+pub struct RefResource {
+    snapshot: Arc<core::ObjectSnapshot>,
+    binary: std::sync::OnceLock<Arc<Vec<u8>>>,
+}
+
+#[rustler::resource_impl]
+impl Resource for RefResource {}
+
+pub struct SubResource {
+    db: ResourceArc<DbResource>,
+    id: u64,
+}
+
+#[rustler::resource_impl]
+impl Resource for SubResource {}
+
+// ---- Errori -----------------------------------------------------------
+
+fn encode_error<'a>(env: Env<'a>, err: &core::Error) -> Term<'a> {
+    let code = Atom::from_str(env, err.code)
+        .map(|a| a.encode(env))
+        .unwrap_or_else(|_| atoms::unknown().encode(env));
+    let phase = Atom::from_str(env, err.phase.as_str())
+        .map(|a| a.encode(env))
+        .unwrap_or_else(|_| atoms::unknown().encode(env));
+    let position = match err.position {
+        Some(p) => (p.line, p.column).encode(env),
+        None => atoms::nil().encode(env),
+    };
+    let path = match &err.path {
+        Some(p) => p.encode(env),
+        None => atoms::nil().encode(env),
+    };
+    let details = make_tuple(env, &[code, phase, err.message.encode(env), position, path]);
+    (atoms::error(), details).encode(env)
+}
+
+fn arg_error(message: impl Into<String>) -> core::Error {
+    core::Error::new("invalid_param", core::Phase::Validate, message)
+}
+
+type Res<T> = Result<T, core::Error>;
+
+fn reply<'a>(env: Env<'a>, result: Res<Term<'a>>) -> Term<'a> {
+    match result {
+        Ok(term) => term,
+        Err(err) => encode_error(env, &err),
+    }
+}
+
+// ---- Termini BEAM -> core --------------------------------------------
+
+fn to_core(term: Term, depth: usize) -> Res<core::Term> {
+    if depth > 64 {
+        return Err(core::Error::new(
+            "limit_exceeded",
+            core::Phase::Parse,
+            "term nested too deeply",
+        ));
+    }
+    Ok(match term.get_type() {
+        TermType::Atom => {
+            let name = term.atom_to_string().map_err(|_| arg_error("invalid atom"))?;
+            match name.as_str() {
+                "nil" => core::Term::Nil,
+                "true" => core::Term::Bool(true),
+                "false" => core::Term::Bool(false),
+                _ => core::Term::Atom(name),
+            }
+        }
+        TermType::Binary => core::Term::Str(
+            term.decode::<String>()
+                .map_err(|_| core::Error::new("type_error", core::Phase::Parse, "binaries must be valid UTF-8"))?,
+        ),
+        TermType::Integer => {
+            core::Term::Int(term.decode::<i64>().map_err(|_| {
+                core::Error::new("out_of_range", core::Phase::Parse, "integer outside the 64-bit range")
+            })?)
+        }
+        TermType::Float => core::Term::Float(term.decode::<f64>().map_err(|_| arg_error("invalid float"))?),
+        TermType::List => {
+            let items: Vec<Term> = term.decode().map_err(|_| arg_error("improper list"))?;
+            core::Term::List(items.into_iter().map(|t| to_core(t, depth + 1)).collect::<Res<_>>()?)
+        }
+        TermType::Tuple => {
+            let items = get_tuple(term).map_err(|_| arg_error("invalid tuple"))?;
+            core::Term::Tuple(items.into_iter().map(|t| to_core(t, depth + 1)).collect::<Res<_>>()?)
+        }
+        TermType::Map => {
+            let iter = MapIterator::new(term).ok_or_else(|| arg_error("invalid map"))?;
+            core::Term::Map(
+                iter.map(|(k, v)| Ok((to_core(k, depth + 1)?, to_core(v, depth + 1)?)))
+                    .collect::<Res<_>>()?,
+            )
+        }
+        other => {
+            return Err(core::Error::new(
+                "type_error",
+                core::Phase::Parse,
+                format!("unsupported term type {other:?}"),
+            ))
+        }
+    })
+}
+
+fn to_value(term: Term) -> Res<core::Value> {
+    core::decode::scalar(&to_core(term, 0)?).ok_or_else(|| {
+        core::Error::new(
+            "type_error",
+            core::Phase::Validate,
+            "values must be nil, booleans, numbers or strings",
+        )
+    })
+}
+
+fn to_identity(term: Term) -> Res<Option<core::Identity>> {
+    let Ok(items) = get_tuple(term) else { return Ok(None) };
+    match items.as_slice() {
+        [tag, ty, id] if tag.decode::<Atom>().is_ok_and(|a| a == atoms::object()) => {
+            let ty = match to_core(*ty, 0)? {
+                core::Term::Str(s) | core::Term::Atom(s) => s,
+                _ => return Err(arg_error("object types must be strings or atoms")),
+            };
+            let key = core::Key::from_value(&to_value(*id)?)?;
+            Ok(Some(core::Identity::new(ty, key)))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn param_name(term: Term) -> Res<String> {
+    match to_core(term, 0)? {
+        core::Term::Str(s) | core::Term::Atom(s) => Ok(s),
+        _ => Err(arg_error("parameter names must be strings or atoms")),
+    }
+}
+
+fn to_params(term: Term) -> Res<core::Params> {
+    let pairs: Vec<(Term, Term)> = if term.is_map() {
+        MapIterator::new(term)
+            .ok_or_else(|| arg_error("invalid map"))?
+            .collect()
+    } else if term.is_list() || term.is_empty_list() {
+        let items: Vec<Term> = term.decode().map_err(|_| arg_error("improper list"))?;
+        items
+            .into_iter()
+            .map(|t| match get_tuple(t).ok().as_deref() {
+                Some([k, v]) => Ok((*k, *v)),
+                _ => Err(arg_error("params must be a map or a keyword list")),
+            })
+            .collect::<Res<_>>()?
+    } else {
+        return Err(arg_error("params must be a map or a keyword list"));
+    };
+    let mut out = core::Params::new();
+    for (k, v) in pairs {
+        let name = param_name(k)?;
+        let param = if let Ok(r) = v.decode::<ResourceArc<RefResource>>() {
+            core::Param::Ref(Arc::clone(&r.snapshot))
+        } else if let Some(identity) = to_identity(v)? {
+            core::Param::Object(identity)
+        } else {
+            core::Param::Value(to_value(v)?)
+        };
+        if out.insert(name.clone(), param).is_some() {
+            return Err(core::Error::new(
+                "duplicate_argument",
+                core::Phase::Validate,
+                format!("parameter `{name}` given twice"),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+// ---- core -> termini BEAM --------------------------------------------
+
+fn encode_value<'a>(env: Env<'a>, v: &core::Value) -> Term<'a> {
+    match v {
+        core::Value::Null => atoms::nil().encode(env),
+        core::Value::Bool(b) => b.encode(env),
+        core::Value::Int(i) => i.encode(env),
+        core::Value::Float(x) => x.encode(env),
+        core::Value::Str(s) => (**s).encode(env),
+    }
+}
+
+fn encode_key<'a>(env: Env<'a>, k: &core::Key) -> Term<'a> {
+    match k {
+        core::Key::Int(i) => i.encode(env),
+        core::Key::Str(s) => (**s).encode(env),
+    }
+}
+
+fn encode_identity<'a>(env: Env<'a>, i: &core::Identity) -> Term<'a> {
+    if i.ty == "\0aggregate" {
+        return (atoms::aggregate(), encode_key(env, &i.id)).encode(env);
+    }
+    if let Some(name) = i.ty.strip_prefix("\0aggregate\0") {
+        return (atoms::aggregate(), name, encode_key(env, &i.id)).encode(env);
+    }
+    make_tuple(
+        env,
+        &[atoms::object().encode(env), i.ty.encode(env), encode_key(env, &i.id)],
+    )
+}
+
+fn encode_pairs<'a, 'b, K: AsRef<str> + ?Sized + 'b>(
+    env: Env<'a>,
+    pairs: impl Iterator<Item = (&'b K, &'b core::Value)>,
+) -> Term<'a> {
+    let mut map = Term::map_new(env);
+    for (k, v) in pairs {
+        map = map
+            .map_put(k.as_ref().encode(env), encode_value(env, v))
+            .expect("map_put on a map");
+    }
+    map
+}
+
+fn encode_ref<'a>(env: Env<'a>, snapshot: &Arc<core::ObjectSnapshot>) -> Term<'a> {
+    ResourceArc::new(RefResource {
+        snapshot: Arc::clone(snapshot),
+        binary: Default::default(),
+    })
+    .encode(env)
+}
+
+fn encode_payload<'a>(env: Env<'a>, p: &core::Payload) -> Term<'a> {
+    match p {
+        core::Payload::Binary(bytes) => encode_binary(env, bytes.clone()),
+        core::Payload::Fields(f) => encode_pairs(env, f.iter()),
+        core::Payload::Ref(r) => encode_ref(env, r),
+    }
+}
+
+/// Stato di un oggetto in una simulazione: campi, appartenenze e versione.
+fn encode_record<'a>(env: Env<'a>, r: &Option<core::Record>) -> Term<'a> {
+    match r {
+        None => atoms::nil().encode(env),
+        Some(r) => {
+            let groups: Vec<Term> = r
+                .groups
+                .iter()
+                .filter(|g| !g.name.starts_with('\0'))
+                .map(|g| {
+                    make_tuple(
+                        env,
+                        &[atoms::group().encode(env), g.name.encode(env), encode_key(env, &g.key)],
+                    )
+                })
+                .collect();
+            let mut m = Term::map_new(env);
+            m = m
+                .map_put(atoms::fields().encode(env), encode_pairs(env, r.fields.iter()))
+                .unwrap();
+            m = m.map_put(atoms::groups().encode(env), groups.encode(env)).unwrap();
+            m = m.map_put(atoms::version().encode(env), r.version.encode(env)).unwrap();
+            m
+        }
+    }
+}
+
+fn encode_event<'a>(env: Env<'a>, e: &core::Event) -> Term<'a> {
+    make_tuple(
+        env,
+        &[
+            atoms::event().encode(env),
+            e.name.encode(env),
+            encode_pairs(env, e.fields.iter().map(|(k, v)| (k, v))),
+        ],
+    )
+}
+
+fn encode_output<'a>(env: Env<'a>, out: &core::Output) -> Term<'a> {
+    match out {
+        core::Output::None => atoms::nil().encode(env),
+        core::Output::Value(v) => encode_value(env, v),
+        core::Output::Map(m) => encode_pairs(env, m.iter().map(|(k, v)| (k, v))),
+        core::Output::Ref(r) => encode_ref(env, r),
+        core::Output::Validation { params } => {
+            let mut map = Term::map_new(env);
+            for (name, usage) in params {
+                let kind = match usage {
+                    core::ParamUse::Value => atoms::value(),
+                    core::ParamUse::Object => atoms::object(),
+                };
+                map = map
+                    .map_put(name.encode(env), kind.encode(env))
+                    .expect("map_put on a map");
+            }
+            let mut out = Term::map_new(env);
+            out = out.map_put(atoms::params().encode(env), map).expect("map_put on a map");
+            out
+        }
+        core::Output::Simulation {
+            result,
+            changes,
+            events,
+        } => {
+            let changes: Vec<Term> = changes
+                .iter()
+                .map(|c| {
+                    let mut m = Term::map_new(env);
+                    m = m
+                        .map_put(atoms::object().encode(env), encode_identity(env, &c.identity))
+                        .unwrap();
+                    m = m
+                        .map_put(atoms::before().encode(env), encode_record(env, &c.before))
+                        .unwrap();
+                    m = m
+                        .map_put(atoms::after().encode(env), encode_record(env, &c.after))
+                        .unwrap();
+                    m
+                })
+                .collect();
+            let events: Vec<Term> = events.iter().map(|e| encode_event(env, e)).collect();
+            let mut m = Term::map_new(env);
+            m = m
+                .map_put(atoms::result().encode(env), encode_output(env, result))
+                .unwrap();
+            m = m.map_put(atoms::changes().encode(env), changes.encode(env)).unwrap();
+            m = m.map_put(atoms::events().encode(env), events.encode(env)).unwrap();
+            m
+        }
+    }
+}
+
+fn encode_message<'a>(env: Env<'a>, id: u64, message: &core::Message) -> Term<'a> {
+    match message {
+        core::Message::Snapshot { revision, rows } => {
+            let rows: Vec<Term> = rows
+                .iter()
+                .map(|(i, p)| make_tuple(env, &[encode_identity(env, i), encode_payload(env, p)]))
+                .collect();
+            make_tuple(
+                env,
+                &[
+                    atoms::snapshot().encode(env),
+                    id.encode(env),
+                    revision.encode(env),
+                    rows.encode(env),
+                ],
+            )
+        }
+        core::Message::Delta { revision, changes } => {
+            let changes: Vec<Term> = changes
+                .iter()
+                .map(|c| match c {
+                    core::RowChange::Enter { identity, payload } => make_tuple(
+                        env,
+                        &[
+                            atoms::enter().encode(env),
+                            encode_identity(env, identity),
+                            encode_payload(env, payload),
+                        ],
+                    ),
+                    core::RowChange::Change {
+                        identity,
+                        payload,
+                        removed,
+                    } => make_tuple(
+                        env,
+                        &[
+                            atoms::change().encode(env),
+                            encode_identity(env, identity),
+                            encode_payload(env, payload),
+                            removed.encode(env),
+                        ],
+                    ),
+                    core::RowChange::Exit { identity } => {
+                        make_tuple(env, &[atoms::exit().encode(env), encode_identity(env, identity)])
+                    }
+                    core::RowChange::Event(e) => encode_event(env, e),
+                })
+                .collect();
+            make_tuple(
+                env,
+                &[
+                    atoms::delta().encode(env),
+                    id.encode(env),
+                    revision.encode(env),
+                    changes.encode(env),
+                ],
+            )
+        }
+        core::Message::ResyncRequired => make_tuple(env, &[atoms::resync_required().encode(env), id.encode(env)]),
+    }
+}
+
+/// Consegna le notifiche ai sottoscrittori. Va chiamata con il lock del
+/// database ancora acquisito, così i messaggi seguono l'ordine dei commit.
+/// Contabilità delle consegne: aggiorna le finestre, chiude le sottoscrizioni
+/// in overflow e accoda i messaggi. L'invio avviene alla fine della sessione.
+fn deliver(env: Env, db: &ResourceArc<DbResource>, state: &mut DbState, notifications: Vec<core::Notification>) {
+    for n in notifications {
+        let Some(sub) = state.subscribers.get_mut(&n.subscription) else {
+            continue;
+        };
+        if sub.window.is_some_and(|max| sub.unacked >= max) {
+            let (pid, monitor) = (sub.pid, sub.monitor);
+            state.outbox.push(Outgoing {
+                pid,
+                id: n.subscription,
+                message: core::Message::ResyncRequired,
+            });
+            state.subscribers.remove(&n.subscription);
+            if let Some(m) = monitor {
+                db.demonitor(Some(env), &m);
+            }
+            if let Some(database) = state.db.as_mut() {
+                database.unsubscribe(n.subscription);
+            }
+        } else {
+            if sub.window.is_some() {
+                sub.unacked += 1;
+            }
+            let pid = sub.pid;
+            state.outbox.push(Outgoing {
+                pid,
+                id: n.subscription,
+                message: n.message,
+            });
+        }
+    }
+}
+
+fn advance(env: Env, db: &ResourceArc<DbResource>, state: &mut DbState) -> Res<()> {
+    let events = state.db.as_mut().ok_or_else(closed)?.advance()?;
+    deliver(env, db, state, events);
+    Ok(())
+}
+
+fn encode_reply<'a>(env: Env<'a>, reply: core::db::Reply) -> Term<'a> {
+    use core::db::Reply;
+    match reply {
+        Reply::Result(result) => encode_output(env, &result),
+        Reply::Actions(names) => names.encode(env),
+        Reply::Done => atoms::ok().encode(env),
+        Reply::Identities(ids) => ids
+            .iter()
+            .map(|id| encode_identity(env, id))
+            .collect::<Vec<_>>()
+            .encode(env),
+        Reply::Rows(rows) => rows
+            .iter()
+            .map(|(id, p)| (encode_identity(env, id), encode_payload(env, p)).encode(env))
+            .collect::<Vec<_>>()
+            .encode(env),
+        Reply::Lease(token) => token.encode(env),
+        Reply::Pending(delay) => (atoms::pending(), delay).encode(env),
+        Reply::Mail(n, name, fields) => (atoms::mail(), n, name, encode_pairs(env, fields.iter())).encode(env),
+        Reply::Number(n) => n.encode(env),
+        Reply::Fields(fields) => encode_pairs(env, fields.iter()),
+    }
+}
+
+fn closed() -> core::Error {
+    core::Error::new("closed", core::Phase::Execute, "the database is closed")
+}
+
+// ---- NIF --------------------------------------------------------------
+
+fn decode_opts<'a>(term: Term<'a>) -> Res<HashMap<String, Term<'a>>> {
+    let mut out = HashMap::new();
+    if term.is_map() {
+        for (k, v) in MapIterator::new(term).ok_or_else(|| arg_error("invalid options"))? {
+            out.insert(param_name(k)?, v);
+        }
+    } else if term.is_list() || term.is_empty_list() {
+        let items: Vec<Term> = term.decode().map_err(|_| arg_error("improper list"))?;
+        for t in items {
+            match get_tuple(t).ok().as_deref() {
+                Some([k, v]) => {
+                    let key = param_name(*k)?;
+                    if out.insert(key.clone(), *v).is_some() {
+                        return Err(core::Error::new(
+                            "duplicate_argument",
+                            core::Phase::Validate,
+                            format!("option `{key}` given twice"),
+                        ));
+                    }
+                }
+                _ => return Err(arg_error("options must be a keyword list or a map")),
+            }
+        }
+    } else {
+        return Err(arg_error("options must be a keyword list or a map"));
+    }
+    Ok(out)
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn open<'a>(env: Env<'a>, path: String, opts: Term<'a>) -> Term<'a> {
+    let result = (|| {
+        let opts = decode_opts(opts)?;
+        let mut options = core::Options::default();
+        if opts.contains_key("history") && opts.contains_key("log_retention") {
+            return Err(arg_error("use either history or log_retention, not both"));
+        }
+        for (k, v) in &opts {
+            match k.as_str() {
+                "history" | "log_retention" => {
+                    options.log_retention = v
+                        .decode::<u64>()
+                        .map_err(|_| arg_error("history must be a non-negative integer"))?
+                }
+                "temporal_interval" => {
+                    options.temporal_interval = v
+                        .decode::<u64>()
+                        .map_err(|_| arg_error("temporal_interval must be a non-negative integer"))?
+                }
+                other => return Err(arg_error(format!("unknown option `{other}`"))),
+            }
+        }
+        let db = core::Database::open(&path, options)?;
+        let resource = ResourceArc::new(DbResource {
+            instance: db.instance(),
+            closed: AtomicBool::new(false),
+            pending_down: Mutex::new(Vec::new()),
+            delivery: Mutex::new(()),
+            state: Mutex::new(DbState {
+                db: Some(db),
+                subscribers: HashMap::new(),
+                outbox: Vec::new(),
+            }),
+        });
+        Ok((atoms::ok(), resource).encode(env))
+    })();
+    reply(env, result)
+}
+
+/// Analizza e valida un'azione. Non tocca lo stato del database, quindi non
+/// richiede il lock.
+fn prepare_input(instance: u64, action: Term) -> Res<core::Plan> {
+    let parsed = if action.is_binary() {
+        let text: String = action
+            .decode()
+            .map_err(|_| core::Error::new("type_error", core::Phase::Parse, "action text must be valid UTF-8"))?;
+        core::parser::parse_action(&text)?
+    } else {
+        core::decode::action(&to_core(action, 0)?)?
+    };
+    core::plan::validate(parsed, instance)
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn prepare<'a>(env: Env<'a>, db: ResourceArc<DbResource>, action: Term<'a>) -> Term<'a> {
+    let result = (|| {
+        if db.closed.load(Ordering::Acquire) {
+            return Err(closed());
+        }
+        let plan = prepare_input(db.instance, action)?;
+        Ok((atoms::ok(), ResourceArc::new(PlanResource { plan })).encode(env))
+    })();
+    reply(env, result)
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn execute<'a>(env: Env<'a>, target: Term<'a>, action: Term<'a>, params: Term<'a>) -> Term<'a> {
+    let result = if let Ok(db) = target.decode::<ResourceArc<DbResource>>() {
+        execute_db(env, &db, action, params)
+    } else if let Ok(r) = target.decode::<ResourceArc<RefResource>>() {
+        execute_ref(env, &r, action, params)
+    } else if let Ok(sub) = target.decode::<ResourceArc<SubResource>>() {
+        execute_sub(env, &sub, action, params)
+    } else if let Ok(plan) = target.decode::<ResourceArc<PlanResource>>() {
+        execute_plan(env, &plan.plan, action)
+    } else {
+        Err(arg_error(
+            "execute expects a database, a plan, a reference or a subscription",
+        ))
+    };
+    reply(env, result)
+}
+
+/// Parametri richiesti e modalità di un piano preparato. Non tocca il database.
+fn execute_plan<'a>(env: Env<'a>, plan: &core::Plan, action: Term<'a>) -> Res<Term<'a>> {
+    if !action.decode::<Atom>().is_ok_and(|a| a == atoms::info()) {
+        return Err(arg_error("plan operations are :info"));
+    }
+    let mut params = Term::map_new(env);
+    for (name, usage) in &plan.params {
+        let kind = match usage {
+            core::ParamUse::Value => atoms::value(),
+            core::ParamUse::Object => atoms::object(),
+        };
+        params = params.map_put(name.encode(env), kind.encode(env)).unwrap();
+    }
+    let mode = match plan.action.mode {
+        core::ast::Mode::Execute => atoms::execute_mode(),
+        core::ast::Mode::Validate => atoms::validate(),
+        core::ast::Mode::Simulate => atoms::simulate(),
+    };
+    let mut m = Term::map_new(env);
+    m = m.map_put(atoms::params().encode(env), params).unwrap();
+    m = m.map_put(atoms::mode().encode(env), mode.encode(env)).unwrap();
+    m = m
+        .map_put(atoms::instance().encode(env), plan.instance().encode(env))
+        .unwrap();
+    Ok((atoms::ok(), m).encode(env))
+}
+
+fn execute_db<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, action: Term<'a>, params: Term<'a>) -> Res<Term<'a>> {
+    // Identità dell'istanza aperta, senza attendere il lock del database.
+    if action.decode::<Atom>().is_ok_and(|a| a == atoms::instance()) {
+        if db.closed.load(Ordering::Acquire) {
+            return Err(closed());
+        }
+        return Ok((atoms::ok(), db.instance).encode(env));
+    }
+    if action.decode::<Atom>().is_ok_and(|a| a == atoms::info()) {
+        let mut state = Session::new(env, db);
+        advance(env, db, &mut state)?;
+        let database = state.db.as_ref().ok_or_else(closed)?;
+        let mut m = Term::map_new(env);
+        m = m
+            .map_put(
+                atoms::db_id().encode(env),
+                format!("{:032x}", database.db_id()).encode(env),
+            )
+            .unwrap();
+        m = m
+            .map_put(atoms::instance().encode(env), database.instance().encode(env))
+            .unwrap();
+        m = m
+            .map_put(atoms::revision().encode(env), database.revision().encode(env))
+            .unwrap();
+        m = m
+            .map_put(atoms::log_start().encode(env), database.log_start().encode(env))
+            .unwrap();
+        m = m
+            .map_put(
+                atoms::history_capacity().encode(env),
+                database.history_capacity().encode(env),
+            )
+            .unwrap();
+        m = m
+            .map_put(atoms::history_count().encode(env), database.history_count().encode(env))
+            .unwrap();
+        m = m
+            .map_put(atoms::objects().encode(env), database.object_count().encode(env))
+            .unwrap();
+        m = m
+            .map_put(
+                atoms::subscriptions().encode(env),
+                database.subscription_count().encode(env),
+            )
+            .unwrap();
+        return Ok((atoms::ok(), m).encode(env));
+    }
+    if action.decode::<Atom>().is_ok_and(|a| a == atoms::command()) {
+        let cmd = to_core(params, 0)?;
+        let mut state = Session::new(env, db);
+        advance(env, db, &mut state)?;
+        let database = state.db.as_mut().ok_or_else(closed)?;
+        let (reply, events) = database.command(&cmd)?;
+        let rev = database.revision();
+        deliver(env, db, &mut state, events);
+        drop(state);
+        return Ok((atoms::ok(), encode_reply(env, reply), rev).encode(env));
+    }
+    let mut lease = None;
+    let mut action = action;
+    if let Ok(parts) = get_tuple(action) {
+        if let [head, id, token, inner] = parts.as_slice() {
+            if head.decode::<Atom>().is_ok_and(|a| a == atoms::leased()) {
+                lease = Some((
+                    to_identity(*id)?.ok_or_else(|| arg_error("expected lease identity"))?,
+                    token.decode::<String>().map_err(|_| arg_error("invalid token"))?,
+                ));
+                action = *inner;
+            }
+        }
+    }
+    let params = to_params(params)?;
+    let registered = match get_tuple(action).ok().as_deref() {
+        Some([tag, n, mode]) if tag.decode::<Atom>().is_ok_and(|a| a == atoms::registered()) => {
+            Some((param_name(*n)?, param_name(*mode)?))
+        }
+        _ => None,
+    };
+    let resource = action.decode::<ResourceArc<PlanResource>>().ok();
+    let prepared = if resource.is_none() && registered.is_none() {
+        Some(prepare_input(db.instance, action)?)
+    } else {
+        None
+    };
+    let mut state = Session::new(env, db);
+    advance(env, db, &mut state)?;
+    let database = state.db.as_mut().ok_or_else(closed)?;
+    let mut stored;
+    let plan = if let Some((name, mode)) = registered {
+        stored = database.registered(&name)?;
+        match mode.as_str() {
+            "validate" => Arc::make_mut(&mut stored).action.mode = core::ast::Mode::Validate,
+            "simulate" => Arc::make_mut(&mut stored).action.mode = core::ast::Mode::Simulate,
+            "execute" => {}
+            _ => return Err(arg_error("invalid action mode")),
+        }
+        stored.as_ref()
+    } else if let Some(r) = &resource {
+        &r.plan
+    } else {
+        prepared.as_ref().unwrap()
+    };
+    let mut outcome = database.run(plan, params, lease.as_ref().map(|(i, t)| (i, t.as_str())))?;
+    let wake = database.take_wakeup();
+    let notifications = std::mem::take(&mut outcome.notifications);
+    deliver(env, db, &mut state, notifications);
+    drop(state);
+    if wake {
+        return Ok((
+            atoms::ok(),
+            encode_output(env, &outcome.output),
+            outcome.revision,
+            atoms::wake(),
+        )
+            .encode(env));
+    }
+    Ok(make_tuple(
+        env,
+        &[
+            atoms::ok().encode(env),
+            encode_output(env, &outcome.output),
+            outcome.revision.encode(env),
+        ],
+    ))
+}
+
+fn execute_ref<'a>(env: Env<'a>, resource: &RefResource, action: Term<'a>, params: Term<'a>) -> Res<Term<'a>> {
+    let snapshot = &resource.snapshot;
+    let op: Atom = action
+        .decode()
+        .map_err(|_| arg_error("reference operations are :fetch, :fields and :info"))?;
+    if op == atoms::fetch() {
+        let field = param_name(params)?;
+        Ok(match snapshot.fetch(&field)? {
+            Some(v) => (atoms::ok(), encode_value(env, v)).encode(env),
+            None => atoms::error().encode(env),
+        })
+    } else if op == atoms::binary() {
+        let bytes = resource
+            .binary
+            .get_or_init(|| Arc::new(core::binary::encode(snapshot.fields(), None)));
+        Ok((atoms::ok(), encode_binary(env, bytes.clone())).encode(env))
+    } else if op == atoms::fields() {
+        Ok((atoms::ok(), encode_pairs(env, snapshot.fields().iter())).encode(env))
+    } else if op == atoms::info() {
+        let mut m = Term::map_new(env);
+        m = m
+            .map_put(atoms::identity().encode(env), encode_identity(env, &snapshot.identity))
+            .unwrap();
+        m = m
+            .map_put(atoms::revision().encode(env), snapshot.revision.encode(env))
+            .unwrap();
+        m = m
+            .map_put(atoms::version().encode(env), snapshot.version.encode(env))
+            .unwrap();
+        let projection = match snapshot.projection() {
+            Some(p) => p.encode(env),
+            None => atoms::all().encode(env),
+        };
+        m = m.map_put(atoms::projection().encode(env), projection).unwrap();
+        Ok((atoms::ok(), m).encode(env))
+    } else {
+        Err(arg_error("reference operations are :fetch, :fields and :info"))
+    }
+}
+
+fn execute_sub<'a>(env: Env<'a>, sub: &ResourceArc<SubResource>, action: Term<'a>, params: Term<'a>) -> Res<Term<'a>> {
+    let op: Atom = action
+        .decode()
+        .map_err(|_| arg_error("subscription operations are :info"))?;
+    if op == atoms::demand() {
+        let n = params
+            .decode::<u64>()
+            .map_err(|_| arg_error("expected an acknowledgement count"))?;
+        let mut state = sub.db.lock();
+        let s = state.subscribers.get_mut(&sub.id).ok_or_else(closed)?;
+        if s.window.is_none() || n == 0 || n > s.unacked {
+            return Err(arg_error("invalid acknowledgement count"));
+        }
+        s.unacked -= n;
+        return Ok((atoms::ok(), s.unacked).encode(env));
+    }
+    if op != atoms::info() {
+        return Err(arg_error("subscription operations are :info"));
+    }
+    let state = sub.db.lock();
+    let active = state.subscribers.contains_key(&sub.id);
+    let mut m = Term::map_new(env);
+    m = m.map_put(atoms::id().encode(env), sub.id.encode(env)).unwrap();
+    m = m.map_put(atoms::closed().encode(env), (!active).encode(env)).unwrap();
+    Ok((atoms::ok(), m).encode(env))
+}
+
+/// `selector` è un testo `WATCH` oppure un selettore strutturato.
+/// `opts`: `fields`, `where`, `on`, `delivery` e `since`.
+#[rustler::nif(schedule = "DirtyIo")]
+fn subscribe<'a>(env: Env<'a>, db: ResourceArc<DbResource>, selector: Term<'a>, opts: Term<'a>) -> Term<'a> {
+    let result = (|| {
+        let mut opts = decode_opts(opts)?;
+        let window = opts
+            .remove("max_pending")
+            .map(|t| {
+                t.decode::<u64>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| arg_error("max_pending must be positive"))
+            })
+            .transpose()?;
+        let delivery = match opts.remove("delivery") {
+            None => core::Delivery::Delta,
+            Some(t) => match t.decode::<Atom>() {
+                Ok(a) if a == atoms::delta_mode() => core::Delivery::Delta,
+                Ok(a) if a == atoms::binary() => core::Delivery::Binary,
+                Ok(a) if a == atoms::reference() => core::Delivery::Reference,
+                Ok(a) if a == atoms::materialized() => core::Delivery::Materialized,
+                _ => {
+                    return Err(core::Error::new(
+                        "invalid_selector",
+                        core::Phase::Subscribe,
+                        "delivery must be :delta, :reference, :binary or :materialized",
+                    ))
+                }
+            },
+        };
+        let since = match opts.remove("since") {
+            None => None,
+            Some(t) if t.decode::<Atom>().is_ok_and(|a| a == atoms::nil()) => None,
+            Some(t) => Some(t.decode::<u64>().map_err(|_| arg_error("since must be a revision"))?),
+        };
+        let spec = if selector.is_binary() {
+            if !opts.is_empty() {
+                return Err(core::Error::new(
+                    "invalid_selector",
+                    core::Phase::Subscribe,
+                    "a WATCH text accepts only the delivery and since options",
+                ));
+            }
+            let text: String = selector
+                .decode()
+                .map_err(|_| arg_error("WATCH text must be valid UTF-8"))?;
+            core::Database::parse_watch(&text)?
+        } else {
+            let rest: Vec<(core::Term, core::Term)> = opts
+                .into_iter()
+                .map(|(k, v)| Ok((core::Term::Atom(k), to_core(v, 0)?)))
+                .collect::<Res<_>>()?;
+            core::decode::watch(&to_core(selector, 0)?, &core::Term::Map(rest))?
+        };
+        let pid = env.pid();
+        let mut state = Session::new(env, &db);
+        advance(env, &db, &mut state)?;
+        let database = state.db.as_mut().ok_or_else(closed)?;
+        let (id, messages) = database.subscribe(spec, delivery, since)?;
+        let registered = !matches!(
+            messages.first(),
+            Some(core::Notification {
+                message: core::Message::ResyncRequired,
+                ..
+            })
+        );
+        if registered {
+            let monitor = db.monitor(Some(env), &pid);
+            state.subscribers.insert(
+                id,
+                Subscriber {
+                    pid,
+                    monitor,
+                    window,
+                    unacked: 0,
+                },
+            );
+            deliver(env, &db, &mut state, messages);
+        } else {
+            state.outbox.push(Outgoing {
+                pid,
+                id,
+                message: core::Message::ResyncRequired,
+            });
+        }
+        let sub = ResourceArc::new(SubResource { db: db.clone(), id });
+        Ok((atoms::ok(), (id, sub)).encode(env))
+    })();
+    reply(env, result)
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn unsubscribe(env: Env, sub: ResourceArc<SubResource>) -> Atom {
+    let mut state = sub.db.lock();
+    if let Some(s) = state.subscribers.remove(&sub.id) {
+        if let Some(m) = s.monitor {
+            sub.db.demonitor(Some(env), &m);
+        }
+    }
+    if let Some(db) = state.db.as_mut() {
+        db.unsubscribe(sub.id);
+    }
+    atoms::ok()
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn close<'a>(env: Env<'a>, db: ResourceArc<DbResource>) -> Term<'a> {
+    let mut state = db.lock();
+    if let Some(database) = state.db.as_mut() {
+        if let Err(e) = database.flush() {
+            return encode_error(env, &e);
+        }
+    }
+    db.closed.store(true, Ordering::Release);
+    for (_, s) in state.subscribers.drain() {
+        if let Some(m) = s.monitor {
+            db.demonitor(Some(env), &m);
+        }
+    }
+    // Il drop chiude redb e rilascia il file. Riferimenti e binary già
+    // consegnati restano leggibili perché non dipendono dall'istanza.
+    state.db = None;
+    atoms::ok().encode(env)
+}
+
+rustler::init!("Elixir.EntiaDB.Native");
