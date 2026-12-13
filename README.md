@@ -2,16 +2,23 @@
 
 **An embedded reactive object database for Elixir, written in Rust.**
 
-A fleet can belong to a sector, an empire, and a mission at the same time. Store it
-once. Move it to another sector, deduct fuel, and emit a departure event in one
-transaction. The old sector sees an exit, the new sector sees an arrival, and a
-fuel gauge receives just the new fuel level. All three updates carry the same
-revision.
+EntiaDB stores objects with an identity, fields, group memberships, and
+relations, and keeps every interested Elixir process up to date as they change.
+The model is domain-neutral: inventory and orders, IoT devices in rooms and
+buildings, workflow tasks, users and teams, or entities in a game world.
+
+The examples in this guide use deliveries. A vehicle can belong to a hub, a
+company, and a route at the same time. Store it once. Move it to another hub,
+deduct battery charge, and emit a departure event in one transaction. The old
+hub sees an exit, the new hub sees an arrival, and a battery gauge receives just
+the new charge. All three updates carry the same revision.
 
 EntiaDB runs inside your BEAM application. Elixir processes submit actions and
 receive messages through a [six-function Rustler interface](lib/entia_db/native.ex).
 The Rust engine owns the objects, executes transactions, maintains indexes and
-views, and stores durable state in redb.
+views, and stores durable state in redb. [Rules](#rules) written in the same
+language let the database react to its own changes, for example reserving
+stock when an order is created, inside the triggering transaction.
 
 **Project status** · In development. This guide describes the current source
 tree. EntiaDB is a single-node library. A remote server, distributed replication,
@@ -19,7 +26,7 @@ and built-in access control are outside the current implementation.
 
 [Quick start](#quick-start) · [Actions](#actions-and-transactions) ·
 [Views](#groups-relations-and-views) · [Subscriptions](#subscriptions-and-replay) ·
-[Actors](#mailboxes-and-leases) · [Time](#time-dependent-fields-and-expiration) ·
+[Rules](#rules) · [Actors](#mailboxes-and-leases) · [Time](#time-dependent-fields-and-expiration) ·
 [Dictionaries](#service-dictionaries) ·
 [Storage](#persistence-and-memory) · [Limits](#errors-and-limits) · [Development](#development)
 
@@ -50,7 +57,7 @@ the checkout.
 
 Paste the Elixir blocks into **one IEx session, in order**. The first block
 creates a fresh file in the system temporary directory. The examples share
-`db`, `ship`, and a small receive helper. If you stop early, run `DB.close(db)`.
+`db`, `van`, and a small receive helper. If you stop early, run `DB.close(db)`.
 
 ### Create an object with two memberships
 
@@ -59,25 +66,26 @@ alias EntiaDB, as: DB
 
 path = Path.join(System.tmp_dir!(), "entia-#{System.system_time(:nanosecond)}.redb")
 {:ok, db} = DB.open(path, history: 256)
-ship = DB.object(:fleet, "F6")
+van = DB.object(:vehicle, "V6")
 
 {:ok, nil, created} =
   DB.execute(db, """
   ATOMIC
-    CREATE fleet("F6") WITH fuel = 500, health = 100, status = "idle",
-                            class = "scout", code = "LARK", x = 10, y = 20
-    JOIN fleet("F6") TO group sector(12)
-    JOIN fleet("F6") TO group empire("A")
+    CREATE vehicle("V6") WITH battery = 500, condition = 100, status = "idle",
+                              model = "van", plate = "LARK", x = 10, y = 20
+    JOIN vehicle("V6") TO group hub(12)
+    JOIN vehicle("V6") TO group company("A")
   END
   """)
 
-{:ok, [^ship]} = DB.members(db, {:sector, 12})
-{:ok, [^ship]} = DB.members(db, {:empire, "A"})
+{:ok, [^van]} = DB.members(db, {:hub, 12})
+{:ok, [^van]} = DB.members(db, {:company, "A"})
 ```
 
-`DB.object/2` constructs the identity `{:object, "fleet", "F6"}`. Only `CREATE`
+`DB.object/2` constructs the identity `{:object, "vehicle", "V6"}`. Only `CREATE`
 writes the object. IDs and group keys can be integers or strings. The type is
-part of the identity, so `fleet(1)` and `colony(1)` are distinct.
+part of the identity, so `vehicle(1)` and `order(1)` are distinct. Types,
+fields, and groups need no declaration.
 
 ### Watch the destination
 
@@ -100,39 +108,39 @@ next = fn sub ->
   end
 end
 
-{:ok, arrivals} = DB.subscribe(db, "WATCH fleet IN group sector(13) RETURN fuel, status")
+{:ok, arrivals} = DB.subscribe(db, "WATCH vehicle IN group hub(13) RETURN battery, status")
 {:snapshot, ^created, []} = next.(arrivals)
 ```
 
-### Move the fleet in one transaction
+### Move the vehicle in one transaction
 
 ```elixir
 {:ok, travel} =
   DB.prepare(db, """
   ATOMIC
-    REQUIRE $ship IS fleet
-    REQUIRE $cost > 0 AND $ship.fuel >= $cost
-    DECREASE $ship.fuel BY $cost
-    SET $ship.status TO "moving"
-    MOVE $ship FROM group sector($from) TO group sector($to)
-    EMIT "fleet_departed" WITH fleet = $ship.id, destination = $to
-    RETURN $ship.fuel
+    REQUIRE $vehicle IS vehicle
+    REQUIRE $cost > 0 AND $vehicle.battery >= $cost
+    DECREASE $vehicle.battery BY $cost
+    SET $vehicle.status TO "en_route"
+    MOVE $vehicle FROM group hub($from) TO group hub($to)
+    EMIT "vehicle_departed" WITH vehicle = $vehicle.id, destination = $to
+    RETURN $vehicle.battery
   END
   """)
 
 {:ok, 450, moved} =
-  DB.execute(db, travel, ship: ship, cost: 50, from: 12, to: 13)
+  DB.execute(db, travel, vehicle: van, cost: 50, from: 12, to: 13)
 
-{:delta, ^moved, [{:enter, ^ship, %{"fuel" => 450, "status" => "moving"}}]} =
+{:delta, ^moved, [{:enter, ^van, %{"battery" => 450, "status" => "en_route"}}]} =
   next.(arrivals)
 
-{:ok, []} = DB.members(db, {:sector, 12})
-{:ok, [^ship]} = DB.members(db, {:empire, "A"})
+{:ok, []} = DB.members(db, {:hub, 12})
+{:ok, [^van]} = DB.members(db, {:company, "A"})
 :ok = DB.unsubscribe(arrivals)
 ```
 
 The caller received one integer. The subscriber received the two fields it
-requested. If the fleet had lacked fuel or belonged to the wrong source sector,
+requested. If the vehicle had lacked charge or belonged to the wrong source hub,
 the entire move would have failed, including the deduction and the event.
 
 ## Actions and transactions
@@ -152,25 +160,25 @@ revision. An action can produce one result through `GET` or `RETURN`.
 
 ### Validate, simulate, then commit
 
-Move 50 units of fuel from a depot to the fleet. `VALIDATE` reports how the
+Move 50 units of charge from a charging station to the vehicle. `VALIDATE` reports how the
 action uses its parameters. `SIMULATE` evaluates the action and returns its
 projected result, object changes, and explicit events. Neither commits the
 action. Execution checks the preconditions again against current state.
 
 ```elixir
-depot = DB.object(:depot, "north")
-{:ok, nil, before_transfer} = DB.execute(db, ~s|CREATE depot("north") WITH fuel = 200|)
+station = DB.object(:station, "north")
+{:ok, nil, before_transfer} = DB.execute(db, ~s|CREATE station("north") WITH battery = 200|)
 
 transfer = """
 ATOMIC
-  REQUIRE $amount > 0 AND $source.fuel >= $amount
-  DECREASE $source.fuel BY $amount
-  INCREASE $target.fuel BY $amount
-  RETURN $target.fuel
+  REQUIRE $amount > 0 AND $source.battery >= $amount
+  DECREASE $source.battery BY $amount
+  INCREASE $target.battery BY $amount
+  RETURN $target.battery
 END
 """
 
-args = [source: depot, target: ship, amount: 50]
+args = [source: station, target: van, amount: 50]
 
 {:ok, %{params: %{"amount" => :value, "source" => :object, "target" => :object}}, _} =
   DB.execute(db, "VALIDATE " <> transfer)
@@ -179,23 +187,23 @@ args = [source: depot, target: ship, amount: 50]
   DB.execute(db, "SIMULATE " <> transfer, args)
 
 2 = length(changes)
-{:ok, %{"fuel" => 200}} = DB.get(db, depot)
+{:ok, %{"battery" => 200}} = DB.get(db, station)
 {:ok, 500, _} = DB.execute(db, transfer, args)
-{:ok, %{"fuel" => 150}} = DB.get(db, depot)
+{:ok, %{"battery" => 150}} = DB.get(db, station)
 ```
 
 For generated actions, build an AST directly. For a named action, register EAL
 once and invoke it by name. The repair action below will be used later.
 
 ```elixir
-fuel = {:field, {:param, :ship}, :fuel}
-{:ok, 500, _} = DB.execute(db, {:return, [fuel]}, ship: ship)
+battery = {:field, {:param, :vehicle}, :battery}
+{:ok, 500, _} = DB.execute(db, {:return, [battery]}, vehicle: van)
 
-{:ok, :ok, _} = DB.define_action(db, :repair, "SET $ship.health TO 100")
+{:ok, :ok, _} = DB.define_action(db, :repair, "SET $vehicle.condition TO 100")
 {:ok, ["repair"]} = DB.actions(db)
 ```
 
-The text forms `DEFINE ACTION repair AS SET $ship.health TO 100`,
+The text forms `DEFINE ACTION repair AS SET $vehicle.condition TO 100`,
 `VALIDATE EXECUTE repair`, `SIMULATE EXECUTE repair`, and `EXECUTE repair`
 also work through `DB.execute/3`. Pass the arguments separately.
 
@@ -203,16 +211,16 @@ also work through `DB.execute/3`. Pass the arguments separately.
 
 | Intent | Example |
 | --- | --- |
-| Read selected fields | `GET fleet("F6") FIELDS fuel, health` |
-| Read an immutable snapshot | `GET REF $ship FIELDS fuel` |
-| Change several fields | `UPDATE $ship SET status = "idle", fuel = 500` |
-| Remove a field | `REMOVE $ship.note` |
-| Check membership | `REQUIRE $ship IN group empire("A")` |
-| Add or remove membership | `JOIN $ship TO group mission(5)` · `LEAVE $ship FROM group mission(5)` |
-| Connect two objects | `LINK $ship TO $pilot AS owned_by` · `UNLINK $ship FROM $pilot AS owned_by` |
-| Send a delayed command | `SEND "check" TO $ship WITH priority = 1 AFTER 30 SECONDS` |
-| Return a calculation | `RETURN $ship.fuel * 2 AS range` |
-| Delete an object | `DELETE fleet("F6")` |
+| Read selected fields | `GET vehicle("V6") FIELDS battery, condition` |
+| Read an immutable snapshot | `GET REF $vehicle FIELDS battery` |
+| Change several fields | `UPDATE $vehicle SET status = "idle", battery = 500` |
+| Remove a field | `REMOVE $vehicle.note` |
+| Check membership | `REQUIRE $vehicle IN group company("A")` |
+| Add or remove membership | `JOIN $vehicle TO group route(5)` · `LEAVE $vehicle FROM group route(5)` |
+| Connect two objects | `LINK $vehicle TO $driver AS assigned_to` · `UNLINK $vehicle FROM $driver AS assigned_to` |
+| Send a delayed command | `SEND "check" TO $vehicle WITH priority = 1 AFTER 30 SECONDS` |
+| Return a calculation | `RETURN $vehicle.battery * 2 AS range` |
+| Delete an object | `DELETE vehicle("V6")` |
 
 ### Identity, version, and optimistic writes
 
@@ -221,18 +229,18 @@ require the version you read. A reference is an immutable native snapshot.
 It stays readable after a later write, deletion, or database close.
 
 ```elixir
-{:ok, ref} = DB.get(db, ship, ref: true, fields: [:fuel, :health])
-{:ok, 500} = DB.Ref.fetch(ref, :fuel)
-%{identity: ^ship, version: version} = DB.Ref.info(ref)
+{:ok, ref} = DB.get(db, van, ref: true, fields: [:battery, :condition])
+{:ok, 500} = DB.Ref.fetch(ref, :battery)
+%{identity: ^van, version: version} = DB.Ref.info(ref)
 
-{:ok, nil, changed} = DB.execute(db, ~s|SET $ship.status TO "docked"|, ship: ref)
+{:ok, nil, changed} = DB.execute(db, ~s|SET $vehicle.status TO "parked"|, vehicle: ref)
 true = changed > version
 
 {:error, %DB.Error{code: :revision_conflict}} =
-  DB.execute(db, "DECREASE $ship.fuel BY 1", ship: ref)
+  DB.execute(db, "DECREASE $vehicle.battery BY 1", vehicle: ref)
 
-{:ok, 500} = DB.Ref.fetch(ref, :fuel)
-{:ok, %{"status" => "docked"}} = DB.get(db, DB.Ref.identity(ref), fields: [:status])
+{:ok, 500} = DB.Ref.fetch(ref, :battery)
+{:ok, %{"status" => "parked"}} = DB.get(db, DB.Ref.identity(ref), fields: [:status])
 ```
 
 The version check covers the whole object, including membership changes, even
@@ -245,12 +253,12 @@ materializes the projection. `DB.Ref.fetch/2` distinguishes an absent field
 
 Fields hold `nil`, booleans, signed 64-bit integers, finite floats, or UTF-8
 strings. Returned maps use string keys. A missing field differs from a field
-set to `nil`. EAL exposes the identity key as `$ship.id`.
+set to `nil`. EAL exposes the identity key as `$vehicle.id`.
 
 ```elixir
-{:ok, :ok, _} = DB.define_object(db, :fleet, fuel: :number, health: :integer)
-{:ok, :ok, _} = DB.index(db, :fleet, :code, unique: true)
-{:ok, [^ship]} = DB.lookup(db, :fleet, :code, "LARK")
+{:ok, :ok, _} = DB.define_object(db, :vehicle, battery: :number, condition: :integer)
+{:ok, :ok, _} = DB.index(db, :vehicle, :plate, unique: true)
+{:ok, [^van]} = DB.lookup(db, :vehicle, :plate, "LARK")
 ```
 
 Schemas are optional. Declared fields are required, additional fields are
@@ -266,62 +274,63 @@ projection with its revision, and `DB.subscribe/3` to keep a view up to date.
 
 | View | Selector |
 | --- | --- |
-| One object | `ship` or `{:object, "fleet", "F6"}` |
-| All objects of a type | `{:type, :fleet}` |
-| Explicit group | `{:sector, 13}` or `{:group, :sector, 13}` |
-| Group restricted to one type | `{:group, :sector, 13, :fleet}` |
-| Named dynamic group | `:damaged` or `{:dynamic, :damaged}` |
-| Intersection | `{:intersection, [{:sector, 13}, {:empire, "A"}, :damaged]}` |
-| Related objects | `{:relation, pilot, :owned_by, :incoming}` |
-| Aggregate | `{:aggregate, :damage_count}` |
-| Circular region | `{:region, [type: :fleet, center: {10, 20}, radius: 5]}` |
-| Explicit events | `{:events, "fleet_departed"}` or `{:events, nil}` for all events |
+| One object | `van` or `{:object, "vehicle", "V6"}` |
+| All objects of a type | `{:type, :vehicle}` |
+| Explicit group | `{:hub, 13}` or `{:group, :hub, 13}` |
+| Group restricted to one type | `{:group, :hub, 13, :vehicle}` |
+| Named dynamic group | `:needs_service` or `{:dynamic, :needs_service}` |
+| Intersection | `{:intersection, [{:hub, 13}, {:company, "A"}, :needs_service]}` |
+| Related objects | `{:relation, driver, :assigned_to, :incoming}` |
+| Aggregate | `{:aggregate, :service_count}` |
+| Circular region | `{:region, [type: :vehicle, center: {10, 20}, radius: 5]}` |
+| Explicit events | `{:events, "vehicle_departed"}` or `{:events, nil}` for all events |
 
 `DB.join/3` and `DB.leave/3` change explicit membership. A **dynamic group**
 derives its membership from one field predicate. For a one-off filter, pass
-`where: {:status, "docked"}` or `where: {:lt, :health, 30}` to a structured view.
+`where: {:status, "parked"}` or `where: {:lt, :condition, 30}` to a structured view.
 Comparison operators are `:eq`, `:ne`, `:lt`, `:le`, `:gt`, and `:ge`.
 
 ### Watch a threshold and a running total
 
-Count all damaged fleets, but show individual fleets only in sector 13. One
-write changes both views. The two deltas below must have the same revision.
+Count every vehicle that needs service, but show individual vehicles only in
+hub 13. One write changes both views. The two deltas below must have the same
+revision.
 
 ```elixir
-{:ok, :ok, _} = DB.group(db, :damaged, type: :fleet, where: {:lt, :health, 30})
-{:ok, :ok, _} = DB.aggregate(db, :damage_count, group: :damaged, count: true)
+{:ok, :ok, _} = DB.group(db, :needs_service, type: :vehicle, where: {:lt, :condition, 30})
+{:ok, :ok, _} = DB.aggregate(db, :service_count, group: :needs_service, count: true)
 
-local = {:intersection, [{:sector, 13}, :damaged]}
-{:ok, detail} = DB.subscribe(db, local, fields: [:health])
-{:ok, total} = DB.subscribe(db, {:aggregate, :damage_count})
+local = {:intersection, [{:hub, 13}, :needs_service]}
+{:ok, detail} = DB.subscribe(db, local, fields: [:condition])
+{:ok, total} = DB.subscribe(db, {:aggregate, :service_count})
 
 {:snapshot, _, []} = next.(detail)
-{:snapshot, _, [{{:aggregate, "damage_count"}, %{"value" => 0}}]} = next.(total)
+{:snapshot, _, [{{:aggregate, "service_count"}, %{"value" => 0}}]} = next.(total)
 
-{:ok, nil, damage_rev} = DB.execute(db, "SET $ship.health TO 25", ship: ship)
-{:delta, ^damage_rev, [{:enter, ^ship, %{"health" => 25}}]} = next.(detail)
-{:delta, ^damage_rev, [{:change, _, %{"value" => 1}, []}]} = next.(total)
+{:ok, nil, worn_rev} = DB.execute(db, "SET $vehicle.condition TO 25", vehicle: van)
+{:delta, ^worn_rev, [{:enter, ^van, %{"condition" => 25}}]} = next.(detail)
+{:delta, ^worn_rev, [{:change, _, %{"value" => 1}, []}]} = next.(total)
 
-{:ok, nil, repair_rev} = DB.execute(db, :repair, ship: ship)
-{:delta, ^repair_rev, [{:exit, ^ship}]} = next.(detail)
+{:ok, nil, repair_rev} = DB.execute(db, :repair, vehicle: van)
+{:delta, ^repair_rev, [{:exit, ^van}]} = next.(detail)
 {:delta, ^repair_rev, [{:change, _, %{"value" => 0}, []}]} = next.(total)
-{:ok, 0} = DB.aggregate_value(db, :damage_count)
+{:ok, 0} = DB.aggregate_value(db, :service_count)
 
 :ok = DB.unsubscribe(detail)
 :ok = DB.unsubscribe(total)
 ```
 
 Aggregates update incrementally as objects enter, leave, or change values.
-Choose one operation per definition. `count: true` counts members, `count: :fuel`
+Choose one operation per definition. `count: true` counts members, `count: :battery`
 counts members that have the field, and `sum`, `min`, `max`, and `avg` use numeric
 values. Empty ungrouped counts and sums return zero. Empty minima, maxima, and
 averages return `nil`.
 
 ```elixir
 {:ok, :ok, _} =
-  DB.aggregate(db, :fuel_by_class, group: {:empire, "A"}, sum: :fuel, group_by: :class)
+  DB.aggregate(db, :charge_by_model, group: {:company, "A"}, sum: :battery, group_by: :model)
 
-{:ok, %{"scout" => 500}} = DB.aggregate_value(db, :fuel_by_class)
+{:ok, %{"van" => 500}} = DB.aggregate_value(db, :charge_by_model)
 ```
 
 `group_by` uses integer or string bucket keys. A grouped subscription identifies
@@ -332,19 +341,19 @@ definitions survive reopening. Register each once. Duplicate definitions return
 ### Follow a relationship in either direction
 
 ```elixir
-pilot = DB.object(:commander, "Ada")
-{:ok, nil, _} = DB.execute(db, ~s|CREATE commander("Ada")|)
-{:ok, owned} = DB.subscribe_relations(db, pilot, incoming: :owned_by, fields: [:code])
-{:snapshot, _, []} = next.(owned)
+driver = DB.object(:driver, "Ada")
+{:ok, nil, _} = DB.execute(db, ~s|CREATE driver("Ada")|)
+{:ok, assigned} = DB.subscribe_relations(db, driver, incoming: :assigned_to, fields: [:plate])
+{:snapshot, _, []} = next.(assigned)
 
-{:ok, nil, linked} = DB.link(db, ship, :owned_by, pilot)
-{:ok, [^pilot]} = DB.related(db, ship, :owned_by)
-{:ok, [^ship]} = DB.incoming(db, pilot, :owned_by)
-{:delta, ^linked, [{:enter, ^ship, %{"code" => "LARK"}}]} = next.(owned)
+{:ok, nil, linked} = DB.link(db, van, :assigned_to, driver)
+{:ok, [^driver]} = DB.related(db, van, :assigned_to)
+{:ok, [^van]} = DB.incoming(db, driver, :assigned_to)
+{:delta, ^linked, [{:enter, ^van, %{"plate" => "LARK"}}]} = next.(assigned)
 
-{:ok, nil, _} = DB.unlink(db, ship, :owned_by, pilot)
-{:delta, _, [{:exit, ^ship}]} = next.(owned)
-:ok = DB.unsubscribe(owned)
+{:ok, nil, _} = DB.unlink(db, van, :assigned_to, driver)
+{:delta, _, [{:exit, ^van}]} = next.(assigned)
+:ok = DB.unsubscribe(assigned)
 ```
 
 Both endpoints must exist. Deleting either endpoint removes the link. A
@@ -354,13 +363,13 @@ report changes to their projected fields.
 ### Watch a region
 
 ```elixir
-{:ok, radar} =
-  DB.subscribe_region(db, type: :fleet, center: {10, 20}, radius: 5, fields: [:x, :y])
+{:ok, area} =
+  DB.subscribe_region(db, type: :vehicle, center: {10, 20}, radius: 5, fields: [:x, :y])
 
-{:snapshot, _, [{^ship, %{"x" => 10, "y" => 20}}]} = next.(radar)
-{:ok, nil, _} = DB.execute(db, "SET $ship.x TO 16", ship: ship)
-{:delta, _, [{:exit, ^ship}]} = next.(radar)
-:ok = DB.unsubscribe(radar)
+{:snapshot, _, [{^van, %{"x" => 10, "y" => 20}}]} = next.(area)
+{:ok, nil, _} = DB.execute(db, "SET $vehicle.x TO 16", vehicle: van)
+{:delta, _, [{:exit, ^van}]} = next.(area)
+:ok = DB.unsubscribe(area)
 ```
 
 Regions use Euclidean distance and include the boundary. Set
@@ -370,8 +379,11 @@ the horizontal coordinate can narrow the initial candidate set.
 ## Subscriptions and replay
 
 A live subscription captures the initial snapshot and registers for later
-commits under the same database lock. The tables below show the raw messages
-before the quick-start helper removes the subscription ID.
+commits under the same database lock. Notifications are encoded and sent after
+that lock is released, under a separate delivery lock, so a large fan-out does
+not block the next commit or concurrent reads, and every subscriber still
+receives revisions in order. The tables below show the raw messages before the
+quick-start helper removes the subscription ID.
 
 | Message | Meaning |
 | --- | --- |
@@ -399,15 +411,15 @@ projections, `WHERE`, and `ON`.
 ### Resume from a snapshot
 
 ```elixir
-{:ok, [{^ship, row}], cursor} = DB.snapshot(db, ship, fields: [:status])
-{:ok, nil, updated} = DB.execute(db, ~s|SET $ship.status TO "ready"|, ship: ship)
+{:ok, [{^van, row}], cursor} = DB.snapshot(db, van, fields: [:status])
+{:ok, nil, updated} = DB.execute(db, ~s|SET $vehicle.status TO "ready"|, vehicle: van)
 
-{:ok, stream} = DB.subscribe(db, ship, fields: [:status], since: cursor, max_pending: 8)
-{:delta, ^updated, [{:change, ^ship, patch, removed}]} = next.(stream)
+{:ok, stream} = DB.subscribe(db, van, fields: [:status], since: cursor, max_pending: 8)
+{:delta, ^updated, [{:change, ^van, patch, removed}]} = next.(stream)
 %{"status" => "ready"} = row |> Map.drop(removed) |> Map.merge(patch)
 
 {:ok, 0} = DB.demand(stream)
-{:ok, %{"status" => "docked"}} = DB.at(db, ship, cursor)
+{:ok, %{"status" => "parked"}} = DB.at(db, van, cursor)
 :ok = DB.unsubscribe(stream)
 ```
 
@@ -434,11 +446,11 @@ slow consumers. Direct subscriptions have no default window.
 | `:binary` | Projected map encoded in Erlang External Term Format (ETF) | Keep or forward the encoded payload. |
 
 ```elixir
-{:ok, etf} = DB.get(db, ship, fields: [:fuel], delivery: :binary)
-%{"fuel" => 500} = :erlang.binary_to_term(etf, [:safe])
+{:ok, etf} = DB.get(db, van, fields: [:battery], delivery: :binary)
+%{"battery" => 500} = :erlang.binary_to_term(etf, [:safe])
 
-{:ok, cached} = DB.subscribe(db, {:sector, 13}, fields: [:fuel, :health], cache: :ets)
-{:ok, %{"fuel" => 500, "health" => 100}} = DB.Cache.get(cached, ship)
+{:ok, cached} = DB.subscribe(db, {:hub, 13}, fields: [:battery, :condition], cache: :ets)
+{:ok, %{"battery" => 500, "condition" => 100}} = DB.Cache.get(cached, van)
 true = DB.Cache.revision(cached) >= updated
 :ok = DB.unsubscribe(cached)
 ```
@@ -455,6 +467,71 @@ other delivery modes. Its default window is 1,024 messages. Unsubscribe when
 finished. Closing the database or losing the subscriber process also releases
 the subscription.
 
+## Rules
+
+A rule tells the database what to do when something happens. It runs in the
+same transaction and revision as the action that triggered it, so derived state
+stays consistent without a round trip through Elixir. Rules are not tied to the
+delivery example: here an order reserves stock, and low stock raises a restock
+signal.
+
+```elixir
+{:ok, :ok, _} =
+  DB.execute(db, """
+  DEFINE RULE reserve_stock
+    ON order CREATE
+    DO
+      REQUIRE item($self.sku).stock >= $self.quantity
+      DECREASE item($self.sku).stock BY $self.quantity
+      SET $self.status TO "reserved"
+  END
+  """)
+
+{:ok, :ok, _} =
+  DB.execute(db, """
+  DEFINE RULE flag_restock
+    ON item WHEN $self.stock < $self.reorder_at
+    DO
+      SET $self.restock TO true
+      EMIT "restock_needed" WITH sku = $self.id, stock = $self.stock
+  END
+  """)
+
+{:ok, nil, _} = DB.execute(db, ~s|CREATE item("SKU-1") WITH stock = 12, reorder_at = 5|)
+{:ok, restock} = DB.subscribe(db, {:events, "restock_needed"})
+{:snapshot, _, []} = next.(restock)
+
+place = ~s|CREATE order(1001) WITH sku = "SKU-1", quantity = 8|
+{:ok, %{fired: fired}, _} = DB.execute(db, "SIMULATE " <> place)
+["reserve_stock", "flag_restock"] = Enum.map(fired, & &1.rule)
+
+{:ok, nil, placed} = DB.execute(db, place)
+{:delta, ^placed, [{:event, "restock_needed", %{"sku" => "SKU-1", "stock" => 4}}]} =
+  next.(restock)
+
+{:ok, %{"stock" => 4, "restock" => true}} =
+  DB.get(db, DB.object(:item, "SKU-1"), fields: [:stock, :restock])
+
+{:error, %DB.Error{code: :requirement_failed}} =
+  DB.execute(db, ~s|CREATE order(1002) WITH sku = "SKU-1", quantity = 50|)
+
+{:error, %DB.Error{code: :not_found}} = DB.get(db, DB.object(:order, 1002))
+:ok = DB.unsubscribe(restock)
+```
+
+The application only creates the order. The reservation, the status change,
+the restock flag, and the event share one revision. The second order asks for
+more than the stock, so the rule's `REQUIRE` rolls back the whole transaction
+and order 1002 is never created.
+
+Triggers cover events (`ON EVENT`), object creation and deletion, field
+changes (`CHANGE`), conditions that become true (`WHEN`), group entry and
+exit (including dynamic groups), moves between groups (`MOVE`), and relations
+(`LINK`, `UNLINK`). `WHERE` skips a rule without failing. Rules cascade up to
+8 levels and are stored in the catalog, so they survive reopening.
+`DROP RULE name` removes one, and `DB.rules(db)` lists them. See
+[Regole EAL](docs/reazioni.md) for every trigger, binding, and limit.
+
 ## Mailboxes and leases
 
 Choose `EMIT` for an observation and `SEND` for work that needs confirmation.
@@ -465,27 +542,27 @@ acknowledged or its target is deleted.
 ### Register behavior
 
 This handler reads `$amount` from the message payload. A synchronous reaction
-sets an alarm and emits an event whenever a write changes `health` to a value
+sets an alarm and emits an event whenever a write changes `condition` to a value
 below 20.
 
 ```elixir
 {:ok, :ok, _} =
-  DB.on_message(db, :fleet, :damage, """
+  DB.on_message(db, :vehicle, :wear, """
   ATOMIC
     REQUIRE $amount > 0
-    DECREASE $self.health BY $amount
-    RETURN $self.health
+    DECREASE $self.condition BY $amount
+    RETURN $self.condition
   END
   """)
 
 {:ok, :ok, _} =
-  DB.when_changed(db, :low_health,
-    type: :fleet,
-    where: {:lt, :health, 20},
+  DB.when_changed(db, :low_condition,
+    type: :vehicle,
+    where: {:lt, :condition, 20},
     do: """
     ATOMIC
       SET $self.alarm TO true
-      EMIT "critical" WITH fleet = $self.id
+      EMIT "critical" WITH vehicle = $self.id
     END
     """
   )
@@ -512,22 +589,22 @@ Both paths commit the state change and message removal atomically. The command
 stays queued if that commit fails.
 
 ```elixir
-{:ok, message_id, _} = DB.send(db, ship, :damage, %{amount: 85})
-{:ok, lease} = DB.claim(db, ship, self(), ttl: 30_000)
+{:ok, message_id, _} = DB.send(db, van, :wear, %{amount: 85})
+{:ok, lease} = DB.claim(db, van, self(), ttl: 30_000)
 
 try do
   receive do
-    {:entia_db, %DB.Message{id: ^message_id, name: "damage"} = message} ->
+    {:entia_db, %DB.Message{id: ^message_id, name: "wear"} = message} ->
       {:ok, 15, rev} = DB.handle(message)
-      {:delta, ^rev, [{:event, "critical", %{"fleet" => "F6"}}]} = next.(alarms)
+      {:delta, ^rev, [{:event, "critical", %{"vehicle" => "V6"}}]} = next.(alarms)
   after
-    2_000 -> raise "Damage command was not delivered"
+    2_000 -> raise "Wear command was not delivered"
   end
 after
   DB.release(lease)
 end
 
-{:ok, %{"health" => 15, "alarm" => true}} = DB.get(db, ship)
+{:ok, %{"condition" => 15, "alarm" => true}} = DB.get(db, van)
 :ok = DB.unsubscribe(alarms)
 ```
 
@@ -541,11 +618,11 @@ external side effects safe to retry.
 
 ```elixir
 {:ok, 1, _} =
-  DB.send(db, {:empire, "A"}, :inspect, %{},
-    where: {:lt, :health, 30}, after: 50, every: 60_000
+  DB.send(db, {:company, "A"}, :inspect, %{},
+    where: {:lt, :condition, 30}, after: 50, every: 60_000
   )
 
-{:ok, inspector} = DB.claim(db, ship)
+{:ok, inspector} = DB.claim(db, van)
 
 try do
   receive do
@@ -567,23 +644,23 @@ acknowledged. `repeat: false` stops that series.
 
 ## Time-dependent fields and expiration
 
-A temporal field stores a starting value, a rate, and a time step. A colony
-producing two units per second reaches 1,240 units after 120 seconds. Backdate
+A temporal field stores a starting value, a rate, and a time step. A tank
+filling at two units per second reaches 1,240 units after 120 seconds. Backdate
 the start and cap the result to see it immediately.
 
 ```elixir
-earth = DB.object(:colony, "earth")
-{:ok, nil, _} = DB.execute(db, ~s|CREATE colony("earth")|)
+tank = DB.object(:tank, "t1")
+{:ok, nil, _} = DB.execute(db, ~s|CREATE tank("t1")|)
 
 {:ok, :ok, _} =
-  DB.temporal(db, earth, :resources,
+  DB.temporal(db, tank, :level,
     initial: 1_000, rate: 2, unit: :second, max: 1_240,
     start_at: System.system_time(:millisecond) - 120_000
   )
 
-{:ok, %{"resources" => 1_240}} = DB.get(db, earth)
-{:ok, :ok, _} = DB.ttl(db, earth, 60_000)
-{:ok, :ok, _} = DB.ttl(db, earth, nil)
+{:ok, %{"level" => 1_240}} = DB.get(db, tank)
+{:ok, :ok, _} = DB.ttl(db, tank, 60_000)
+{:ok, :ok, _} = DB.ttl(db, tank, nil)
 ```
 
 The engine advances by whole steps. Units are `:millisecond`, `:second`,
@@ -599,34 +676,39 @@ An explicit change to the field replaces its clock. A declared temporal field
 must use type `:number` and cannot have a unique index. A TTL deletes the
 whole object when it expires. Passing `nil` cancels the deadline.
 
+The timer process for an instance exists only while it has work: pending
+deadlines, observed temporal fields, buffered writes, or active leases. When
+none remain it exits, so it does not keep an abandoned database alive. The
+next scheduled write starts a new one.
+
 ## Service dictionaries
 
 Give an application or agent a small command vocabulary through one call to
 `DB.dictionary/2`. A service maps phrases and typed slots to prepared actions.
-The application supplies context such as the selected fleet and its current
-sector. No external agent framework is required.
+The application supplies context such as the selected vehicle and its current
+hub. No external agent framework is required.
 
 ```elixir
 {:ok, 1} =
   DB.define_service(db, :navigation, [
     %{
       id: "navigation.move",
-      action: "MOVE $ship FROM group sector($from) TO group sector($to)",
-      phrases: ["SEND FLEET TO {id}"],
+      action: "MOVE $vehicle FROM group hub($from) TO group hub($to)",
+      phrases: ["SEND VEHICLE TO HUB {id}"],
       slots: %{id: {:to, :integer}},
-      context: [:ship, :from],
-      examples: ["SEND FLEET TO 14"]
+      context: [:vehicle, :from],
+      examples: ["SEND VEHICLE TO HUB 14"]
     }
   ])
 
 {:ok, dictionary} = DB.dictionary(db, :navigation)
-# %{action_ids: ["navigation.move"], keywords: ["SEND", "FLEET", "TO"],
-#   slots: ["id"], examples: ["SEND FLEET TO 14"]}
+# %{action_ids: ["navigation.move"], keywords: ["SEND", "VEHICLE", "TO", "HUB"],
+#   slots: ["id"], examples: ["SEND VEHICLE TO HUB 14"]}
 
 {:ok, request} = DB.Service.resolve(db, :navigation, hd(dictionary.examples))
 {:ok, ^request} = DB.Service.resolve(db, :navigation, {"navigation.move", %{id: 14}})
-{:ok, nil, _} = DB.Service.execute(db, :navigation, request, ship: ship, from: 13)
-{:ok, [^ship]} = DB.members(db, {:sector, 14})
+{:ok, nil, _} = DB.Service.execute(db, :navigation, request, vehicle: van, from: 13)
+{:ok, [^van]} = DB.members(db, {:hub, 14})
 ```
 
 Both inputs resolve to the same request. The word `SEND` here belongs to the
@@ -665,7 +747,7 @@ catalog.
 {:error, %DB.Error{code: :not_found}} = DB.get(reopened, DB.object(:session, 1))
 {:ok, %{"reading" => 42}} = DB.get(reopened, DB.object(:probe, 1))
 {:ok, ["repair"]} = DB.actions(reopened)
-{:ok, [^ship]} = DB.members(reopened, {:sector, 14})
+{:ok, [^van]} = DB.members(reopened, {:hub, 14})
 {:ok, %{history_count: 0}} = DB.info(reopened)
 :ok = DB.close(reopened)
 ```
@@ -696,7 +778,7 @@ fills. `DB.info/1` reports `revision`, `history_capacity`, `history_count`,
 | Retained commits | 6, 7, 8 |
 | `since: 5` | Replay matching changes at 6, 7, and 8, then continue live |
 | `since: 4` | Receive `{:resync_required, id}` |
-| `DB.at(db, ship, 5)` | Reconstruct the fields at revision 5 if the object existed |
+| `DB.at(db, van, 5)` | Reconstruct the fields at revision 5 if the object existed |
 
 For an existing view, the oldest possible cursor is `log_start - 1`.
 Reopening starts with empty history. Past `EMIT` events cannot be recovered
@@ -706,11 +788,23 @@ or buffered policies advance the revision on reopen to invalidate old cursors.
 ### What consumes memory?
 
 The working set, indexes, and views live in Rust memory. Opening the file loads
-objects and rebuilds indexes and derived views. Field and group names are
-interned, small collections use sorted vectors, and immutable values can share
-storage across versions. A retained reference can keep data alive after the
+objects and rebuilds indexes and derived views. Type, field, and group names
+are interned, and short strings in values and group keys (up to 32 bytes) are
+shared. Fields and memberships use sorted vectors with exact capacity instead
+of B-trees, and string values are reference-counted, so a version kept in the
+history ring shares text with the current one. The on-disk format does not
+depend on these choices. A retained reference can keep data alive after the
 ring evicts a commit. ETS projections and queued subscriber messages also use
 memory.
+
+| Measurement (`--example memory`) | Before | Now |
+| --- | --- | --- |
+| 100,000 objects, five fields and two groups each | 1,730 B per object | 732 B per object |
+| Full history ring next to a 64 KiB field | 16.3 MiB | 0.19 MiB |
+| ETS cache, 10,000 rows, with `:compressed` | 4,771 KiB | 2,429 KiB |
+
+A regression test in `native/entia_db_core/tests/memory.rs` fails if the cost
+per object rises above 900 bytes.
 
 An object has **no fixed 64 KiB allocation**. The 64 KiB limit applies to EAL
 source text. The memory example below separately uses a large field to measure
@@ -732,6 +826,12 @@ for the location in EAL text or a structured action.
 | `:lease_busy` / `:lease_expired` | Check the current owner and lease lifetime. |
 | `:foreign_plan` / `:foreign_reference` | Prepare or read again on the current instance. |
 | `:not_found` | Check the identity, named definition, or retained revision. |
+| `:limit_exceeded` | A limit was reached, for example a rule cascade deeper than 8 levels. The message names the rules still firing. |
+| `:invalid_param` / `:invalid_selector` | An API argument has the wrong shape, such as a missing `:where` option or an unknown selector. |
+
+Errors raised inside a rule name the rule and the object or event that
+triggered it, for example ``rule `reserve_stock` on order(1002): REQUIRE
+condition is false``.
 
 The [engine limits](native/entia_db_core/src/value.rs) include 64 KiB of EAL
 text, 256 statements, 256 explicit events, 4,096 modified objects per action,
@@ -759,12 +859,15 @@ Run these commands from the repository root.
 | [Services](lib/entia_db/service.ex) | Command dictionaries, typed slots, and prepared service actions |
 | [Rustler adapter](native/entia_db_nif/src/lib.rs) | `open`, `prepare`, `execute`, `subscribe`, `unsubscribe`, and `close` |
 | [Parser](native/entia_db_core/src/parser.rs) and [AST decoder](native/entia_db_core/src/decode.rs) | Text and structured input to the same execution engine |
-| [Database](native/entia_db_core/src/db.rs) and [engine modules](native/entia_db_core/src/db/) | Commits, views, catalog, rules, queues, and time |
+| [Database](native/entia_db_core/src/db.rs) and [engine modules](native/entia_db_core/src/db/) | Commits, views, catalog, queues, and time |
+| [Rules](native/entia_db_core/src/db/rules.rs) | `DEFINE RULE` compilation, trigger detection, and the fixed-point loop |
+| [Compact types](native/entia_db_core/src/compact.rs) | Interned names, shared text, and sorted-vector fields and groups |
 | [Storage](native/entia_db_core/src/store.rs) | redb tables, atomic writes, and file migration |
 | [Elixir examples](test/features_test.exs) and [Rust tests](native/entia_db_core/tests/) | Executable examples and edge cases |
 
 Additional project notes are in Italian. See the [changelog](CHANGELOG.md),
 [development plan](piano.md), [EAL design](docs/azioni.md),
-[service dictionaries](docs/azioni.md#dizionari-di-servizio), and
+[service dictionaries](docs/azioni.md#dizionari-di-servizio),
+[rules](docs/reazioni.md), and
 [reference and delivery design](docs/riferimenti.md). The design documents
 also discuss planned features.

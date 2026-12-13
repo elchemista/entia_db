@@ -16,6 +16,8 @@ pub enum Slot {
     Handler(String, String),
     Reaction(String, String),
     Schema(String),
+    // Aggiunto in coda: l'indice delle varianti fa parte del formato su disco.
+    Rule(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +54,8 @@ pub enum Definition {
         src: String,
     },
     Schema(std::collections::BTreeMap<String, String>),
+    /// Sorgente EAL di `DEFINE RULE`, ricompilata all'apertura.
+    Rule(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

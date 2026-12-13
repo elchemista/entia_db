@@ -2,6 +2,19 @@
 
 ## In sviluppo
 
+- **Regole EAL.** `DEFINE RULE nome ON trigger [AS $alias] [WHERE filtro]
+  DO … END` e `DROP RULE nome`, inviate con `EntiaDB.execute/3`. Trigger
+  disponibili: `EVENT`, `CREATE`, `DELETE`, `CHANGE`, `WHEN` (fronte),
+  `ENTER`/`EXIT` su gruppi e gruppi dinamici, `MOVE`, `LINK`/`UNLINK`. Le
+  regole scattano nella stessa transazione e nella stessa revisione
+  dell'azione, fino al punto fisso. `WHERE` filtra; un errore o un `REQUIRE`
+  falso nel corpo annulla tutto. La cascata è limitata a 8 livelli. Le regole
+  sono salvate nel catalogo e ricompilate alla riapertura. `SIMULATE`
+  restituisce `fired`; `EntiaDB.rules/1` le elenca. Dettagli in
+  `docs/reazioni.md`.
+- **API Rust.** `Output::Simulation` ha il campo `fired`, `Param` la variante
+  `Record` e `Database` i metodi `catalog_text` e `rules`.
+
 - **Campi temporali senza flusso di commit.** Il timer in background campiona
   i campi temporali al più ogni `temporal_interval` millisecondi (opzione di
   `EntiaDB.open/2`, predefinita 100) e raggruppa tutti i campi dovuti in un

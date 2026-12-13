@@ -1,25 +1,26 @@
 defmodule EntiaDB do
   @moduledoc """
-  Database reattivo a oggetti. L'applicazione descrive un'azione e sceglie
-  cosa osservare; il motore Rust esegue l'intera transazione e restituisce
-  solo il risultato richiesto.
+  Database reattivo a oggetti, indipendente dal dominio: oggetti con identità,
+  campi, appartenenze a più gruppi e relazioni. L'applicazione descrive
+  un'azione e sceglie cosa osservare; il motore Rust esegue l'intera
+  transazione e restituisce solo il risultato richiesto.
 
-      {:ok, db} = EntiaDB.open("data/atlas.redb")
+      {:ok, db} = EntiaDB.open("data/logistics.redb")
 
-      {:ok, travel} =
+      {:ok, dispatch} =
         EntiaDB.prepare(db, \"\"\"
         ATOMIC
-            REQUIRE $ship IS fleet
-            REQUIRE $ship.fuel >= $cost
-            DECREASE $ship.fuel BY $cost
-            MOVE $ship FROM group sector($from) TO group sector($to)
-            RETURN $ship.fuel
+            REQUIRE $vehicle IS vehicle
+            REQUIRE $vehicle.battery >= $cost
+            DECREASE $vehicle.battery BY $cost
+            MOVE $vehicle FROM group hub($from) TO group hub($to)
+            RETURN $vehicle.battery
         END
         \"\"\")
 
       {:ok, 450, revision} =
-        EntiaDB.execute(db, travel, %{
-          ship: EntiaDB.object("fleet", "F6"),
+        EntiaDB.execute(db, dispatch, %{
+          vehicle: EntiaDB.object("vehicle", "V6"),
           cost: 50,
           from: 12,
           to: 13
@@ -46,7 +47,7 @@ defmodule EntiaDB do
 
   Opzioni:
 
-    * :persistence — modalità per tipo, ad esempio [session: :memory, fleet: {:buffered, 100}]
+    * :persistence — modalità per tipo, ad esempio [session: :memory, sensor: {:buffered, 100}]
     * `:history` — numero massimo di commit conservati nell'anello in RAM
       dell'istanza (predefinito 256). Con `0` rimangono attive le notifiche
       in diretta. `:log_retention` è un alias per compatibilità.
@@ -121,7 +122,7 @@ defmodule EntiaDB do
 
     * testo EAL, per esempio `"SET $ship.status TO \\"idle\\""`;
     * un AST strutturato, per esempio
-      `{:atomic, [{:decrease, {:field, {:param, "ship"}, "fuel"}, {:param, "cost"}}]}`
+      `{:atomic, [{:decrease, {:field, {:param, "item"}, "stock"}, {:param, "quantity"}}]}`
       (la busta `{:eal, 1, ...}` viene aggiunta se assente);
     * un piano restituito da `prepare/2`.
 
@@ -276,7 +277,7 @@ defmodule EntiaDB do
   end
 
   @doc """
-  Definisce un servizio per gli attori, per esempio `:atlas`.
+  Definisce un servizio per gli attori, per esempio `:navigation`.
 
   Ogni azione unisce il testo EAL, le frasi riconosciute, gli slot, i
   parametri forniti dal servizio e gli esempi. La stessa definizione produce
@@ -291,10 +292,10 @@ defmodule EntiaDB do
   Restituisce in una sola chiamata il dizionario completo di un servizio:
 
       %{
-        action_ids: ["atlas.move_fleet", "atlas.refuel_fleet"],
-        keywords: ["SEND", "FLEET", "TO", "REFUEL", "WITH"],
+        action_ids: ["navigation.move", "navigation.charge"],
+        keywords: ["SEND", "VEHICLE", "TO", "HUB", "CHARGE", "WITH"],
         slots: ["id", "amount"],
-        examples: ["SEND FLEET TO 13", "REFUEL FLEET WITH 500"]
+        examples: ["SEND VEHICLE TO HUB 13", "CHARGE VEHICLE WITH 500"]
       }
 
   Il dizionario resta valido fino alla prossima ridefinizione del servizio.
@@ -315,7 +316,7 @@ defmodule EntiaDB do
   @doc "Cerca le identità indicizzate per valore."
   def lookup(db, type, field, value), do: read(db, {:lookup, type, field, value})
 
-  @doc "Definisce un gruppo dinamico, per esempio type: :fleet, where: {:lt, :health, 30}."
+  @doc "Definisce un gruppo dinamico, per esempio type: :vehicle, where: {:lt, :condition, 30}."
   def group(db, name, opts) do
     with {:ok, cmd} <-
            checked(fn ->
@@ -564,6 +565,27 @@ defmodule EntiaDB do
   def define_action(db, name, eal), do: command(db, {:define, name, eal})
 
   def actions(db), do: read(db, {:actions})
+
+  @doc """
+  Nomi delle regole installate con `DEFINE RULE`.
+
+  Le regole si definiscono in EAL con `execute/3` e scattano nella stessa
+  transazione dell'azione che le attiva:
+
+      EntiaDB.execute(db, \"\"\"
+      DEFINE RULE reserve_stock
+        ON order CREATE
+        DO
+          REQUIRE item($self.sku).stock >= $self.quantity
+          DECREASE item($self.sku).stock BY $self.quantity
+          EMIT "stock_reserved" WITH sku = $self.sku, quantity = $self.quantity
+      END
+      \"\"\")
+
+  `DROP RULE nome` le rimuove. Vedi `docs/reazioni.md`.
+  """
+  @spec rules(db()) :: {:ok, [String.t()]} | {:error, Error.t()}
+  def rules(db), do: read(db, {:rules})
 
   defp normalize(<<"EXECUTE ", name::binary>>), do: {:registered, String.trim(name), :execute}
 

@@ -334,6 +334,7 @@ fn validate_and_simulate_do_not_commit() {
             result,
             changes,
             events,
+            ..
         } => {
             assert_eq!(*result, Output::Value(Value::Int(450)));
             assert_eq!(changes.len(), 1);

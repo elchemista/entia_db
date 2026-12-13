@@ -189,6 +189,7 @@ impl Database {
                 edits.insert(Slot::Schema(ty), Some(Definition::Schema(schema)));
             }
             (Some("actions"), []) => return read(Reply::Actions(self.actions.keys().cloned().collect())),
+            (Some("rules"), []) => return read(Reply::Actions(self.rules())),
             (Some("tick"), []) => {
                 self.actors.leases.retain(|_, l| l.deadline > Instant::now());
                 return read(Reply::Pending(self.delay()));

@@ -18,6 +18,34 @@ pub enum Param {
     Value(Value),
     Object(Identity),
     Ref(Arc<ObjectSnapshot>),
+    /// Record in sola lettura legato da una regola: `$event`, `$old`, `$new`,
+    /// `$group`, `$jump`. Si leggono i campi con `$nome.campo`.
+    Record(Arc<Fields>),
+}
+
+/// Regola eseguita in una transazione, riportata da `SIMULATE`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fired {
+    pub rule: String,
+    /// Oggetto che ha attivato la regola, assente per gli eventi.
+    pub subject: Option<Identity>,
+    /// Nome dell'evento che ha attivato la regola.
+    pub event: Option<String>,
+    /// 1 per le regole attivate dall'azione, 2 per quelle attivate da una
+    /// regola, e così via.
+    pub depth: usize,
+}
+
+/// Stato con un solo oggetto, usato per valutare `WHEN` sullo stato precedente.
+pub(crate) struct OneObject<'r> {
+    pub identity: &'r Identity,
+    pub record: &'r Record,
+}
+
+impl ReadState for OneObject<'_> {
+    fn object(&self, identity: &Identity) -> Option<&Record> {
+        (identity == self.identity).then_some(self.record)
+    }
 }
 
 pub type Params = BTreeMap<String, Param>;
@@ -49,6 +77,9 @@ pub struct Tx<'a, S: ReadState> {
     base: &'a S,
     params: &'a Params,
     receiver: Option<Param>,
+    /// Durante una regola sostituisce i parametri dell'azione.
+    bindings: Option<Params>,
+    pub fired: Vec<Fired>,
     pub writes: BTreeMap<Identity, Option<Record>>,
     /// Identità cancellate nella transazione. Se l'oggetto viene ricreato,
     /// il commit lo tratta come nuovo anche quando i dati coincidono.
@@ -68,6 +99,8 @@ impl<'a, S: ReadState> Tx<'a, S> {
             base,
             params,
             receiver: None,
+            bindings: None,
+            fired: Vec::new(),
             writes: BTreeMap::new(),
             deleted: BTreeSet::new(),
             events: Vec::new(),
@@ -81,6 +114,27 @@ impl<'a, S: ReadState> Tx<'a, S> {
         let result = self.run(action);
         self.receiver = None;
         result
+    }
+
+    /// Esegue il corpo di una regola con i soli binding del trigger.
+    pub(crate) fn run_bound(&mut self, bindings: Params, action: &Action) -> Result<()> {
+        let previous = self.bindings.replace(bindings);
+        let result = self.run(action);
+        self.bindings = previous;
+        result
+    }
+
+    /// Valuta un'espressione con i soli binding del trigger.
+    pub(crate) fn eval_bound(&mut self, bindings: Params, expr: &Expr) -> Result<Value> {
+        let previous = self.bindings.replace(bindings);
+        let result = self.eval(expr);
+        self.bindings = previous;
+        result
+    }
+
+    /// Stato corrente di un oggetto nella transazione.
+    pub fn current(&self, identity: &Identity) -> Option<&Record> {
+        self.read(identity)
     }
 
     pub fn run(&mut self, action: &Action) -> Result<()> {
@@ -350,6 +404,11 @@ impl<'a, S: ReadState> Tx<'a, S> {
     }
 
     fn param(&self, name: &str) -> Result<&Param> {
+        if let Some(bindings) = &self.bindings {
+            return bindings
+                .get(name)
+                .ok_or_else(|| exec_err("missing_param", format!("`${name}` is not bound by this rule")));
+        }
         if name == "self" {
             if let Some(receiver) = &self.receiver {
                 return Ok(receiver);
@@ -360,6 +419,17 @@ impl<'a, S: ReadState> Tx<'a, S> {
             .ok_or_else(|| exec_err("missing_param", format!("parameter `${name}` is missing")))
     }
 
+    /// Campi di un record legato da una regola, se il bersaglio è uno di essi.
+    fn record(&self, target: &Target) -> Result<Option<Arc<Fields>>> {
+        match target {
+            Target::Param(name) => match self.param(name)? {
+                Param::Record(fields) => Ok(Some(Arc::clone(fields))),
+                _ => Ok(None),
+            },
+            Target::Literal { .. } => Ok(None),
+        }
+    }
+
     fn target(&self, target: &Target) -> Result<Identity> {
         match target {
             Target::Param(name) => match self.param(name)? {
@@ -368,6 +438,10 @@ impl<'a, S: ReadState> Tx<'a, S> {
                 Param::Value(_) => Err(exec_err(
                     "invalid_param",
                     format!("parameter `${name}` must be an object"),
+                )),
+                Param::Record(_) => Err(exec_err(
+                    "invalid_param",
+                    format!("`${name}` is a read-only record: read its fields with `${name}.field`"),
                 )),
             },
             Target::Literal { ty, id } => {
@@ -398,13 +472,25 @@ impl<'a, S: ReadState> Tx<'a, S> {
                     }
                 },
                 Expr::Field(f) => {
+                    if let Some(fields) = self.record(&f.target)? {
+                        return fields
+                            .get(&f.field)
+                            .cloned()
+                            .ok_or_else(|| exec_err("missing_field", format!("field `{}` is missing", f.field)));
+                    }
                     let identity = self.target(&f.target)?;
                     let record = self.read_existing(&identity)?;
                     record.fields.get(&f.field).cloned().ok_or_else(|| {
                         exec_err("missing_field", format!("field `{}` of {identity} is missing", f.field))
                     })?
                 }
-                Expr::Id(t) => self.target(t)?.id.to_value(),
+                Expr::Id(t) => match self.record(t)? {
+                    Some(fields) => fields
+                        .get("id")
+                        .cloned()
+                        .ok_or_else(|| exec_err("missing_field", "field `id` is missing"))?,
+                    None => self.target(t)?.id.to_value(),
+                },
                 Expr::Not(a) => match self.eval(a)? {
                     Value::Bool(b) => Value::Bool(!b),
                     other => {

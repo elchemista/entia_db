@@ -226,3 +226,75 @@ pub enum Expr {
     Exists(Target),
     InGroup(Target, Box<GroupRef>),
 }
+
+// ---- Regole -----------------------------------------------------------------
+
+/// Gruppo atteso da un trigger: `group sector(*)`, `group sector(12)` oppure
+/// un gruppo dinamico per nome (`damaged`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum GroupPattern {
+    Group {
+        name: String,
+        key: Option<crate::value::Key>,
+    },
+    Dynamic(String),
+}
+
+/// Evento che attiva una regola.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Trigger {
+    /// `ON EVENT "nome"`: un `EMIT` della transazione.
+    Event(String),
+    /// `ON tipo CREATE`.
+    Create(String),
+    /// `ON tipo DELETE`.
+    Delete(String),
+    /// `ON tipo CHANGE campo`.
+    Change(String, String),
+    /// `ON tipo WHEN condizione`: la condizione passa da falsa a vera.
+    When(String, Expr),
+    /// `ON tipo ENTER …` / `ON tipo EXIT …`.
+    Enter(String, GroupPattern),
+    Exit(String, GroupPattern),
+    /// `ON tipo MOVE FROM group a(*) TO group b(*)`.
+    Move(String, GroupPattern, GroupPattern),
+    /// `ON tipo LINK relazione` / `ON tipo UNLINK relazione`, dal lato
+    /// dell'oggetto che crea o rimuove l'arco.
+    Link(String, String),
+    Unlink(String, String),
+}
+
+impl Trigger {
+    /// Tipo dell'oggetto osservato, assente per gli eventi.
+    pub fn subject_type(&self) -> Option<&str> {
+        match self {
+            Trigger::Event(_) => None,
+            Trigger::Create(t)
+            | Trigger::Delete(t)
+            | Trigger::Change(t, _)
+            | Trigger::When(t, _)
+            | Trigger::Enter(t, _)
+            | Trigger::Exit(t, _)
+            | Trigger::Move(t, _, _)
+            | Trigger::Link(t, _)
+            | Trigger::Unlink(t, _) => Some(t),
+        }
+    }
+}
+
+/// `DEFINE RULE nome ON trigger [AS $alias] [WHERE filtro] DO … END`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RuleDef {
+    pub name: String,
+    pub trigger: Trigger,
+    pub alias: Option<String>,
+    pub filter: Option<Expr>,
+    pub body: Vec<Stmt>,
+}
+
+/// Istruzioni di catalogo scritte in EAL.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CatalogStmt {
+    DefineRule(Box<RuleDef>),
+    DropRule(String),
+}

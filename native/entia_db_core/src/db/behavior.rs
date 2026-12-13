@@ -19,6 +19,7 @@ pub(super) struct Behavior {
     pub handlers: BTreeMap<(String, String), Arc<Plan>>,
     pub reactions: BTreeMap<String, BTreeMap<String, Reaction>>,
     pub schemas: HashMap<String, BTreeMap<String, String>>,
+    pub rules: BTreeMap<String, Arc<super::rules::CompiledRule>>,
 }
 
 pub(super) enum Program {
@@ -84,14 +85,31 @@ impl Database {
         }
     }
 
+    /// Reazioni registrate da Elixir e regole EAL, alternate fino a quando
+    /// nessuna delle due scatta più.
     pub(super) fn react(&self, tx: &mut Tx<'_, HashMap<Identity, Record>>) -> Result<()> {
+        let mut legacy = (BTreeSet::new(), limits::MAX_STATEMENTS);
+        let mut run = super::rules::RuleRun::default();
+        loop {
+            let reacted = self.react_legacy(tx, &mut legacy)?;
+            let ruled = self.fire_rules(tx, &mut run)?;
+            if !reacted && !ruled {
+                return Ok(());
+            }
+        }
+    }
+
+    fn react_legacy<'r>(
+        &'r self,
+        tx: &mut Tx<'_, HashMap<Identity, Record>>,
+        (fired, budget): &mut (BTreeSet<(Identity, &'r String)>, usize),
+    ) -> Result<bool> {
         if self.behavior.reactions.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         // Un'attivazione al massimo per regola e identità. Il limite totale
         // vale anche per catene che generano altri oggetti.
-        let mut fired = BTreeSet::new();
-        let mut budget = limits::MAX_STATEMENTS;
+        let mut any = false;
         loop {
             let mut next = None;
             'search: for (id, after) in &tx.writes {
@@ -113,15 +131,16 @@ impl Database {
                 }
             }
             let Some((id, rule)) = next else { break };
-            budget = budget
+            *budget = budget
                 .checked_sub(rule.plan.action.stmts.len().max(1))
                 .ok_or_else(|| fail("limit_exceeded", "reaction budget exhausted"))?;
             tx.run_for(id, &rule.plan.action)?;
+            any = true;
             if tx.events.len() > limits::MAX_EVENTS || tx.mail.len() > limits::MAX_STATEMENTS {
                 return Err(fail("limit_exceeded", "too many events or messages"));
             }
         }
-        Ok(())
+        Ok(any)
     }
 
     pub(super) fn handle_mail(

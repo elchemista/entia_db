@@ -186,6 +186,120 @@ pub fn parse_watch(src: &str) -> Result<WatchSpec> {
     Ok(spec)
 }
 
+/// Riconosce un'istruzione di catalogo (`DEFINE RULE`, `DROP RULE`) senza
+/// analizzarla tutta: la NIF la instrada al catalogo invece che all'esecutore.
+pub fn is_catalog(src: &str) -> bool {
+    let mut words = src.split_whitespace().map(|w| w.to_ascii_uppercase());
+    matches!(
+        (words.next().as_deref(), words.next().as_deref()),
+        (Some("DEFINE") | Some("DROP"), Some("RULE"))
+    )
+}
+
+/// Analizza `DEFINE RULE …` o `DROP RULE nome`.
+///
+/// ```text
+/// DEFINE RULE nome
+///   ON EVENT "nome" | ON tipo CREATE | DELETE | CHANGE campo | WHEN condizione
+///                   | ON tipo ENTER | EXIT (group g(*) | group g(chiave) | gruppo_dinamico)
+///                   | ON tipo MOVE FROM group g(*) TO group h(*)
+///                   | ON tipo LINK relazione | UNLINK relazione
+///   [AS $alias] [WHERE filtro]
+/// DO
+///   istruzioni
+/// END
+/// ```
+pub fn parse_catalog(src: &str) -> Result<CatalogStmt> {
+    let mut p = Parser::new(src)?;
+    if p.eat_kw("DROP") {
+        p.expect_kw("RULE")?;
+        let name = p.name("a rule name")?;
+        p.skip_semis();
+        p.expect_eof()?;
+        return Ok(CatalogStmt::DropRule(name));
+    }
+    p.expect_kw("DEFINE")?;
+    p.expect_kw("RULE")?;
+    let name = p.name("a rule name")?;
+    p.expect_kw("ON")?;
+    let trigger = if p.eat_kw("EVENT") {
+        match p.next() {
+            Tok::Str(event) => Trigger::Event(event),
+            _ => {
+                p.i -= 1;
+                return Err(p.err("expected an event name in double quotes"));
+            }
+        }
+    } else {
+        let ty = p.name("an object type or `EVENT`")?;
+        let pos = p.pos();
+        let kind = match p.next() {
+            Tok::Ident(w) => w.to_ascii_uppercase(),
+            _ => {
+                p.i -= 1;
+                return Err(p.err("expected CREATE, DELETE, CHANGE, WHEN, ENTER, EXIT, MOVE, LINK or UNLINK"));
+            }
+        };
+        match kind.as_str() {
+            "CREATE" => Trigger::Create(ty),
+            "DELETE" => Trigger::Delete(ty),
+            "CHANGE" => Trigger::Change(ty, p.name("a field name")?),
+            "WHEN" => Trigger::When(ty, p.expr()?),
+            "ENTER" => Trigger::Enter(ty, p.group_pattern(true)?),
+            "EXIT" => Trigger::Exit(ty, p.group_pattern(true)?),
+            "MOVE" => {
+                p.expect_kw("FROM")?;
+                let from = p.group_pattern(false)?;
+                p.expect_kw("TO")?;
+                let to = p.group_pattern(false)?;
+                Trigger::Move(ty, from, to)
+            }
+            "LINK" => Trigger::Link(ty, p.name("a relation name")?),
+            "UNLINK" => Trigger::Unlink(ty, p.name("a relation name")?),
+            _ => {
+                return Err(Error::new(
+                    "syntax_error",
+                    Phase::Parse,
+                    "expected CREATE, DELETE, CHANGE, WHEN, ENTER, EXIT, MOVE, LINK or UNLINK",
+                )
+                .at(pos))
+            }
+        }
+    };
+    let alias = if p.eat_kw("AS") {
+        match p.next() {
+            Tok::Param(alias) => Some(alias),
+            _ => {
+                p.i -= 1;
+                return Err(p.err("expected an alias such as `$arrival`"));
+            }
+        }
+    } else {
+        None
+    };
+    let filter = if p.eat_kw("WHERE") { Some(p.expr()?) } else { None };
+    p.expect_kw("DO")?;
+    let mut body = Vec::new();
+    p.skip_semis();
+    while !p.at_kw("END") {
+        if p.peek() == &Tok::Eof {
+            return Err(p.err("expected `END` to close the rule"));
+        }
+        body.push(p.stmt()?);
+        p.skip_semis();
+    }
+    p.expect_kw("END")?;
+    p.skip_semis();
+    p.expect_eof()?;
+    Ok(CatalogStmt::DefineRule(Box::new(RuleDef {
+        name,
+        trigger,
+        alias,
+        filter,
+        body,
+    })))
+}
+
 fn dup(clause: &str, pos: Pos) -> Error {
     Error::new("duplicate_argument", Phase::Parse, format!("`{clause}` given twice")).at(pos)
 }
@@ -194,7 +308,7 @@ const KEYWORDS: &[&str] = &[
     "ATOMIC", "END", "VALIDATE", "SIMULATE", "REQUIRE", "CREATE", "WITH", "GET", "REF", "FIELDS", "UPDATE", "SET",
     "TO", "REMOVE", "INCREASE", "DECREASE", "BY", "DELETE", "JOIN", "LEAVE", "MOVE", "FROM", "GROUP", "EMIT", "RETURN",
     "AS", "IS", "IN", "EXISTS", "NOT", "AND", "OR", "TRUE", "FALSE", "NULL", "WATCH", "WHERE", "ON", "ENTER", "CHANGE",
-    "EXIT", "EVENTS",
+    "EXIT", "EVENTS", "EVENT", "RULE", "DO", "DROP", "DEFINE", "WHEN", "LINK", "UNLINK",
 ];
 
 struct Parser {
@@ -558,6 +672,28 @@ impl Parser {
         let key = self.expr()?;
         self.expect(Tok::RParen)?;
         Ok(GroupRef { name, key })
+    }
+
+    /// `group nome(*)`, `group nome(chiave)` oppure, se ammesso, il nome di un
+    /// gruppo dinamico.
+    fn group_pattern(&mut self, dynamic: bool) -> Result<GroupPattern> {
+        if !self.at_kw("GROUP") {
+            if dynamic {
+                return Ok(GroupPattern::Dynamic(self.name("a group")?));
+            }
+            return Err(self.err("expected `group`"));
+        }
+        self.next();
+        let name = self.name("a group name")?;
+        self.expect(Tok::LParen)?;
+        let key = if *self.peek() == Tok::Star {
+            self.next();
+            None
+        } else {
+            Some(self.literal_key()?)
+        };
+        self.expect(Tok::RParen)?;
+        Ok(GroupPattern::Group { name, key })
     }
 
     fn literal_group(&mut self) -> Result<Group> {

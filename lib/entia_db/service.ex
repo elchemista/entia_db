@@ -6,29 +6,29 @@ defmodule EntiaDB.Service do
   proprio contesto sia il piano preparato che il database esegue.
 
       {:ok, 1} =
-        EntiaDB.define_service(db, :atlas, [
+        EntiaDB.define_service(db, :navigation, [
           %{
-            id: "atlas.move_fleet",
+            id: "navigation.move",
             action: \"\"\"
             ATOMIC
-                REQUIRE $ship IS fleet
-                MOVE $ship FROM group sector($from) TO group sector($to)
+                REQUIRE $vehicle IS vehicle
+                MOVE $vehicle FROM group hub($from) TO group hub($to)
             END
             \"\"\",
-            phrases: ["SEND FLEET TO {id}", "INVIA FLOTTA AL SETTORE {id}"],
+            phrases: ["SEND VEHICLE TO HUB {id}", "INVIA VEICOLO ALL'HUB {id}"],
             slots: %{id: {:to, :integer}},
-            context: [:ship, :from],
-            examples: ["SEND FLEET TO 13"]
+            context: [:vehicle, :from],
+            examples: ["SEND VEHICLE TO HUB 13"]
           }
         ])
 
-      {:ok, dictionary} = EntiaDB.dictionary(db, :atlas)
-      # %{action_ids: ["atlas.move_fleet"], keywords: ["SEND", "FLEET", "TO", ...],
-      #   slots: ["id"], examples: ["SEND FLEET TO 13"]}
+      {:ok, dictionary} = EntiaDB.dictionary(db, :navigation)
+      # %{action_ids: ["navigation.move"], keywords: ["SEND", "VEHICLE", "TO", "HUB", ...],
+      #   slots: ["id"], examples: ["SEND VEHICLE TO HUB 13"]}
 
-      {:ok, request} = EntiaDB.Service.resolve(db, :atlas, "SEND FLEET TO 13")
-      {:ok, ^request} = EntiaDB.Service.resolve(db, :atlas, {"atlas.move_fleet", %{id: 13}})
-      {:ok, nil, revision} = EntiaDB.Service.execute(db, :atlas, request, ship: ref, from: 12)
+      {:ok, request} = EntiaDB.Service.resolve(db, :navigation, "SEND VEHICLE TO HUB 13")
+      {:ok, ^request} = EntiaDB.Service.resolve(db, :navigation, {"navigation.move", %{id: 13}})
+      {:ok, nil, revision} = EntiaDB.Service.execute(db, :navigation, request, vehicle: ref, from: 12)
 
   ## Definizione di un'azione
 
@@ -40,7 +40,7 @@ defmodule EntiaDB.Service do
     * `:slots` — per ogni slot, `{parametro, tipo}` oppure solo il tipo se il
       parametro ha lo stesso nome. Tipi: `:integer`, `:float`, `:string`.
     * `:context` — parametri forniti dal servizio a ogni esecuzione, per
-      esempio la flotta selezionata. L'attore non li vede.
+      esempio il veicolo selezionato. L'attore non li vede.
     * `:examples` — almeno un comando d'esempio. Ogni esempio deve risolversi
       in questa azione, altrimenti la definizione viene rifiutata.
 
@@ -360,9 +360,9 @@ defmodule EntiaDB.Service do
   # ---- Risoluzione -----------------------------------------------------
 
   @doc """
-  Risolve un comando testuale, per esempio `"SEND FLEET TO 13"`, oppure una
+  Risolve un comando testuale, per esempio `"SEND VEHICLE TO HUB 13"`, oppure una
   richiesta strutturata `{action_id, slot}` con gli slot del dizionario,
-  per esempio `{"atlas.move_fleet", %{id: 13}}`.
+  per esempio `{"navigation.move", %{id: 13}}`.
 
   Le due forme equivalenti producono la stessa `EntiaDB.Service.Request`.
   """
@@ -382,7 +382,7 @@ defmodule EntiaDB.Service do
   Esegue una richiesta risolta con il piano preparato dell'azione.
 
   `context` fornisce esattamente i parametri dichiarati in `:context`,
-  per esempio la flotta selezionata. Restituisce lo stesso risultato di
+  per esempio il veicolo selezionato. Restituisce lo stesso risultato di
   `EntiaDB.execute/3`.
   """
   @spec execute(EntiaDB.db(), atom() | String.t(), Request.t(), map() | keyword()) ::

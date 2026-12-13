@@ -240,7 +240,7 @@ Verificare anche che redb non conservi dati volatili.
 | P1 | Intersezioni e gruppi dinamici indicizzati per tipo e campi dei predicati | Una flotta entra sotto 30 punti salute ed esce quando torna a 30. Un cambio di carburante non rivaluta quel predicato. |
 | P1 | Aggregazioni incrementali per gruppo e chiave con `sum`, `count`, `min`, `max` e `avg` | Confrontare con il ricalcolo completo dopo ingressi, uscite, valori duplicati e rimozione dell'ultimo minimo. |
 | P1 | Mailbox persistenti, acquisizione con lease e token crescente | Riconsegnare un messaggio non confermato dopo un arresto. Rifiutare il vecchio titolare e rendere atomici conferma e aggiornamento di stato. |
-| P1 | `DEFINE OBJECT`, `SEND`, `ON MESSAGE` e reazioni `WHEN` | Verificare consegne indipendenti a un gruppo, rollback delle regole sincrone e arresto di una catena ciclica dopo il commit. |
+| P1 | `DEFINE OBJECT`, `SEND`, `ON MESSAGE` e reazioni `WHEN` | Verificare consegne indipendenti a un gruppo, rollback delle regole sincrone e arresto di una catena ciclica dopo il commit. *Regole sincrone in EAL implementate: [Regole EAL](docs/reazioni.md). Restano `AFTER COMMIT` e `START`/`STOP` temporali.* |
 | P2 | Campi temporali, TTL e messaggi programmati con `AFTER`, `AT`, `EVERY` | Con orologio simulato, produrre 1.240 risorse da 1.000 in 120 secondi al ritmo di 2 al secondo. Pianificare i passaggi di soglia e recuperare le scadenze dopo un riavvio. |
 | P2 | Estensione spaziale e selettore per regione | Verificare ingresso, movimento interno e uscita, compresi i punti sul confine. |
 | P2 | Server remoto | Riprodurre il contratto locale di snapshot, delta e recupero dopo disconnessione. |

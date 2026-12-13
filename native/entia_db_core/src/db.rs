@@ -29,6 +29,8 @@ use watchers::Watchers;
 pub mod catalog;
 mod command;
 mod persistence;
+mod rules;
+pub use rules::{MAX_CASCADE, MAX_FIRINGS, MAX_RULE_STATEMENTS};
 pub(crate) mod views;
 use catalog::{Definition, Edits, Slot};
 pub use command::Reply;
@@ -76,6 +78,8 @@ pub enum Output {
         result: Box<Output>,
         changes: Vec<Change>,
         events: Vec<Event>,
+        /// Regole che l'azione attiverebbe, in ordine di esecuzione.
+        fired: Vec<crate::exec::Fired>,
     },
 }
 
@@ -152,7 +156,9 @@ impl Database {
         // Prima i gruppi, poi gli aggregati che possono dipendere dai gruppi.
         definitions.sort_by(|a, b| a.0.cmp(&b.0));
         for (slot, definition) in definitions {
-            if matches!(slot, Slot::Action(_) | Slot::Handler(..) | Slot::Reaction(..)) {
+            if let (Slot::Rule(_), Definition::Rule(src)) = (&slot, &definition) {
+                db.load_rule(src)?;
+            } else if matches!(slot, Slot::Action(_) | Slot::Handler(..) | Slot::Reaction(..)) {
                 db.install_program(db.compile_program(&slot, &definition)?);
             } else {
                 db.install(slot, definition);
@@ -294,6 +300,7 @@ impl Database {
             mail,
             events,
             output,
+            fired,
             ..
         } = tx;
 
@@ -376,6 +383,7 @@ impl Database {
                     result: Box::new(output),
                     changes,
                     events,
+                    fired,
                 },
                 revision: self.revision,
                 committed: false,
@@ -407,7 +415,8 @@ impl Database {
                     self.behavior.schemas.insert(ty, schema);
                 }
             }
-            Slot::Action(_) | Slot::Handler(..) | Slot::Reaction(..) => {} // piano preparato prima del commit
+            // Piano preparato prima del commit.
+            Slot::Action(_) | Slot::Handler(..) | Slot::Reaction(..) | Slot::Rule(_) => {}
             Slot::Policy(ty) => {
                 if let Definition::Policy(policy) = definition {
                     self.persistence.policies.insert(ty, policy);

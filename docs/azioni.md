@@ -78,7 +78,7 @@ istruzioni concrete che possono condividere lo stesso piano.
 | `BELONG` · Appartenenze | `JOIN`, `LEAVE`, `MOVE` |
 | `RELATE` · Relazioni | `LINK`, `UNLINK`, `GET … RELATED TO` |
 | `OBSERVE` · Osservazione | `WATCH` su oggetti, gruppi e successivamente relazioni, aggregati e regioni |
-| `REACT` · Reazioni | `WHEN`, `ON MESSAGE`, `EMIT` |
+| `REACT` · Reazioni | `DEFINE RULE … ON … DO … END`, `ON MESSAGE`, `EMIT`. Vedi [Regole EAL](reazioni.md). |
 | `SEND` · Comunicazione | `SEND` a un oggetto o ai membri di un gruppo |
 
 ## Contratto minimo P0

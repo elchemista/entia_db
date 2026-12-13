@@ -21,7 +21,7 @@ mod atoms {
         delta_mode = "delta", reference, materialized,
         fetch, fields, info, id, identity, revision, version, projection, instance, db_id,
         log_start, history_capacity, history_count, objects, subscriptions, closed, result, changes, events, before, after,
-        params, value, all, unknown, group, groups, mode, validate, simulate,
+        params, value, all, unknown, group, groups, mode, validate, simulate, rule, depth, fired,
         execute_mode = "execute"
     }
 }
@@ -474,6 +474,7 @@ fn encode_output<'a>(env: Env<'a>, out: &core::Output) -> Term<'a> {
             result,
             changes,
             events,
+            fired,
         } => {
             let changes: Vec<Term> = changes
                 .iter()
@@ -498,6 +499,29 @@ fn encode_output<'a>(env: Env<'a>, out: &core::Output) -> Term<'a> {
                 .unwrap();
             m = m.map_put(atoms::changes().encode(env), changes.encode(env)).unwrap();
             m = m.map_put(atoms::events().encode(env), events.encode(env)).unwrap();
+            let fired: Vec<Term> = fired
+                .iter()
+                .map(|f| {
+                    let nil = atoms::nil().encode(env);
+                    let mut r = Term::map_new(env);
+                    r = r.map_put(atoms::rule().encode(env), f.rule.encode(env)).unwrap();
+                    r = r
+                        .map_put(
+                            atoms::object().encode(env),
+                            f.subject.as_ref().map_or(nil, |s| encode_identity(env, s)),
+                        )
+                        .unwrap();
+                    r = r
+                        .map_put(
+                            atoms::event().encode(env),
+                            f.event.as_ref().map_or(nil, |e| e.encode(env)),
+                        )
+                        .unwrap();
+                    r = r.map_put(atoms::depth().encode(env), f.depth.encode(env)).unwrap();
+                    r
+                })
+                .collect();
+            m = m.map_put(atoms::fired().encode(env), fired.encode(env)).unwrap();
             m
         }
     }
@@ -848,6 +872,25 @@ fn execute_db<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, action: Term<'a>, 
                 ));
                 action = *inner;
             }
+        }
+    }
+    // `DEFINE RULE` e `DROP RULE` vanno al catalogo, non all'esecutore.
+    if lease.is_none() && action.is_binary() {
+        let text: String = action
+            .decode()
+            .map_err(|_| core::Error::new("type_error", core::Phase::Parse, "action text must be valid UTF-8"))?;
+        if core::parser::is_catalog(&text) {
+            if !to_params(params)?.is_empty() {
+                return Err(arg_error("DEFINE RULE and DROP RULE take no parameters"));
+            }
+            let mut state = Session::new(env, db);
+            advance(env, db, &mut state)?;
+            let database = state.db.as_mut().ok_or_else(closed)?;
+            let mut outcome = database.catalog_text(&text)?;
+            let notifications = std::mem::take(&mut outcome.notifications);
+            deliver(env, db, &mut state, notifications);
+            drop(state);
+            return Ok((atoms::ok(), atoms::ok(), outcome.revision).encode(env));
         }
     }
     let params = to_params(params)?;
