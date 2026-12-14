@@ -1,168 +1,165 @@
-# Modifiche
+# Changelog
 
-## In sviluppo
+## Unreleased
 
-- **Storico persistente.** `persistent_history: true` conserva su redb la
-  finestra di commit, eventi e delta delle viste. `since` e `at/3` riprendono
-  dalla finestra contigua anche al riavvio. La modalità predefinita resta RAM.
-- **Schemi e indici.** `schema/2` e `migrate_schema/5` gestiscono versioni,
-  rinomina, rimozione, valori predefiniti e conversione con rollback atomico.
-  `index` e `lookup` accettano chiavi composte. `range/6` interroga gli indici
-  ordinati con estremi inclusivi o esclusivi.
-- **Regole AFTER COMMIT.** Una coda persistente conserva i binding del
-  trigger e il sorgente. Il worker OTP esegue il lavoro in un commit successivo.
-  `after_commit_jobs/1` espone anche i fallimenti dopo tre tentativi.
-- **Prestazioni.** `metrics/1` e `diagnostics/1` riportano contatori,
-  tempi, percentili e code dell'istanza.
-- **Dizionari e isolamento.** `define_service/4` accetta `persist: true`.
-  `open/2` e `restore/3` isolano ogni `namespace` in un proprio file.
-- **Verifica e compressione.** `verify_backup/1` controlla il backup senza
-  ripristinarlo. `backup/3` supporta `compression: :gzip`, riconosciuta
-  automaticamente alla verifica e al ripristino.
-- **Compatibilità.** Per costruire `Options` in Rust usare
-  `..Options::default()` per i nuovi campi. Un file che usa le nuove
-  definizioni del catalogo richiede una versione del motore che le conosca.
+- **Persistent history.** `persistent_history: true` keeps the window of
+  commits, events, and view deltas in redb. `since` and `at/3` resume from
+  the contiguous window even after a restart. The default mode stays RAM.
+- **Schemas and indexes.** `schema/2` and `migrate_schema/5` handle versions,
+  renames, removals, default values, and conversion with atomic rollback.
+  `index` and `lookup` accept composite keys. `range/6` queries ordered
+  indexes with inclusive or exclusive bounds.
+- **AFTER COMMIT rules.** A persistent queue keeps the trigger bindings and
+  the source. The OTP worker runs the job in a later commit.
+  `after_commit_jobs/1` also exposes failures after three attempts.
+- **Performance.** `metrics/1` and `diagnostics/1` report the instance's
+  counters, timings, percentiles, and queues.
+- **Dictionaries and isolation.** `define_service/4` accepts `persist: true`.
+  `open/2` and `restore/3` isolate each `namespace` in its own file.
+- **Verification and compression.** `verify_backup/1` checks a backup
+  without restoring it. `backup/3` supports `compression: :gzip`, detected
+  automatically on verification and restore.
+- **Compatibility.** To build `Options` in Rust, use `..Options::default()`
+  for the new fields. A file that uses the new catalog definitions requires
+  an engine version that knows them.
 
-- **Backup e ripristino.** `EntiaDB.backup/2` rende durevoli le scritture
-  buffered, fissa una revisione e copia oggetti e catalogo in un nuovo file
-  redb mentre i commit proseguono. `EntiaDB.restore/2` e `restore/3`
-  verificano il backup in sola lettura e aprono una copia indipendente.
-  Entrambe le operazioni rifiutano destinazioni esistenti. Nel core Rust
-  sono disponibili `Database::backup`, `Database::begin_backup` e
-  `Database::restore`.
-- **Esecuzione parallela.** Le azioni su uno stesso database si eseguono in
-  parallelo sotto un `RwLock` di lettura, con controllo ottimistico:
-  `Database::propose` registra gli oggetti letti con la versione, e
-  `Database::finish` conferma oppure riesegue sotto il lock di scrittura se
-  oggetti letti o catalogo sono cambiati. Nessun aggiornamento perso, risultato
-  sempre equivalente a un'esecuzione seriale. Azioni di sola lettura,
-  `VALIDATE` e `SIMULATE` non prendono mai il lock di scrittura. Con 16
-  processi Elixir le letture EAL passano da circa 175.000 a 369.000 op/s; le
-  scritture restano seriali al commit.
-- **Listener paralleli e condivisi.** Le sottoscrizioni con la stessa
-  specifica e modalità ricevono un solo payload calcolato per commit; le
-  viste distinte si calcolano in parallelo con Rayon, e così le proiezioni
-  degli snapshot grandi. Un commit osservato da 2.000 sottoscrizioni `:binary`
-  identiche su un campo da 64 KiB passa da 5,3 s a 7 ms.
-- **API Rust.** `Storage` richiede `Send + Sync`; nuovi `Database::propose`,
-  `Database::finish`, `Database::needs_advance` e i tipi `Proposal` e
-  `PendingCommit`.
+- **Backup and restore.** `EntiaDB.backup/2` makes buffered writes durable,
+  pins a revision, and copies objects and catalog into a new redb file while
+  commits continue. `EntiaDB.restore/2` and `restore/3` verify the backup
+  read-only and open an independent copy. Both operations refuse existing
+  destinations. The Rust core provides `Database::backup`,
+  `Database::begin_backup`, and `Database::restore`.
+- **Parallel execution.** Actions on the same database run in parallel
+  under a read `RwLock`, with optimistic control: `Database::propose` records
+  the objects read along with their version, and `Database::finish` commits
+  or reruns under the write lock if the objects read or the catalog have
+  changed. No lost updates, and the result is always equivalent to a serial
+  execution. Read-only actions, `VALIDATE`, and `SIMULATE` never take the
+  write lock. With 16 Elixir processes, EAL reads go from about 175,000 to
+  369,000 op/s; writes remain serial at commit.
+- **Parallel and shared listeners.** Subscriptions with the same
+  specification and mode receive a single payload computed per commit;
+  distinct views are computed in parallel with Rayon, and so are projections
+  of large snapshots. A commit observed by 2,000 identical `:binary`
+  subscriptions on a 64 KiB field goes from 5.3 s to 7 ms.
+- **Rust API.** `Storage` requires `Send + Sync`; new `Database::propose`,
+  `Database::finish`, `Database::needs_advance`, and the `Proposal` and
+  `PendingCommit` types.
 
-- **Regole EAL.** `DEFINE RULE nome ON trigger [AS $alias] [WHERE filtro]
-  DO … END` e `DROP RULE nome`, inviate con `EntiaDB.execute/3`. Trigger
-  disponibili: `EVENT`, `CREATE`, `DELETE`, `CHANGE`, `WHEN` (fronte),
-  `ENTER`/`EXIT` su gruppi e gruppi dinamici, `MOVE`, `LINK`/`UNLINK`. Le
-  regole scattano nella stessa transazione e nella stessa revisione
-  dell'azione, fino al punto fisso. `WHERE` filtra; un errore o un `REQUIRE`
-  falso nel corpo annulla tutto. La cascata è limitata a 8 livelli. Le regole
-  sono salvate nel catalogo e ricompilate alla riapertura. `SIMULATE`
-  restituisce `fired`; `EntiaDB.rules/1` le elenca. Dettagli in
-  `docs/reazioni.md`.
-- **API Rust.** `Output::Simulation` ha il campo `fired`, `Param` la variante
-  `Record` e `Database` i metodi `catalog_text` e `rules`.
+- **EAL rules.** `DEFINE RULE name ON trigger [AS $alias] [WHERE filter]
+  DO … END` and `DROP RULE name`, sent with `EntiaDB.execute/3`. Available
+  triggers: `EVENT`, `CREATE`, `DELETE`, `CHANGE`, `WHEN` (edge),
+  `ENTER`/`EXIT` on groups and dynamic groups, `MOVE`, `LINK`/`UNLINK`.
+  Rules fire in the same transaction and the same revision as the action,
+  until a fixed point. `WHERE` filters; an error or a false `REQUIRE` in the
+  body undoes everything. Cascades are limited to 8 levels. Rules are stored
+  in the catalog and recompiled on reopening. `SIMULATE` returns `fired`;
+  `EntiaDB.rules/1` lists them. Details in `docs/rules.md`.
+- **Rust API.** `Output::Simulation` has the `fired` field, `Param` the
+  `Record` variant, and `Database` the `catalog_text` and `rules` methods.
 
-- **Campi temporali senza flusso di commit.** Il timer in background campiona
-  i campi temporali al più ogni `temporal_interval` millisecondi (opzione di
-  `EntiaDB.open/2`, predefinita 100) e raggruppa tutti i campi dovuti in un
-  commit. Con passo di 1 ms e un osservatore i commit scendono da 251 a 5 in
-  500 ms, e lo storico in RAM non viene più consumato dai campionamenti. Le
-  operazioni esplicite campionano ancora l'istante esatto, anche subito dopo
-  una riapertura.
-- **Processo dei timer a vita limitata.** `EntiaDB.Runtime` termina quando
-  non ha lease né scadenze, quindi non tiene viva un'istanza abbandonata. Il
-  lavoro successivo avvia un nuovo processo. Una chiamata che incontra il
-  processo mentre termina viene ripetuta una volta.
-- **Consegna fuori dal lock del database.** Codifica e invio delle notifiche
-  avvengono dopo il rilascio del lock, con un lock di consegna che preserva
-  l'ordine delle revisioni (`Session` nella NIF). Anche in caso di errore i
-  messaggi già accodati partono al termine dell'operazione.
-- **API Rust.** `Options` ha il campo `temporal_interval`: chi costruisce le
-  opzioni esplicitamente aggiunge `..Options::default()`.
+- **Temporal fields without a commit stream.** The background timer samples
+  temporal fields at most every `temporal_interval` milliseconds (an
+  `EntiaDB.open/2` option, default 100) and groups all due fields into one
+  commit. With a 1 ms step and one observer, commits drop from 251 to 5 in
+  500 ms, and sampling no longer consumes the in-memory history. Explicit
+  operations still sample the exact instant, even right after reopening.
+- **Short-lived timer process.** `EntiaDB.Runtime` stops when it has no
+  leases or deadlines, so it does not keep an abandoned instance alive.
+  Later work starts a new process. A call that hits the process while it is
+  stopping is retried once.
+- **Delivery outside the database lock.** Encoding and sending notifications
+  happen after the lock is released, with a delivery lock that preserves
+  revision order (`Session` in the NIF). Even on error, messages already
+  queued go out when the operation ends.
+- **Rust API.** `Options` has the `temporal_interval` field: code that builds
+  the options explicitly adds `..Options::default()`.
 
-- **Memoria residente compatta.** I nomi di tipi, campi e gruppi sono
-  internati (`entia_db_core::compact::Name`). Le stringhe brevi di valori e
-  chiavi di gruppo, fino a 32 byte, sono condivise. I campi sono un vettore
-  ordinato (`Fields`) e le appartenenze un altro (`Groups`), al posto di
-  `BTreeMap` e `BTreeSet`. `Value::Str` e `Key::Str` contengono `Arc<str>`.
-  Con 100.000 oggetti (5 campi, 2 gruppi) la memoria scende da 1.730 a
-  732 byte per oggetto. Lo storico pieno accanto a un campo da 64 KB scende
-  da 16,3 MiB a 0,19 MiB, perché le voci non copiano più il testo. Il formato
-  su disco non cambia. Misura riproducibile con
-  `cargo run --release -p entia_db_core --example memory`, regressione in
+- **Compact resident memory.** Type, field, and group names are interned
+  (`entia_db_core::compact::Name`). Short strings in values and group keys,
+  up to 32 bytes, are shared. Fields are a sorted vector (`Fields`) and
+  memberships another (`Groups`), replacing `BTreeMap` and `BTreeSet`.
+  `Value::Str` and `Key::Str` hold `Arc<str>`. With 100,000 objects
+  (5 fields, 2 groups), memory drops from 1,730 to 732 bytes per object. A
+  full history next to a 64 KB field drops from 16.3 MiB to 0.19 MiB, because
+  entries no longer copy the text. The on-disk format does not change.
+  Reproducible measurement with
+  `cargo run --release -p entia_db_core --example memory`, regression test in
   `tests/memory.rs`.
-- **ETF compresso.** Le proiezioni `:binary` sopra i 512 byte usano il
-  formato compresso di `term_to_binary(term, [:compressed])`, decodificato in
-  modo trasparente da `binary_to_term/1`. La versione compressa si usa solo se
-  è più piccola.
-- **ETS `:compressed`.** La cache delle sottoscrizioni e il registro dei
-  servizi usano tabelle compresse: −49 % su 10.000 righe di cache.
-- **Correzioni.** Gli argomenti non validi di `subscribe`, `members`,
-  `group`, `aggregate`, `snapshot`, `temporal`, `send`, `when_changed`,
-  `subscribe_relations`, `join` e `leave` restituiscono
-  `{:error, %EntiaDB.Error{}}` invece di sollevare eccezioni. La cache ETS
-  ricarica la vista invece di terminare se riceve una modifica per una riga
-  assente, e non attende più lo snapshot senza limite di tempo.
-- **Test.** `test/features_test.exs` copre ogni estensione: indici e
-  unicità, gruppi dinamici, intersezioni, aggregati, relazioni, regioni,
-  TTL, campi temporali, time travel, mailbox e lease, reazioni, azioni
-  registrate, ETF, cache, backpressure e modalità di persistenza.
-  `tests/compact.rs` verifica i tipi compatti contro le collezioni standard,
-  byte per byte. `tests/history.rs` ora prevede la tabella `catalog`.
+- **Compressed ETF.** `:binary` projections above 512 bytes use the
+  compressed format of `term_to_binary(term, [:compressed])`, decoded
+  transparently by `binary_to_term/1`. The compressed version is used only
+  when it is smaller.
+- **ETS `:compressed`.** The subscription cache and the service registry use
+  compressed tables: −49 % on 10,000 cache rows.
+- **Fixes.** Invalid arguments to `subscribe`, `members`, `group`,
+  `aggregate`, `snapshot`, `temporal`, `send`, `when_changed`,
+  `subscribe_relations`, `join`, and `leave` return
+  `{:error, %EntiaDB.Error{}}` instead of raising. The ETS cache reloads the
+  view instead of crashing when it receives a change for a missing row, and
+  no longer waits for the snapshot without a timeout.
+- **Tests.** `test/features_test.exs` covers every extension: indexes and
+  uniqueness, dynamic groups, intersections, aggregates, relations, regions,
+  TTL, temporal fields, time travel, mailboxes and leases, reactions,
+  registered actions, ETF, cache, backpressure, and persistence modes.
+  `tests/compact.rs` checks the compact types against the standard
+  collections, byte for byte. `tests/history.rs` now expects the `catalog`
+  table.
 
-- **Dizionari di servizio.** `EntiaDB.define_service/3` registra le azioni
-  di un servizio. Ogni azione ha testo EAL o AST, frasi con slot, parametri
-  di contesto ed esempi. Dalla stessa definizione nascono il piano preparato
-  e il dizionario restituito da `EntiaDB.dictionary/2`, con le chiavi di
-  `SpectreKinetic.Dictionary`. `EntiaDB.Service.resolve/3` converte un
-  comando testuale o una richiesta strutturata `{action_id, slot}` nella
-  stessa `EntiaDB.Service.Request`. `EntiaDB.Service.execute/4` la esegue
-  con il contesto del servizio. I servizi appartengono all'istanza aperta e
-  non sono persistenti.
+- **Service dictionaries.** `EntiaDB.define_service/3` registers a
+  service's actions. Each action has EAL text or AST, phrases with slots,
+  context parameters, and examples. The same definition yields the prepared
+  plan and the dictionary returned by `EntiaDB.dictionary/2`, with the keys
+  of `SpectreKinetic.Dictionary`. `EntiaDB.Service.resolve/3` converts a text
+  command or a structured `{action_id, slots}` request into the same
+  `EntiaDB.Service.Request`. `EntiaDB.Service.execute/4` runs it with the
+  service's context. Services belong to the open instance and are not
+  persistent.
 
-- **Storico circolare in RAM.** `EntiaDB.open/2` accetta `history: N`,
-  con 256 commit per impostazione predefinita e zero per disattivare
-  il replay. `log_retention` rimane un alias. `EntiaDB.info/1` espone
-  `history_capacity` e `history_count`. I cursori che richiedono dati
-  scaduti o persi alla chiusura ricevono `resync_required`.
-- **Formato redb v2.** Alla prima apertura di un file v1, una transazione
-  rimuove la tabella `log` e il metadato `log_start` mantenendo oggetti,
-  appartenenze, revisione e identità. Il formato v2 richiede la nuova
-  versione del motore. Effettuare una copia prima della migrazione se
-  occorre conservare il vecchio registro o tornare al formato v1.
-- **Backend Rust.** `Storage::commit` riceve revisione e modifiche.
-  `Storage::read_log` e `Loaded::log_start` sono rimossi. I backend
-  salvano unicamente lo stato finale e la revisione.
+- **In-memory ring history.** `EntiaDB.open/2` accepts `history: N`, with
+  256 commits by default and zero to disable replay. `log_retention` remains
+  an alias. `EntiaDB.info/1` exposes `history_capacity` and `history_count`.
+  Cursors that ask for data that has expired or was lost on close receive
+  `resync_required`.
+- **redb format v2.** On the first opening of a v1 file, a transaction
+  removes the `log` table and the `log_start` metadata while keeping objects,
+  memberships, revision, and identity. Format v2 requires the new engine
+  version. Make a copy before migrating if you need to keep the old log or
+  go back to format v1.
+- **Rust backend.** `Storage::commit` receives the revision and the changes.
+  `Storage::read_log` and `Loaded::log_start` are removed. Backends store
+  only the final state and the revision.
 
 ## 0.1.1
 
-Correzioni di consistenza emerse dalla revisione della 0.1.0.
+Consistency fixes that came out of the 0.1.0 review.
 
-- **Ricreazione nella stessa transazione.** `DELETE` seguito da `CREATE`
-  dello stesso ID nello stesso blocco produce sempre un commit e una versione
-  nuova, anche con dati identici. Prima un vecchio riferimento poteva ancora
-  scrivere sull'oggetto ricreato.
-- **Semantica dei riferimenti in EAL.** Ogni `ObjectRef` passato a un'azione
-  afferma la versione osservata, anche in sola lettura. Prima `RETURN $s.fuel`
-  con un riferimento superato leggeva lo stato corrente. Ora fallisce con
-  `revision_conflict`. Per lo stato corrente si passa l'identità con
-  `EntiaDB.Ref.identity/1`.
-- **`WATCH EVENTS`.** `WHERE`, `RETURN`/`fields` e `ON` vengono rifiutati con
-  `invalid_selector`. Prima erano accettati e poi ignorati.
-- **Confronti fra interi e float.** Il confronto è esatto anche oltre 2^53:
-  `9007199254740993 = 9007199254740992.0` ora è falso.
-- **`SIMULATE`.** `before` e `after` sono mappe con `fields`, `groups` e
-  `version`. Prima le appartenenze ai gruppi andavano perse.
-- **Scheduler.** `prepare` non acquisisce il lock del database. `unsubscribe`
-  gira su uno scheduler dirty. Il callback di morte del sottoscrittore non
-  attende un commit in corso.
-- **Versione minima di Rust: 1.91.** Quella dichiarata prima, 1.82, non
-  compilava le dipendenze.
-- Nuovi test di regressione per ciascun punto e due test di concorrenza:
-  32 processi sullo stesso riferimento, 100 aggiornamenti concorrenti con
-  delta in ordine.
+- **Recreation in the same transaction.** `DELETE` followed by `CREATE` of
+  the same ID in the same block always produces a commit and a new version,
+  even with identical data. Previously an old reference could still write to
+  the recreated object.
+- **Reference semantics in EAL.** Every `ObjectRef` passed to an action
+  asserts the observed version, even when only read. Previously
+  `RETURN $s.fuel` with an outdated reference read the current state. Now it
+  fails with `revision_conflict`. For the current state, pass the identity
+  with `EntiaDB.Ref.identity/1`.
+- **`WATCH EVENTS`.** `WHERE`, `RETURN`/`fields`, and `ON` are rejected with
+  `invalid_selector`. Previously they were accepted and then ignored.
+- **Integer and float comparisons.** The comparison is exact even beyond
+  2^53: `9007199254740993 = 9007199254740992.0` is now false.
+- **`SIMULATE`.** `before` and `after` are maps with `fields`, `groups`, and
+  `version`. Previously group memberships were lost.
+- **Scheduler.** `prepare` does not acquire the database lock. `unsubscribe`
+  runs on a dirty scheduler. The subscriber death callback does not wait for
+  a commit in progress.
+- **Minimum Rust version: 1.91.** The previously declared 1.82 did not
+  compile the dependencies.
+- New regression tests for each point and two concurrency tests: 32
+  processes on the same reference, and 100 concurrent updates with deltas in
+  order.
 
 ## 0.1.0
 
-Prima versione: linguaggio EAL in testo, AST e piano preparato, transazioni
-atomiche, persistenza redb, gruppi multipli, riferimenti immutabili e
-sottoscrizioni con snapshot, delta e ripresa dal registro.
+First version: the EAL language as text, AST, and prepared plan, atomic
+transactions, redb persistence, multiple groups, immutable references, and
+subscriptions with snapshot, delta, and resume from the log.

@@ -572,7 +572,7 @@ exit (including dynamic groups), moves between groups (`MOVE`), and relations
 (`LINK`, `UNLINK`). `WHERE` skips a rule without failing. Rules cascade up to
 8 levels and are stored in the catalog, so they survive reopening.
 `DROP RULE name` removes one, and `DB.rules(db)` lists them. See
-[Regole EAL](docs/reazioni.md) for every trigger, binding, and limit.
+[EAL rules](docs/rules.md) for every trigger, binding, and limit.
 
 ### Asynchronous rules
 
@@ -1086,9 +1086,9 @@ Run these commands from the repository root.
 | [Storage](native/entia_db_core/src/store.rs) | redb tables, atomic writes, file migration, [backup and restore](native/entia_db_core/src/store/backup.rs) |
 | [Elixir examples](test/features_test.exs) and [Rust tests](native/entia_db_core/tests/) | Executable examples and edge cases |
 
-Additional project notes are in Italian. See the [changelog](CHANGELOG.md),
-[EAL design](docs/azioni.md),
-[service dictionaries](docs/azioni.md#dizionari-di-servizio),
-[rules](docs/reazioni.md), and
-[reference and delivery design](docs/riferimenti.md). The design documents
+Additional project notes: see the [changelog](CHANGELOG.md),
+[EAL design](docs/actions.md),
+[service dictionaries](docs/actions.md#service-dictionaries),
+[rules](docs/rules.md), and
+[reference and delivery design](docs/references.md). The design documents
 also discuss planned features.

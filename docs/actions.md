@@ -1,0 +1,335 @@
+# Entia Action Language
+
+**First version** · Entia Action Language (EAL) is the working name of
+EntiaDB's language. The minimal P0 contract is implemented in
+[`entia_db_core`](../native/entia_db_core/src/). The
+[P0 syntax](#p0-syntax) section describes the form accepted today. The parts
+marked P1 and P2 are still proposals.
+
+## Moving a fleet with one call
+
+Atlas prepares this parametric action once. On every trip it sends the plan
+reference, a reference to F6, the two sectors, and the fuel cost.
+
+```text
+ATOMIC
+    REQUIRE $ship IS fleet
+    REQUIRE $cost > 0
+    REQUIRE $ship.fuel >= $cost
+    DECREASE $ship.fuel BY $cost
+    SET $ship.status TO "moving"
+    MOVE $ship FROM group sector($from) TO group sector($to)
+    EMIT "fleet_departed" WITH fleet = $ship.id, destination = $to
+    RETURN $ship.fuel
+END
+```
+
+With 500 units, a cost of 50, and a move from sector 12 to 13, Elixir receives
+the value 450 and the commit revision. The engine checks that F6 belongs to
+the source sector and that the destination is different. If `MOVE` fails
+after the decrement, it also discards the new fuel, the status, and every
+event. [Reference semantics](references.md) protect against writes based on
+an outdated version.
+
+A second process can watch only the fleets that are moving.
+
+```text
+WATCH fleet IN group sector(13)
+    WHERE status = "moving"
+    RETURN id, health
+    ON ENTER, CHANGE, EXIT
+```
+
+F6 enters with its ID and health. A fuel change stays invisible. When the
+status goes back to `"idle"`, F6 leaves the view even though it still belongs
+to sector 13. The plan therefore also watches `status`, a field used by the
+filter but absent from the result. `WATCH` opens a subscription separate from
+the write block.
+
+## Three inputs, one executor
+
+| Input | Engine work |
+| --- | --- |
+| UTF-8 text | The lexer and parser produce a syntax tree (AST) with positions for diagnostics. |
+| Structured AST | The SDK sends typed nodes and parameters with a format version. The engine checks structure, limits, and allowed operators. |
+| Prepared action | The client passes back a local reference to the already verified plan and the new parameters. The engine checks plan validity, types, and current permissions. |
+
+Text and AST flow into the same validator. The catalog resolves types,
+fields, indexes, and actions. The planner chooses access paths and produces a
+sequence of typed Rust instructions, the internal intermediate representation.
+Only the engine can build these instructions. A client can supply an AST, but
+cannot skip checks by sending internal instructions.
+
+`prepare` keeps the plan in the open instance. Every execution binds the
+parameters separately from the text, rechecks authorization, and evaluates
+the preconditions against current data. An incompatible change to the schema,
+to the indexes used, or to the definition returns `stale_plan`. A prepared
+plan does not carry the permissions of whoever created it.
+
+## Language capabilities
+
+The seven verbs describe the engine's capabilities. Each verb groups
+concrete statements that can share the same plan.
+
+| Capability | Planned statements |
+| --- | --- |
+| `EXIST` · Identity | `CREATE`, `GET`, `DELETE` |
+| `CHANGE` · State | `UPDATE`, `SET`, `INCREASE`, `DECREASE`, `REMOVE` |
+| `BELONG` · Membership | `JOIN`, `LEAVE`, `MOVE` |
+| `RELATE` · Relations | `LINK`, `UNLINK`, `GET … RELATED TO` |
+| `OBSERVE` · Observation | `WATCH` on objects, groups, and later relations, aggregates, and regions |
+| `REACT` · Reactions | `DEFINE RULE … ON … DO … END`, `ON MESSAGE`, `EMIT`. See [EAL rules](rules.md). |
+| `SEND` · Communication | `SEND` to an object or to the members of a group |
+
+## Minimal P0 contract
+
+| Operations | Semantics |
+| --- | --- |
+| `CREATE`, `GET`, `UPDATE`, `DELETE` | Identity by type and ID. `RETURN` limits the result. A read can ask for a reference to the projection. |
+| `SET`, `REMOVE`, `INCREASE`, `DECREASE` | Targeted changes. Missing numeric fields, wrong types, and overflow abort the action. |
+| `JOIN`, `LEAVE`, `MOVE` | Multiple memberships. `JOIN` and `LEAVE` are idempotent. `MOVE` checks the source. |
+| `ATOMIC`, `REQUIRE`, `EMIT`, `RETURN` | Statements see the earlier writes of the block. An error discards the whole block. The result is delivered only after success. |
+| `WATCH`, `WHERE`, `RETURN`, `ON` | Selection by identity or group, equality filter on one field, projection, and event kinds. |
+| `VALIDATE`, `SIMULATE` | Plan check and preview without commit. |
+
+Keywords are case-insensitive. Type and field names are case-sensitive.
+Strings use double quotes and preserve spaces and punctuation. `$name`
+denotes a parameter. `sector(12)` after `group` identifies the name and key
+pair. The parser must consume the whole input and reject duplicate
+arguments, unknown operators, and incomplete statements. An error identifies
+the phase, the code, and the position in the text or the path of the AST
+node. The first version uses a hand-written recursive descent parser with no
+dependencies. A comparison with `chumsky` and `winnow` on the same cases is
+still to be done.
+
+For P0, execution allows finite blocks with limits on bytes, depth,
+statements, objects touched, events, and result size. Actions may use only
+internal data. Network calls, arbitrary code, loops, recursion, and
+application callbacks are excluded from the commit.
+
+## P0 syntax
+
+An action is an `ATOMIC … END` block or a single statement, which is also
+atomic. `VALIDATE` or `SIMULATE` at the start changes the mode. The `;`
+between statements is optional and `--` starts a comment.
+
+| Statement | Form |
+| --- | --- |
+| Identity | `CREATE fleet("F6") WITH fuel = 500, status = "idle"` · `DELETE $ship` |
+| Read | `GET fleet("F6")` · `GET fleet("F6") FIELDS fuel, health` · `GET REF $ship FIELDS fuel` |
+| State | `UPDATE $ship SET fuel = 1, status = "idle"` · `SET $ship.status TO "moving"` · `REMOVE $ship.note` · `INCREASE $ship.fuel BY 10` · `DECREASE $ship.fuel BY $cost` |
+| Membership | `JOIN $ship TO group sector(12)` · `LEAVE $ship FROM group sector(12)` · `MOVE $ship FROM group sector($from) TO group sector($to)` |
+| Control | `REQUIRE expression` · `EMIT "name" WITH field = expression` |
+| Result | `RETURN $ship.fuel` · `RETURN $ship.fuel, $ship.id, $cost * 2 AS double` · `RETURN REF $ship FIELDS fuel` |
+
+An object is given by a parameter (`$ship`, holding an identity or an
+`ObjectRef`) or by a literal identity `type(id)`. The ID is an integer or a
+string. `$ship.id` returns the ID and is reserved: `id` cannot be a field.
+Expressions accept literals (`null`, `true`, `false`, 64-bit integers, floats,
+strings), parameters, fields, `+ - * /`, comparisons `= != < <= > >=`, `AND`,
+`OR`, `NOT`, `$x IS type`, `EXISTS type(id)`, and `$x IN group name(key)`.
+Integer division truncates. An ordering comparison between different types
+produces `type_error`.
+
+An action produces at most one result, with `GET` or `RETURN`. A single
+unnamed `RETURN` returns the value. Several values, or a value with `AS`,
+return a map. `RETURN REF` and `GET REF` return an `ObjectRef` with the state
+and version at commit. In `SIMULATE` they return the field map, because a
+version that was never committed must not become a valid reference.
+
+```text
+WATCH fleet("F6") RETURN health ON CHANGE
+WATCH fleet IN group sector(13) WHERE status = "moving" RETURN id, health
+WATCH IN group empire("A") RETURN fuel
+WATCH EVENTS "fleet_departed"
+```
+
+`WATCH` accepts only literals. `WHERE` compares a field with a value.
+`RETURN` chooses the delivered fields, while `id` is always part of the row.
+`ON` limits the event kinds.
+
+The structured AST uses tuples with string or atom names, inside the
+envelope `{:eal, 1, action}`. The full grammar is in
+[`decode.rs`](../native/entia_db_core/src/decode.rs).
+
+```elixir
+{:atomic, [
+  {:require, {:>=, {:field, {:param, "ship"}, "fuel"}, {:param, "cost"}}},
+  {:decrease, {:field, {:param, "ship"}, "fuel"}, {:param, "cost"}},
+  {:move, {:param, "ship"}, {:group, "sector", {:param, "from"}}, {:group, "sector", {:param, "to"}}},
+  {:return, [{:field, {:param, "ship"}, "fuel"}]}
+]}
+```
+
+**P0 limits.** 64 KB of text, 256 statements, depth 32, names up to
+255 bytes, strings up to 1 MB, 1,024 fields per object, 4,096 modified
+objects, and 256 events per action.
+
+## Execution and tools for agents
+
+| Request | Result and guarantees |
+| --- | --- |
+| `VALIDATE` | Checks form, names, types, parameters, limits, and permissions that can be verified without running the changes. Reports the preconditions still to be evaluated. |
+| `SIMULATE` | Uses the same executor on an isolated view at revision R. Returns allowed differences, objects involved, and expected events. Leaves data, in-memory history, revisions, mailboxes, and streams untouched. |
+| `EXECUTE` | Re-evaluates permissions, versions, and preconditions in the real transaction. An earlier simulation does not reserve resources. |
+| Actor dictionary | The service provides, in one call, the available actions, keywords, parameters, and examples. |
+
+A concurrency test simulates a transfer of 500 resources, then spends part
+of the balance from another transaction. The actual execution must fail if
+the remaining balance is insufficient. No simulated event may reach an
+observer.
+
+## Registered actions and behavior
+
+**P1 · Persistent catalog.** `DEFINE ACTION` assigns a name, version, and
+signature to a definition. For `transfer_resources` the signature requires a
+source, a destination, and a positive integer quantity. Keep the portable
+definition and rebuild the plan on reopening. `EXECUTE` accepts a name and
+parameters. Replacing an action must invalidate the plans of the previous
+version.
+
+**P1 · Messages and reactions.** `DEFINE OBJECT` describes fields and
+indexes. `SEND` enqueues a durable message. A declarative `ON MESSAGE`
+handler or an OTP process holding the lease processes each message with an
+atomic update and acknowledgment. For a group, pin the recipients to a
+revision and track delivery to each one separately. An error on one fleet
+does not undo the work already committed by the others.
+
+Synchronous rules use the transaction's budget and rollback.
+[`AFTER COMMIT` rules](rules.md#asynchronous-rules) use a durable queue
+separate from the replay history.
+
+**P2 · Time.** `AFTER`, `AT`, and `EVERY` record persistent deadlines, the
+action identity, and the version. Verify recovery after restart, deduplicate
+by occurrence, and define a policy for missed recurrences.
+
+## Integration with Kinetic
+
+The comparison with `spectre_kinetic` at revision `632b76b` covers
+`SpectreKinetic.Parser` and its parsing tests. We adopt the leading verb,
+named arguments, and the duplicate key check. Kinetic can also interpret free
+arguments and prepare application proposals. EntiaDB requires exact
+identifiers and a closed grammar for every write. An external adapter can
+convert an approved proposal into an action name and parameters. Spectre,
+Kinetic, GAM, and GIP remain optional.
+
+## Service dictionaries
+
+**Implemented for Atlas and GIP.** The service knows the actions available to
+the actor. A single function returns the complete dictionary for that
+context, examples included. The actor can also receive it directly at
+creation and reuse it until the next catalog or permission change. The API is
+described in [Definition and use](#definition-and-use).
+
+With Kinetic, the adapter can build the dictionary with
+`SpectreKinetic.dictionary/1` or pass a ready-made structure to
+`SpectreKinetic.render_al_prompt/2`. For a selected fleet, Atlas could return
+this value.
+
+```elixir
+%SpectreKinetic.Dictionary{
+  action_ids: ["atlas.move_fleet"],
+  keywords: ["SEND", "FLEET", "TO"],
+  slots: ["id"],
+  examples: ["SEND FLEET TO 13", "SEND FLEET TO 42"]
+}
+```
+
+The dictionary and the execution plan derive from the same service
+definition. The actor receives the examples. The service keeps the binding
+rule, the selected fleet, and the prepared plan.
+
+| Service | Phrase | Action | Values supplied by the service |
+| --- | --- | --- | --- |
+| Atlas | `SEND FLEET TO {id}` | `atlas.move_fleet` | Reference to the selected fleet and source sector |
+| Atlas | `INVIA FLOTTA AL SETTORE {id}` (Italian) | `atlas.move_fleet` | Same context |
+| Inventory | `PUT {id}` | `inventory.put` | Active inventory and authorized quantity |
+
+With `SEND FLEET TO 13`, the Atlas dictionary recognizes the whole phrase and
+converts `id` to an integer. The service checks permissions on the selected
+fleet and binds the `to` parameter to the value 13. The command uses a
+prepared plan with the APIs already available. This example moves an
+existing fleet from sector 12 to 13.
+
+```elixir
+{:ok, move} =
+  EntiaDB.prepare(db, """
+  ATOMIC
+      REQUIRE $ship IS fleet
+      MOVE $ship FROM group sector($from) TO group sector($to)
+  END
+  """)
+
+{:ok, ship} = EntiaDB.get(db, EntiaDB.object("fleet", "F6"), ref: true)
+{:ok, nil, revision} = EntiaDB.execute(db, move, ship: ship, from: 12, to: 13)
+```
+
+The service reuses `move` for several commands while the instance stays
+open. The user's text supplies only the declared parameters. Reject
+ambiguous phrases, values of the wrong type, extra text, and missing
+context. A service might call its own operation `put`. In EAL today, moving
+between groups is `MOVE`.
+
+GIP can use the identifier and parameters of the same action directly. The
+phrase and the structured call produce the same request. Authorization and
+execution stay separate from text recognition. The dictionary lives in the
+service adapter, and external operations stay outside the Rust transaction.
+
+### Definition and use
+
+`EntiaDB.define_service/3` receives the service's actions. Each action
+declares the EAL text or AST, the phrases with `{name}` slots, the parameter
+and type of each slot, the parameters supplied by the service, and examples.
+EntiaDB prepares the plan and matches the required parameters against slots
+and context. It also checks that every example selects its own action. A
+definition that fails the checks is not registered.
+
+```elixir
+{:ok, 1} =
+  EntiaDB.define_service(db, :atlas, [
+    %{
+      id: "atlas.move_fleet",
+      action: """
+      ATOMIC
+          REQUIRE $ship IS fleet
+          MOVE $ship FROM group sector($from) TO group sector($to)
+      END
+      """,
+      phrases: ["SEND FLEET TO {id}", "INVIA FLOTTA AL SETTORE {id}"],
+      slots: %{id: {:to, :integer}},
+      context: [:ship, :from],
+      examples: ["SEND FLEET TO 13"]
+    }
+  ])
+
+{:ok, dictionary} = EntiaDB.dictionary(db, :atlas)
+# %{action_ids: ["atlas.move_fleet"],
+#   keywords: ["SEND", "FLEET", "TO", "INVIA", "FLOTTA", "AL", "SETTORE"],
+#   slots: ["id"], examples: ["SEND FLEET TO 13"]}
+
+{:ok, request} = EntiaDB.Service.resolve(db, :atlas, "SEND FLEET TO 13")
+{:ok, ^request} = EntiaDB.Service.resolve(db, :atlas, {"atlas.move_fleet", %{id: 13}})
+{:ok, nil, revision} = EntiaDB.Service.execute(db, :atlas, request, ship: ship, from: 12)
+```
+
+The dictionary has the same keys as `SpectreKinetic.Dictionary`. Keywords
+and slots follow their order of appearance in the phrases.
+`struct!(SpectreKinetic.Dictionary, dictionary)` produces the structure
+expected by `SpectreKinetic.render_al_prompt/2`. EntiaDB does not depend on
+Kinetic.
+
+| Rule | Behavior |
+| --- | --- |
+| Keywords | Compared case-insensitively. A value in double quotes does not count as a keyword. |
+| Slots | 64-bit `:integer`, `:float`, and `:string`. Strings with spaces are written in double quotes. |
+| Phrases | Each phrase contains all declared slots and at least one keyword. Two phrases with the same words and the same slot types in the same positions are rejected. |
+| Rejections | `:unknown_command` with no match or with extra text, `:ambiguous_command` for several actions, `:invalid_slot` for a value of the wrong type, `:missing_context` for missing context. |
+| Versions | Every redefinition increments the version. A request resolved against an earlier version gets `:stale_request`. |
+
+Services use one ETS table per open instance. To keep them in the catalog,
+use `EntiaDB.define_service(db, :atlas, actions, persist: true)`. The engine
+stores the definition and version. On reopening and restore, Elixir rebuilds
+the plans and the dictionary. Later redefinitions are persistent too.
+Permission management stays with the application.
+
+[Back to the README](../README.md)

@@ -719,7 +719,7 @@ defmodule EntiaDB do
       END
       \"\"\")
 
-  `DROP RULE nome` le rimuove. Vedi `docs/reazioni.md`.
+  `DROP RULE nome` le rimuove. Vedi `docs/rules.md`.
   """
   @spec rules(db()) :: {:ok, [String.t()]} | {:error, Error.t()}
   def rules(db), do: read(db, {:rules})
