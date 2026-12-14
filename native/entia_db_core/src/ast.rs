@@ -285,6 +285,7 @@ impl Trigger {
 /// `DEFINE RULE nome ON trigger [AS $alias] [WHERE filtro] DO … END`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RuleDef {
+    pub after_commit: bool,
     pub name: String,
     pub trigger: Trigger,
     pub alias: Option<String>,

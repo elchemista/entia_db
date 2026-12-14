@@ -16,6 +16,9 @@ pub enum Reply {
     Number(u64),
     Fields(Fields),
     Actions(Vec<String>),
+    Schema(u64, migration::Schema),
+    Services(Vec<(String, u64, String)>),
+    Jobs(Vec<super::after_commit::JobInfo>),
 }
 
 fn invalid(message: &str) -> Error {
@@ -26,6 +29,29 @@ fn name(t: &Term) -> Result<String> {
     check_name_len(s, "name")?;
     Ok(s.into())
 }
+fn index_fields(t: &Term) -> Result<Vec<String>> {
+    let list = if let Term::List(items) = t {
+        items.iter().map(name).collect::<Result<Vec<_>>>()?
+    } else {
+        vec![name(t)?]
+    };
+    if list.is_empty() || list.iter().collect::<BTreeSet<_>>().len() != list.len() {
+        return Err(invalid("expected distinct index fields"));
+    }
+    Ok(list)
+}
+
+fn index_values(t: &Term, len: usize) -> Result<Vec<views::Scalar>> {
+    let list = match t {
+        Term::List(ts) | Term::Tuple(ts) => ts.as_slice(),
+        _ => std::slice::from_ref(t),
+    };
+    if list.len() != len {
+        return Err(invalid("one value per index field required"));
+    }
+    list.iter().map(|v| scalar(v).map(views::Scalar)).collect()
+}
+
 fn scalar(t: &Term) -> Result<Value> {
     let v = decode::scalar(t).ok_or_else(|| invalid("expected a scalar"))?;
     check_value(&v)?;
@@ -49,6 +75,25 @@ fn positive(t: &Term) -> Result<i64> {
         return Err(invalid("expected a positive duration"));
     }
     Ok(n)
+}
+fn names(t: &Term) -> Result<BTreeMap<String, String>> {
+    let mut m = BTreeMap::new();
+    for (from, to) in decode::pairs(t, "fields")? {
+        if m.insert(name(from)?, name(to)?).is_some() {
+            return Err(fail("duplicate_argument", "duplicate field"));
+        }
+    }
+    Ok(m)
+}
+fn schema_fields(t: &Term) -> Result<migration::Schema> {
+    let schema = names(t)?;
+    if schema
+        .values()
+        .any(|kind| !matches!(kind.as_str(), "integer" | "float" | "number" | "boolean" | "string"))
+    {
+        return Err(invalid("unsupported field type"));
+    }
+    Ok(schema)
 }
 fn fields(t: &Term) -> Result<Fields> {
     let Term::Map(pairs) = t else {
@@ -164,18 +209,33 @@ impl Database {
                     }),
                 );
             }
-            (Some("schema"), [ty, Term::Map(fields)]) => {
+            (Some("schema"), [ty]) => {
                 let ty = name(ty)?;
-                let mut schema = BTreeMap::new();
-                for (field, kind) in fields {
-                    let kind = name(kind)?;
-                    if !matches!(kind.as_str(), "integer" | "float" | "number" | "boolean" | "string") {
-                        return Err(invalid("unsupported field type"));
-                    }
-                    if schema.insert(name(field)?, kind).is_some() {
-                        return Err(invalid("duplicate field"));
-                    }
+                let schema = self
+                    .behavior
+                    .schemas
+                    .get(&ty)
+                    .ok_or_else(|| fail("not_found", "no schema"))?;
+                return read(Reply::Schema(self.schema_versions[&ty], schema.clone()));
+            }
+            (Some("migrate"), [ty, version, spec, rename, values, Term::List(drop), Term::List(convert)]) => {
+                let ty = name(ty)?;
+                let current = self.schema_versions.get(&ty).copied().unwrap_or(0);
+                if u64::try_from(integer(version)?).ok() != Some(current) {
+                    return Err(fail(
+                        "revision_conflict",
+                        format!("expected current schema version {current}"),
+                    ));
                 }
+                let schema = schema_fields(spec)?;
+                let drop = drop.iter().map(name).collect::<Result<BTreeSet<_>>>()?;
+                let convert = convert.iter().map(name).collect::<Result<BTreeSet<_>>>()?;
+                changes = self.migrate(&ty, &schema, &names(rename)?, &fields(values)?, &drop, &convert)?;
+                output = Reply::Number(self.schema_edit(ty, schema, &mut edits)?);
+            }
+            (Some("schema"), [ty, spec]) => {
+                let ty = name(ty)?;
+                let schema = schema_fields(spec)?;
                 for id in self.views.types.get(&ty).into_iter().flatten() {
                     behavior::check_schema(&schema, &self.objects[id])?;
                     if let Some(clocks) = self.actors.clocks.get(id) {
@@ -186,8 +246,26 @@ impl Database {
                         }
                     }
                 }
-                edits.insert(Slot::Schema(ty), Some(Definition::Schema(schema)));
+                self.schema_edit(ty, schema, &mut edits)?;
             }
+            (Some("services"), []) => {
+                return read(Reply::Services(
+                    self.services
+                        .iter()
+                        .map(|(name, (v, data))| (name.clone(), *v, data.clone()))
+                        .collect(),
+                ))
+            }
+            (Some("service"), [n, version, Term::Str(data)]) => {
+                let n = name(n)?;
+                let version = positive(version)? as u64;
+                if self.services.get(&n).is_some_and(|(v, _)| *v >= version) {
+                    return Err(fail("revision_conflict", "stale service definition"));
+                }
+                edits.insert(Slot::Service(n), Some(Definition::Service(version, data.clone())));
+            }
+            (Some("after_commit"), []) => return self.process_job(),
+            (Some("jobs"), []) => return read(Reply::Jobs(self.job_info())),
             (Some("actions"), []) => return read(Reply::Actions(self.actions.keys().cloned().collect())),
             (Some("rules"), []) => return read(Reply::Actions(self.rules())),
             (Some("tick"), []) => {
@@ -231,31 +309,53 @@ impl Database {
                 ));
             }
             (Some("lookup"), [ty, field, value]) => {
+                let fields = index_fields(field)?;
                 let ids = self
                     .views
-                    .lookup(&name(ty)?, &name(field)?, &scalar(value)?)
+                    .lookup(&name(ty)?, &fields, &index_values(value, fields.len())?)
                     .ok_or_else(|| fail("not_found", "index does not exist"))?;
                 return read(Reply::Identities(ids));
             }
+            (Some("range"), [ty, field, lo, hi, Term::Bool(left), Term::Bool(right)]) => {
+                let fields = index_fields(field)?;
+                let ids = self.views.range(
+                    &name(ty)?,
+                    &fields,
+                    index_values(lo, fields.len())?,
+                    index_values(hi, fields.len())?,
+                    (*left, *right),
+                )?;
+                return read(Reply::Identities(ids));
+            }
             (Some("index"), [ty, field, Term::Bool(unique)]) => {
-                let (ty, field) = (name(ty)?, name(field)?);
+                let (ty, field) = (name(ty)?, index_fields(field)?);
                 if self.views.indexed(&ty, &field) {
                     return Err(fail("already_exists", "index exists"));
                 }
                 if *unique {
                     let mut seen = BTreeSet::new();
                     for id in self.views.types.get(&ty).into_iter().flatten() {
-                        if self.actors.clocks.get(id).is_some_and(|c| c.contains_key(&field)) {
+                        if self
+                            .actors
+                            .clocks
+                            .get(id)
+                            .is_some_and(|c| field.iter().any(|f| c.contains_key(f)))
+                        {
                             return Err(invalid("unique index on temporal field"));
                         }
-                        if let Some(v) = self.objects[id].fields.get(&field) {
-                            if !seen.insert(views::Scalar(v.clone())) {
+                        if let Some(k) = views::Views::index_key(&field, &self.objects[id]) {
+                            if !seen.insert(k) {
                                 return Err(fail("unique_conflict", "existing duplicates"));
                             }
                         }
                     }
                 }
-                edits.insert(Slot::Index(ty, field), Some(Definition::Index { unique: *unique }));
+                let slot = if field.len() == 1 {
+                    Slot::Index(ty, field[0].clone())
+                } else {
+                    Slot::Composite(ty, field)
+                };
+                edits.insert(slot, Some(Definition::Index { unique: *unique }));
             }
             (Some("dynamic"), [n, ty, op, field, value]) => {
                 let (n, ty, op, field, value) = (name(n)?, name(ty)?, name(op)?, name(field)?, scalar(value)?);

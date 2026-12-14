@@ -7,7 +7,7 @@
 //! dall'insieme chiuso dei codici di errore.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use entia_db_core as core;
@@ -17,7 +17,8 @@ use rustler::{Atom, Encoder, Env, LocalPid, MapIterator, Monitor, Resource, Reso
 mod atoms {
     rustler::atoms! {
         ok, error, nil, object, snapshot, delta, resync_required, enter, change, exit, event,
-        registered, wake, command, leased, pending, mail, binary, demand, aggregate,
+        registered, wake, command, leased, pending, mail, binary, demand, aggregate, backup, restore,
+        metrics, verify_backup, namespace, persistent_history, compressed,
         delta_mode = "delta", reference, materialized,
         fetch, fields, info, id, identity, revision, version, projection, instance, db_id,
         log_start, history_capacity, history_count, objects, subscriptions, closed, result, changes, events, before, after,
@@ -109,6 +110,12 @@ impl Drop for Session<'_, '_> {
 }
 
 pub struct DbResource {
+    /// Solo backup e close. Si prende prima del lock del database: close
+    /// attende le copie che tengono aperto redb senza bloccare i commit.
+    backups: RwLock<()>,
+    executions: AtomicU64,
+    errors: AtomicU64,
+    execute_us: AtomicU64,
     /// Le azioni si propongono in parallelo sotto il lock di lettura; commit,
     /// sottoscrizioni e comandi prendono quello di scrittura.
     db: RwLock<DbSlot>,
@@ -667,6 +674,13 @@ fn encode_reply<'a>(env: Env<'a>, reply: core::db::Reply) -> Term<'a> {
     match reply {
         Reply::Result(result) => encode_output(env, &result),
         Reply::Actions(names) => names.encode(env),
+        Reply::Services(services) => services.encode(env),
+        Reply::Schema(version, schema) => (version, schema.into_iter().collect::<HashMap<_, _>>()).encode(env),
+        Reply::Jobs(jobs) => jobs
+            .into_iter()
+            .map(|j| (j.id, j.origin, j.name, j.attempts, j.error, j.failed))
+            .collect::<Vec<_>>()
+            .encode(env),
         Reply::Done => atoms::ok().encode(env),
         Reply::Identities(ids) => ids
             .iter()
@@ -721,8 +735,15 @@ fn decode_opts<'a>(term: Term<'a>) -> Res<HashMap<String, Term<'a>>> {
     Ok(out)
 }
 
+fn file_path(term: Term) -> Res<String> {
+    term.decode::<String>()
+        .ok()
+        .filter(|s| !s.is_empty() && !s.contains('\0'))
+        .ok_or_else(|| arg_error("expected a non-empty UTF-8 file path without NUL bytes"))
+}
+
 #[rustler::nif(schedule = "DirtyIo")]
-fn open<'a>(env: Env<'a>, path: String, opts: Term<'a>) -> Term<'a> {
+fn open<'a>(env: Env<'a>, path: Term<'a>, opts: Term<'a>) -> Term<'a> {
     let result = (|| {
         let opts = decode_opts(opts)?;
         let mut options = core::Options::default();
@@ -731,6 +752,13 @@ fn open<'a>(env: Env<'a>, path: String, opts: Term<'a>) -> Term<'a> {
         }
         for (k, v) in &opts {
             match k.as_str() {
+                "persistent_history" => {
+                    options.persistent_history = Some(
+                        v.decode::<bool>()
+                            .map_err(|_| arg_error("persistent_history must be boolean"))?,
+                    )
+                }
+                "namespace" => options.namespace = Some(param_name(*v)?),
                 "history" | "log_retention" => {
                     options.log_retention = v
                         .decode::<u64>()
@@ -744,10 +772,19 @@ fn open<'a>(env: Env<'a>, path: String, opts: Term<'a>) -> Term<'a> {
                 other => return Err(arg_error(format!("unknown option `{other}`"))),
             }
         }
-        let db = core::Database::open(&path, options)?;
+        let db = match get_tuple(path).ok().as_deref() {
+            Some([tag, source, dest]) if tag.decode::<Atom>().is_ok_and(|a| a == atoms::restore()) => {
+                core::Database::restore(file_path(*source)?, file_path(*dest)?, options)?
+            }
+            _ => core::Database::open(file_path(path)?, options)?,
+        };
         let resource = ResourceArc::new(DbResource {
             instance: db.instance(),
             closed: AtomicBool::new(false),
+            backups: RwLock::new(()),
+            executions: AtomicU64::default(),
+            errors: AtomicU64::default(),
+            execute_us: AtomicU64::default(),
             pending_down: Mutex::new(Vec::new()),
             delivery: Mutex::new(()),
             db: RwLock::new(Some(db)),
@@ -789,8 +826,30 @@ fn prepare<'a>(env: Env<'a>, db: ResourceArc<DbResource>, action: Term<'a>) -> T
 
 #[rustler::nif(schedule = "DirtyIo")]
 fn execute<'a>(env: Env<'a>, target: Term<'a>, action: Term<'a>, params: Term<'a>) -> Term<'a> {
-    let result = if let Ok(db) = target.decode::<ResourceArc<DbResource>>() {
-        execute_db(env, &db, action, params)
+    let result = if action.decode::<Atom>().is_ok_and(|a| a == atoms::verify_backup()) {
+        file_path(target).and_then(core::store::verify_backup).map(|info| {
+            let mut m = Term::map_new(env);
+            m = m.map_put(atoms::db_id(), format!("{:032x}", info.db_id)).unwrap();
+            m = m.map_put(atoms::revision(), info.revision).unwrap();
+            m = m.map_put(atoms::objects(), info.objects).unwrap();
+            m = m.map_put(atoms::history_count(), info.history_count).unwrap();
+            m = m.map_put(atoms::compressed(), info.compressed).unwrap();
+            (atoms::ok(), m).encode(env)
+        })
+    } else if let Ok(db) = target.decode::<ResourceArc<DbResource>>() {
+        // Si misurano le azioni dell'applicazione, senza contare tick e letture di diagnostica.
+        if action.decode::<Atom>().is_ok() {
+            return reply(env, execute_db(env, &db, action, params));
+        }
+        let start = std::time::Instant::now();
+        let result = execute_db(env, &db, action, params);
+        db.execute_us
+            .fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+        db.executions.fetch_add(1, Ordering::Relaxed);
+        if result.is_err() {
+            db.errors.fetch_add(1, Ordering::Relaxed);
+        }
+        result
     } else if let Ok(r) = target.decode::<ResourceArc<RefResource>>() {
         execute_ref(env, &r, action, params)
     } else if let Ok(sub) = target.decode::<ResourceArc<SubResource>>() {
@@ -840,11 +899,60 @@ fn execute_db<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, action: Term<'a>, 
         }
         return Ok((atoms::ok(), db.instance).encode(env));
     }
+    if action.decode::<Atom>().is_ok_and(|a| a == atoms::backup()) {
+        let (path, gzip) = match get_tuple(params).ok().as_deref() {
+            Some([path, gzip]) => (
+                file_path(*path)?,
+                gzip.decode::<bool>()
+                    .map_err(|_| arg_error("expected boolean compression"))?,
+            ),
+            _ => (file_path(params)?, false),
+        };
+        let _copy = db.backups.read().unwrap_or_else(|e| e.into_inner());
+        let backup = {
+            let mut state = Session::new(env, db);
+            advance(env, db, &mut state)?;
+            let (slot, _) = state.parts();
+            slot.as_mut().ok_or_else(closed)?.begin_backup()?
+        };
+        // Il lock del database protegge solo flush e apertura della vista redb.
+        let revision = backup.write_backup(path.as_ref(), gzip)?;
+        return Ok((atoms::ok(), revision).encode(env));
+    }
+    if action.decode::<Atom>().is_ok_and(|a| a == atoms::metrics()) {
+        let guard = db.read_db();
+        let database = guard.as_ref().ok_or_else(closed)?;
+        let m = database.metrics();
+        let stats = [
+            ("executions", db.executions.load(Ordering::Relaxed)),
+            ("execution_errors", db.errors.load(Ordering::Relaxed)),
+            ("execute_us", db.execute_us.load(Ordering::Relaxed)),
+            ("commits", m.commits),
+            ("changes", m.changes),
+            ("notifications", m.notifications),
+            ("retries", m.retries),
+            ("persistence_us", m.persistence_us),
+            ("commit_us", m.commit_us),
+            ("max_commit_us", m.max_commit_us),
+            ("p50_commit_us", m.percentile(50)),
+            ("p95_commit_us", m.percentile(95)),
+            ("p99_commit_us", m.percentile(99)),
+        ];
+        let mut map = Term::map_new(env);
+        for (key, value) in stats.into_iter().chain(database.diagnostics()) {
+            map = map.map_put(Atom::from_str(env, key).unwrap(), value).unwrap();
+        }
+        return Ok((atoms::ok(), map).encode(env));
+    }
     if action.decode::<Atom>().is_ok_and(|a| a == atoms::info()) {
         advance_if_due(env, db)?;
         let guard = db.read_db();
         let database = guard.as_ref().ok_or_else(closed)?;
         let mut m = Term::map_new(env);
+        m = m.map_put(atoms::namespace(), database.namespace()).unwrap();
+        m = m
+            .map_put(atoms::persistent_history(), database.persistent_history())
+            .unwrap();
         m = m
             .map_put(
                 atoms::db_id().encode(env),
@@ -1172,6 +1280,7 @@ fn unsubscribe(env: Env, sub: ResourceArc<SubResource>) -> Atom {
 
 #[rustler::nif(schedule = "DirtyIo")]
 fn close<'a>(env: Env<'a>, db: ResourceArc<DbResource>) -> Term<'a> {
+    let _exclusive = db.backups.write().unwrap_or_else(|e| e.into_inner());
     let mut state = Session::new(env, &db);
     let (slot, subs) = state.parts();
     if let Some(database) = slot.as_mut() {

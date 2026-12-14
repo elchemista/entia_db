@@ -49,7 +49,8 @@ defmodule EntiaDB.Service do
   più azioni, se un valore non ha il tipo dichiarato o se resta testo in
   eccesso. I valori di tipo stringa possono essere scritti fra doppi apici.
 
-  I servizi appartengono all'istanza aperta e scompaiono con `EntiaDB.close/1`.
+  I servizi sono locali all'istanza salvo `persist: true`. Una definizione
+  persistente conserva la versione e le successive ridefinizioni su disco.
   Ridefinire un servizio ne incrementa la versione: le richieste risolte con
   la versione precedente vengono rifiutate con `:stale_request`.
   """
@@ -74,22 +75,87 @@ defmodule EntiaDB.Service do
   # ---- Definizione ----------------------------------------------------
 
   @doc false
-  def define(db, name, actions) when is_list(actions) do
+  def define(db, name, actions, opts \\ [])
+
+  def define(db, name, actions, opts) when is_list(actions) and is_list(opts) do
     name = to_string(name)
 
-    with {:ok, instance} <- instance(db),
-         :ok <- check(actions != [], "a service needs at least one action"),
+    with :ok <-
+           check(opts in [[], [persist: true], [persist: false]], "expected persist: boolean"),
+         {:ok, instance} <- instance(db),
+         {:ok, service} <- build(db, name, actions) do
+      Registry.put(db, instance, service, opts[:persist])
+    end
+  end
+
+  def define(_db, _name, _actions, _opts),
+    do: error(:invalid_service, "actions and options must be lists")
+
+  defp build(db, name, actions) do
+    with :ok <- check(actions != [], "a service needs at least one action"),
          {:ok, compiled} <- compile_all(db, actions),
          :ok <- check_unique_ids(compiled),
          :ok <- check_phrase_conflicts(compiled),
          service = %__MODULE__{name: name, actions: compiled},
          :ok <- check_examples(service) do
-      service = %{service | dictionary: build_dictionary(compiled)}
-      {:ok, Registry.put(instance, name, service)}
+      {:ok, %{service | dictionary: build_dictionary(compiled)}}
     end
   end
 
-  def define(_db, _name, _actions), do: error(:invalid_service, "actions must be a list")
+  # Solo gli atomi del linguaggio hanno bisogno di sopravvivere come tali.
+  # I nomi dell'applicazione restano stringhe, anche su una BEAM nuova.
+  @tags ~w(eal atomic validate simulate require create get update delete set remove increase decrease join leave move link unlink send emit return return_ref as param object field group lit id not neg is exists in == != < <= > >= + - * / and or)a
+  defp portable(x) when x in [true, false, nil] or x in @tags, do: x
+  defp portable(x) when is_atom(x), do: Atom.to_string(x)
+
+  defp portable(x) when is_tuple(x),
+    do: x |> Tuple.to_list() |> Enum.map(&portable/1) |> List.to_tuple()
+
+  defp portable(x) when is_list(x), do: Enum.map(x, &portable/1)
+  defp portable(x) when is_map(x), do: Map.new(x, fn {k, v} -> {portable(k), portable(v)} end)
+  defp portable(x), do: x
+
+  @doc false
+  def encode(service) do
+    specs =
+      for a <- service.actions do
+        %{
+          id: a.id,
+          action: portable(a.source),
+          slots: a.slots,
+          context: a.context,
+          examples: a.examples,
+          phrases: Enum.map(a.phrases, & &1.text)
+        }
+      end
+
+    Base.encode64(:erlang.term_to_binary({1, specs}))
+  end
+
+  @doc false
+  def reload(db) do
+    with {:ok, instance} <- instance(db),
+         {:ok, services, _} <- EntiaDB.command(db, {:services}) do
+      Enum.reduce_while(services, :ok, fn {name, version, data}, :ok ->
+        with {:ok, actions} <- decode(data),
+             {:ok, service} <- build(db, name, actions) do
+          :ok = Registry.load(instance, %{service | version: version})
+          {:cont, :ok}
+        else
+          error -> {:halt, error}
+        end
+      end)
+    end
+  end
+
+  defp decode(data) do
+    case :erlang.binary_to_term(Base.decode64!(data), [:safe]) do
+      {1, actions} when is_list(actions) -> {:ok, actions}
+      _ -> error(:invalid_service, "unsupported service format")
+    end
+  rescue
+    ArgumentError -> error(:invalid_service, "invalid stored service")
+  end
 
   defp compile_all(db, actions) do
     actions
@@ -120,6 +186,7 @@ defmodule EntiaDB.Service do
        %{
          id: id,
          plan: plan,
+         source: Map.fetch!(spec, :action),
          phrases: phrases,
          slots: slots,
          context: context,

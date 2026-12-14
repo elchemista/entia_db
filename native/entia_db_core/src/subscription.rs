@@ -159,7 +159,7 @@ pub struct Change {
 }
 
 /// Una posizione nell'anello in memoria corrisponde a un commit.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LogEntry {
     pub revision: u64,
     pub changes: Vec<Change>,

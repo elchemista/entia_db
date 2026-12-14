@@ -31,11 +31,12 @@ enum Binding {
 /// Regola verificata, pronta per l'esecuzione.
 #[derive(Debug)]
 pub(crate) struct CompiledRule {
+    source: Option<String>,
     pub name: String,
     pub trigger: Trigger,
     alias: Option<String>,
     filter: Option<Expr>,
-    body: Plan,
+    pub(super) body: Plan,
 }
 
 impl CompiledRule {
@@ -178,7 +179,7 @@ pub(super) struct RuleRun {
 
 impl Database {
     /// Verifica una regola e prepara il suo corpo.
-    pub(crate) fn compile_rule(&self, def: &RuleDef) -> Result<CompiledRule> {
+    pub(crate) fn compile_rule(&self, def: &RuleDef, source: &str) -> Result<CompiledRule> {
         check_name_len(&def.name, "rule name")?;
         if let Some(ty) = def.trigger.subject_type() {
             check_name_len(ty, "type name")?;
@@ -252,6 +253,7 @@ impl Database {
             }
         }
         Ok(CompiledRule {
+            source: def.after_commit.then(|| source.to_owned()),
             name: def.name.clone(),
             trigger: def.trigger.clone(),
             alias: def.alias.clone(),
@@ -264,7 +266,7 @@ impl Database {
     pub fn catalog_text(&mut self, text: &str) -> Result<Outcome> {
         match parser::parse_catalog(text)? {
             CatalogStmt::DefineRule(def) => {
-                let rule = Arc::new(self.compile_rule(&def)?);
+                let rule = Arc::new(self.compile_rule(&def, text)?);
                 let mut edits = Edits::new();
                 edits.insert(
                     Slot::Rule(def.name.clone()),
@@ -297,7 +299,7 @@ impl Database {
         let CatalogStmt::DefineRule(def) = parser::parse_catalog(src)? else {
             return Err(fail("storage_error", "invalid stored rule"));
         };
-        let rule = self.compile_rule(&def)?;
+        let rule = self.compile_rule(&def, src)?;
         self.behavior.rules.insert(def.name, Arc::new(rule));
         Ok(())
     }
@@ -376,6 +378,22 @@ impl Database {
                     event: firing.event.clone(),
                     depth: run.depth,
                 });
+                if let Some(source) = &rule.source {
+                    let mut bindings = firing.bindings;
+                    bindings.retain(|name, _| rule.body.params.contains_key(name));
+                    tx.jobs.push(catalog::Job {
+                        source: source.clone(),
+                        name: rule.name.clone(),
+                        bindings,
+                        origin: 0,
+                        depth: 1,
+                        budget: 0,
+                        attempts: 0,
+                        due: 0,
+                        error: None,
+                    });
+                    continue;
+                }
                 tx.run_bound(firing.bindings, &rule.body.action).map_err(context)?;
                 any = true;
             }

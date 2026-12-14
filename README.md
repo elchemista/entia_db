@@ -28,7 +28,9 @@ and built-in access control are outside the current implementation.
 [Views](#groups-relations-and-views) · [Subscriptions](#subscriptions-and-replay) ·
 [Rules](#rules) · [Concurrency](#concurrency) · [Actors](#mailboxes-and-leases) · [Time](#time-dependent-fields-and-expiration) ·
 [Dictionaries](#service-dictionaries) ·
-[Storage](#persistence-and-memory) · [Limits](#errors-and-limits) · [Development](#development)
+[Storage](#persistence-and-memory) · [Backups](#backup-and-restore) ·
+[Namespaces](#namespaces) · [Diagnostics](#performance-diagnostics) ·
+[Limits](#errors-and-limits) · [Development](#development)
 
 ## Installation
 
@@ -267,6 +269,44 @@ and `:boolean`. Defining a schema or index checks existing objects. A unique
 index checks the final state of the batch, so two objects can exchange values
 in one transaction. Numerically equal values such as `1` and `1.0` share a key.
 
+### Schema migrations and composite indexes
+
+`DB.schema/2` returns the current schema version and field types. A type
+without a schema starts at version 0. `DB.define_object/3` creates or
+replaces a schema and increments its version. Use `DB.migrate_schema/5`
+to change the existing records and the schema in one commit.
+
+```elixir
+{:ok, :ok, _} = DB.define_object(db, :parcel, code: :string)
+{:ok, nil, _} = DB.execute(db, ~s|CREATE parcel(1) WITH code = "42", legacy = true|)
+{:ok, %{version: version}} = DB.schema(db, :parcel)
+{:ok, 2, _} =
+  DB.migrate_schema(db, :parcel, version, [number: :integer, depot: :string],
+    rename: [code: :number], drop: [:legacy], defaults: [depot: "north"], convert: [:number])
+
+keys = [:depot, :number]
+{:ok, :ok, _} = DB.index(db, :parcel, keys, unique: true)
+{:ok, [parcel]} = DB.lookup(db, :parcel, keys, ["north", 42])
+{:ok, [^parcel]} = DB.range(db, :parcel, keys, ["north", 40], ["north", 50])
+{:ok, [^van]} = DB.range(db, :vehicle, :plate, "L", "M", include_max: false)
+```
+
+Renames read the original fields. Defaults fill missing fields. Only names
+listed under `convert` are converted to the declared type. Strings can become
+numbers or booleans. Numeric and boolean values can become strings. Integer
+and float conversions must preserve the value. Conflicting renames, invalid
+data, active leases on changed objects, and constraint violations abort the
+batch. A stale version returns `:revision_conflict`. Run migrations on durable
+types. They scan the type under the write lock and publish ordinary deltas.
+Renaming fields leaves existing index definitions and rule source unchanged.
+Create indexes for the new names and update dependent rules as needed.
+
+Composite indexes skip rows missing any key field. Pass one value per
+field in declaration order. Range queries use lexicographic key order,
+then identity order for ties. Both bounds are inclusive unless you pass
+`include_min: false` or `include_max: false`. A single-field index supports
+the same range options.
+
 ## Groups, relations, and views
 
 Use `DB.members/2` for identities in one group, `DB.snapshot/3` for a one-time
@@ -471,7 +511,7 @@ the subscription.
 
 ## Rules
 
-A rule tells the database what to do when something happens. It runs in the
+A rule tells the database what to do when something happens. By default it runs in the
 same transaction and revision as the action that triggered it, so derived state
 stays consistent without a round trip through Elixir. Rules are not tied to the
 delivery example: here an order reserves stock, and low stock raises a restock
@@ -534,11 +574,43 @@ exit (including dynamic groups), moves between groups (`MOVE`), and relations
 `DROP RULE name` removes one, and `DB.rules(db)` lists them. See
 [Regole EAL](docs/reazioni.md) for every trigger, binding, and limit.
 
+### Asynchronous rules
+
+```elixir
+{:ok, :ok, _} =
+  DB.execute(db, """
+  DEFINE RULE record_scan ON EVENT "parcel_scanned" AS $scan
+    AFTER COMMIT DO
+      SET parcel($scan.parcel_id).scanned TO true
+  END
+  """)
+
+{:ok, nil, trigger_revision} = DB.execute(db, ~s|EMIT "parcel_scanned" WITH parcel_id = 1|)
+{:ok, pending_or_failed} = DB.after_commit_jobs(db)
+```
+
+The triggering transaction evaluates the filter and saves the rule source
+and bindings in its durable queue. Simulation and rollback enqueue nothing.
+The OTP worker runs the body in a later revision, so the caller may see
+the effects later. Event fields and `$old`/`$new` are captured. Object
+identities such as `$self` resolve against the state at execution time.
+Dropping or redefining the rule leaves queued work intact.
+
+A successful commit removes the job atomically with its effects. Pending
+jobs resume on reopen, independently of history retention. Each job has
+a `{revision, ordinal}` ID and an originating revision. After a body error
+the worker retries after 200 ms and 400 ms. After three failed attempts
+the job remains visible with `failed: true` and its last error. Storage
+errors leave the job pending. Cascades are bounded to eight levels with
+a shared budget of 1,024 jobs per triggering transaction. Queue writes
+require durable transactions. Restoring a backup can run jobs that were
+still pending when the copy was taken.
+
 ## Mailboxes and leases
 
 Choose `EMIT` for an observation and `SEND` for work that needs confirmation.
 An emitted event reaches current subscribers and can be replayed while its
-commit remains in memory. A queued command survives reopening until it is
+commit remains in the retained history. A queued command survives reopening until it is
 acknowledged or its target is deleted.
 
 ### Register behavior
@@ -679,7 +751,7 @@ must use type `:number` and cannot have a unique index. A TTL deletes the
 whole object when it expires. Passing `nil` cancels the deadline.
 
 The timer process for an instance exists only while it has work: pending
-deadlines, observed temporal fields, buffered writes, or active leases. When
+deadlines, observed temporal fields, queued rules, buffered writes, or active leases. When
 none remain it exits, so it does not keep an abandoned database alive. The
 next scheduled write starts a new one.
 
@@ -719,8 +791,12 @@ service phrase. The prepared action executes `MOVE` directly.
 Slots support `:integer`, `:float`, and `:string`. Each phrase must use every
 declared slot once. Slots and context together must cover the action parameters.
 Each action needs an example that resolves to it. Redefining a service
-increments its version and invalidates earlier requests. Define services again
-after opening a new instance and resolve fresh requests in that instance.
+increments its version and invalidates earlier requests. By default a
+service lives for one open instance. Use `DB.define_service(db, name,
+actions, persist: true)` to store its definition and version in the catalog.
+EntiaDB rebuilds the dictionary and prepares its actions on open and restore.
+Later redefinitions stay persistent. An explicit downgrade to `persist: false`
+is rejected.
 Keep authorization in the application and execute only requests it resolved.
 
 ## Concurrency
@@ -754,6 +830,25 @@ files are fully independent.
 
 ## Persistence and memory
 
+### Namespaces
+
+```elixir
+{:ok, east} = DB.open(path, namespace: "east", persistent_history: true)
+{:ok, west} = DB.open(path, namespace: "west")
+{:ok, nil, _} = DB.execute(east, "CREATE parcel(1) WITH n = 5")
+{:ok, %{namespace: "west", objects: 0}} = DB.info(west)
+:ok = DB.close(east)
+:ok = DB.close(west)
+```
+
+Each namespace has its own file under `<path>.namespaces/`. The name
+is encoded as hex from 1–96 UTF-8 bytes. Names are case-sensitive and
+the default database continues to use `path` itself. Each handle scopes
+objects, groups, indexes, rules, subscriptions, services, queues, history
+and backups to that file. Object IDs are relative to the handle. Plans
+and references are bound to an instance. An action cannot span namespaces.
+Applications still control who can open each path.
+
 ### Choose durability per type
 
 Set policies with `DB.open(path, persistence: [session: :memory, probe: {:buffered, 100}])`
@@ -786,16 +881,70 @@ catalog.
 - A write batch must use one persistence policy, including the same buffered
   interval. Mixed writes return `:mixed_persistence`. Mailboxes, temporal fields,
   and TTLs require durable objects.
-- Buffered writes coalesce by identity. `DB.flush/1` and a successful
-  `DB.close/1` save pending changes. Even with volatile objects, the engine
+- Buffered writes coalesce by identity. `DB.flush/1`, `DB.backup/2` and a
+  successful `DB.close/1` save pending changes. Even with volatile objects, the engine
   may persist catalog entries and revision metadata.
 - The example file remains at `path`. Once closed, remove it with
   `File.rm!(path)` if you no longer need it.
 
+### Backup and restore
+
+Use `DB.backup/2` to save the persistent state of an **open** database at
+one revision. The call flushes pending buffered writes, captures a redb
+read transaction and releases the commit lock. Other callers can keep
+writing while the file is being saved. The call returns the saved revision.
+`DB.close/1` waits for backups in progress before releasing the file.
+
+The following example reopens the file from the previous section. It saves
+a compressed backup, checks it, changes the live reading and recovers
+the earlier reading in a separate database.
+
+```elixir
+{:ok, live} = DB.open(path)
+backup_path = path <> ".backup"
+restored_path = path <> ".restored"
+{:ok, saved_revision} = DB.backup(live, backup_path, compression: :gzip)
+{:ok, %{revision: ^saved_revision, compressed: true}} = DB.verify_backup(backup_path)
+
+{:ok, nil, _} = DB.execute(live, "SET probe(1).reading TO 99")
+{:ok, restored} = DB.restore(backup_path, restored_path, history: 64)
+{:ok, %{"reading" => 42}} = DB.get(restored, DB.object(:probe, 1))
+{:ok, %{"reading" => 99}} = DB.get(live, DB.object(:probe, 1))
+
+:ok = DB.close(restored)
+:ok = DB.close(live)
+```
+
+Both operations create missing parent directories and require a **new
+destination file**. An existing path returns `:already_exists`. Use a
+different name for each backup. To recover to the original path, close the
+database and move the old file aside first.
+
+`DB.verify_backup/1` checks the redb page checksums, format, object records
+and catalog without opening a writable instance. It reports `db_id`,
+`revision`, `objects`, `history_count` and `compressed`. Both verification
+and restore detect gzip by content. Compression uses a temporary raw copy
+beside the destination. Reading gzip requires temporary disk space for
+the uncompressed database. The default `compression: :none` produces a
+regular EntiaDB v2 file.
+
+`DB.restore/2` reads the backup without changing it and returns an open
+database. The optional third argument accepts `:namespace`, `:history`
+(or `:log_retention`), `:persistent_history` and `:temporal_interval`.
+Restore only trusted backups, as they contain executable EAL definitions.
+
+- The copy preserves the database ID, revision, durable and flushed objects,
+  memberships, relations, catalog and any persisted history, services and
+  queued rules. Indexes and views rebuild on restore. Timers keep their
+  original deadlines and unacknowledged messages can be delivered again.
+- As on reopen, `:memory` objects, RAM-only history, subscriptions, leases,
+  prepared plans and instance-local services are absent. Due timers or jobs
+  may advance the revision. Start fresh subscriptions after restoring an
+  older backup to avoid following cursors from a divergent timeline.
+
 ### Size the history ring
 
-**EntiaDB stores current state on disk and keeps replay history in a bounded
-RAM ring.** `history: 256` is the default. `history: 0` disables retention while
+The replay window lives in RAM and can also persist on disk.\n`history: 256` is the default. `history: 0` disables retention while
 keeping live snapshots and deltas. `log_retention` is a compatibility alias.
 Choose one option.
 
@@ -812,9 +961,50 @@ fills. `DB.info/1` reports `revision`, `history_capacity`, `history_count`,
 | `DB.at(db, van, 5)` | Reconstruct the fields at revision 5 if the object existed |
 
 For an existing view, the oldest possible cursor is `log_start - 1`.
-Reopening starts with empty history. Past `EMIT` events cannot be recovered
-from disk. Take a new snapshot when continuity is lost. Files using memory
-or buffered policies advance the revision on reopen to invalidate old cursors.
+New files default to memory-only replay. Enable `persistent_history: true`
+on open to store subsequent changes and `EMIT` events with the same redb
+commit as the data. The file remembers this flag. The capacity comes from
+`history` on each open. Reducing it evicts older disk entries permanently.
+Opening with `persistent_history: false` removes the stored window.
+
+```elixir
+log_path = path <> ".replay"
+{:ok, log} = DB.open(log_path, persistent_history: true, history: 256)
+{:ok, nil, cursor} = DB.execute(log, "CREATE item(1) WITH n = 1")
+{:ok, nil, changed} = DB.execute(log, "SET item(1).n TO 2")
+:ok = DB.close(log)
+{:ok, log} = DB.open(log_path)
+{:ok, stream} = DB.subscribe(log, DB.object(:item, 1), since: cursor)
+{:delta, ^changed, _} = next.(stream)
+:ok = DB.close(log)
+```
+
+Only a contiguous suffix ending at the stored revision can be replayed.
+A missing revision requires a fresh snapshot. Buffered entries persist at
+flush and before a following durable commit. A crash can lose buffered
+changes. A `:memory` policy invalidates cursors on reopen, including when
+persistent history is enabled. Keep volatile types in a separate namespace
+if replay across restarts is required. With disk history off, buffered
+policies also invalidate cursors on reopen. Persisted replay increases
+write volume and saves historical field values, including deleted records
+until eviction. Time-dependent samples also become durable in this mode.
+
+### Performance diagnostics
+
+`DB.metrics(db)` returns `{:ok, map}` with counters for the current instance.
+`executions`, `execution_errors` and `execute_us` cover EAL, AST, prepared
+and registered action calls. `commits`, `changes`, `notifications`,
+`retries`, `commit_us` and `persistence_us` track committed work and
+optimistic retries. Timings are cumulative microseconds. Commit time
+includes storage and delta calculation. The native adapter sends messages
+after that measurement. `p50_commit_us`, `p95_commit_us` and `p99_commit_us`
+are approximate upper bounds from power-of-two histogram buckets, capped at
+`max_commit_us`.
+
+`DB.diagnostics(db)` combines `info`, `metrics` and `jobs`. It includes counts
+of indexes, groups, schemas, rules, leases, queued messages, buffered objects
+and pending or failed jobs. These are successive reads and can reflect
+different revisions under concurrent load. Counters restart at zero on open.
 
 ### What consumes memory?
 
@@ -893,7 +1083,7 @@ Run these commands from the repository root.
 | [Database](native/entia_db_core/src/db.rs) and [engine modules](native/entia_db_core/src/db/) | Commits, views, catalog, queues, and time |
 | [Rules](native/entia_db_core/src/db/rules.rs) | `DEFINE RULE` compilation, trigger detection, and the fixed-point loop |
 | [Compact types](native/entia_db_core/src/compact.rs) | Interned names, shared text, and sorted-vector fields and groups |
-| [Storage](native/entia_db_core/src/store.rs) | redb tables, atomic writes, and file migration |
+| [Storage](native/entia_db_core/src/store.rs) | redb tables, atomic writes, file migration, [backup and restore](native/entia_db_core/src/store/backup.rs) |
 | [Elixir examples](test/features_test.exs) and [Rust tests](native/entia_db_core/tests/) | Executable examples and edge cases |
 
 Additional project notes are in Italian. See the [changelog](CHANGELOG.md),

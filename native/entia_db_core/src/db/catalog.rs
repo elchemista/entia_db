@@ -18,6 +18,13 @@ pub enum Slot {
     Schema(String),
     // Aggiunto in coda: l'indice delle varianti fa parte del formato su disco.
     Rule(String),
+    HistoryMode,
+    History(u64),
+    ViewSince(Group),
+    SchemaVersion(String),
+    Composite(String, Vec<String>),
+    Service(String),
+    Job(u64, u32),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +63,24 @@ pub enum Definition {
     Schema(std::collections::BTreeMap<String, String>),
     /// Sorgente EAL di `DEFINE RULE`, ricompilata all'apertura.
     Rule(String),
+    HistoryMode,
+    History(Box<crate::subscription::LogEntry>),
+    Version(u64),
+    Service(u64, String),
+    Job(Box<Job>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Job {
+    pub source: String,
+    pub name: String,
+    pub bindings: crate::Params,
+    pub origin: u64,
+    pub depth: usize,
+    pub budget: usize,
+    pub attempts: u32,
+    pub due: i64,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,4 +100,33 @@ pub enum Policy {
     Durable,
     Memory,
     Buffered(u64),
+}
+
+impl Definition {
+    pub(crate) fn validate_slot(&self, slot: &Slot) -> crate::Result<()> {
+        if matches!(
+            (slot, self),
+            (Slot::Index(..) | Slot::Composite(..), Self::Index { .. })
+                | (Slot::Dynamic(_), Self::Dynamic { .. })
+                | (Slot::Aggregate(_), Self::Aggregate { .. })
+                | (Slot::Message(..), Self::Message { .. })
+                | (Slot::Temporal(..), Self::Temporal(_))
+                | (Slot::Expires(_), Self::Expires(_))
+                | (Slot::Policy(_), Self::Policy(_))
+                | (Slot::Action(_) | Slot::Handler(..), Self::Action(_))
+                | (Slot::Reaction(..), Self::Reaction { .. })
+                | (Slot::Schema(_), Self::Schema(_))
+                | (Slot::Rule(_), Self::Rule(_))
+                | (Slot::HistoryMode, Self::HistoryMode)
+                | (Slot::History(_), Self::History(_))
+                | (Slot::ViewSince(_) | Slot::SchemaVersion(_), Self::Version(_))
+                | (Slot::Service(_), Self::Service(..))
+                | (Slot::Job(..), Self::Job(_))
+        ) && !matches!(self, Self::Temporal(clock) if clock.step<=0)
+        {
+            Ok(())
+        } else {
+            Err(crate::Error::storage("invalid catalog definition"))
+        }
+    }
 }

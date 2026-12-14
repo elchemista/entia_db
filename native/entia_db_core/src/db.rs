@@ -25,6 +25,10 @@ use crate::term::Term;
 use crate::value::{check_name_len, check_value, Group, Identity, Record, Value};
 
 mod actors;
+mod after_commit;
+mod metrics;
+mod migration;
+pub use metrics::Metrics;
 mod behavior;
 mod watchers;
 use watchers::Watchers;
@@ -56,6 +60,10 @@ static NEXT_SUBSCRIPTION: AtomicU64 = AtomicU64::new(1);
 pub struct Options {
     /// Capacità dell'anello in RAM, in commit. Zero disattiva lo storico.
     pub log_retention: u64,
+    /// None eredita la configurazione sul disco (disattivata per i nuovi file).
+    pub persistent_history: Option<bool>,
+    /// Ogni namespace ha un file, un catalogo e uno spazio di revisioni proprio.
+    pub namespace: Option<String>,
     /// Intervallo minimo, in millisecondi, fra due campionamenti in background
     /// dei campi temporali osservati. Le operazioni esplicite campionano
     /// sempre l'istante esatto: questo limite riguarda solo i commit prodotti
@@ -67,6 +75,8 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             log_retention: 256,
+            persistent_history: None,
+            namespace: None,
             temporal_interval: 100,
         }
     }
@@ -102,6 +112,7 @@ pub struct PendingCommit {
     changes: Vec<Change>,
     deleted: BTreeSet<Identity>,
     mail: Vec<(Identity, String, crate::value::Fields, i64)>,
+    jobs: Vec<catalog::Job>,
     events: Vec<Event>,
     output: PendingOutput,
 }
@@ -133,7 +144,7 @@ pub struct Database {
     objects: HashMap<Identity, Record>,
     groups: HashMap<Group, BTreeSet<Identity>>,
     revision: u64,
-    // Successione contigua di commit terminante a `revision`, solo per questa apertura.
+    // Successione contigua di commit terminante a `revision`, ricaricabile dal catalogo.
     history: VecDeque<LogEntry>,
     subs: BTreeMap<u64, Subscription>,
     views: views::Views,
@@ -142,6 +153,11 @@ pub struct Database {
     reserved: u64,
     persistence: persistence::Persistence,
     actions: BTreeMap<String, Arc<Plan>>,
+    services: BTreeMap<String, (u64, String)>,
+    schema_versions: BTreeMap<String, u64>,
+    jobs: BTreeMap<(u64, u32), Box<catalog::Job>>,
+    ready_jobs: BTreeSet<(i64, (u64, u32))>,
+    metrics: Metrics,
     /// Cresce a ogni modifica del catalogo (regole, indici, viste, schemi,
     /// politiche): una proposta calcolata con un catalogo diverso si riesegue.
     catalog_epoch: u64,
@@ -154,7 +170,7 @@ pub struct Database {
 impl Database {
     /// Apre o crea un database redb nel percorso indicato.
     pub fn open(path: impl AsRef<Path>, options: Options) -> Result<Database> {
-        Database::with_storage(Box::new(RedbStorage::open(path)?), options)
+        Database::with_storage(Box::new(RedbStorage::open(options.file_path(path.as_ref())?)?), options)
     }
 
     pub fn with_storage(mut storage: Box<dyn Storage>, options: Options) -> Result<Database> {
@@ -175,6 +191,11 @@ impl Database {
             reserved: loaded.revision,
             persistence: persistence::Persistence::default(),
             actions: BTreeMap::new(),
+            services: BTreeMap::new(),
+            schema_versions: BTreeMap::new(),
+            jobs: BTreeMap::new(),
+            ready_jobs: BTreeSet::new(),
+            metrics: Metrics::default(),
             catalog_epoch: 0,
             by_type: HashMap::new(),
             by_object: HashMap::new(),
@@ -191,7 +212,23 @@ impl Database {
         let mut definitions = db.storage.catalog()?;
         // Prima i gruppi, poi gli aggregati che possono dipendere dai gruppi.
         definitions.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut replay = BTreeMap::new();
+        let mut saved_mode = false;
         for (slot, definition) in definitions {
+            definition.validate_slot(&slot)?;
+            if let Slot::History(rev) = &slot {
+                match definition {
+                    Definition::History(entry) if entry.revision == *rev && *rev > 0 && *rev <= db.revision => {
+                        replay.insert(*rev, *entry);
+                    }
+                    _ => return Err(Error::storage("invalid replay entry")),
+                }
+                continue;
+            }
+            if slot == Slot::HistoryMode {
+                saved_mode = true;
+                continue;
+            }
             if let (Slot::Rule(_), Definition::Rule(src)) = (&slot, &definition) {
                 db.load_rule(src)?;
             } else if matches!(slot, Slot::Action(_) | Slot::Handler(..) | Slot::Reaction(..)) {
@@ -201,7 +238,14 @@ impl Database {
             }
         }
         // Dopo un riavvio nessun cursore deve coprire dati volatili persi.
-        if db.persistence.policies.values().any(|p| *p != catalog::Policy::Durable) {
+        let replay_enabled = db.options.persistent_history.unwrap_or(saved_mode);
+        let flushed = saved_mode && replay_enabled && replay.contains_key(&db.revision);
+        if db
+            .persistence
+            .policies
+            .values()
+            .any(|p| *p == catalog::Policy::Memory || (!flushed && matches!(p, catalog::Policy::Buffered(_))))
+        {
             db.revision = db
                 .revision
                 .checked_add(1)
@@ -209,7 +253,12 @@ impl Database {
             db.storage.commit(db.revision, &[])?;
             db.reserved = db.revision;
         }
+        db.load_replay(saved_mode, replay)?;
         Ok(db)
+    }
+
+    pub fn namespace(&self) -> Option<&str> {
+        self.options.namespace.as_deref()
     }
 
     /// Identità dell'istanza aperta, diversa a ogni apertura.
@@ -363,6 +412,7 @@ impl Database {
         let reads = tx.take_reads();
         let Tx {
             writes,
+            jobs,
             deleted,
             mail,
             events,
@@ -394,6 +444,7 @@ impl Database {
         if mode == Mode::Simulate {
             let mut edits = edits.clone();
             self.build_edits(&changes, &deleted, mail, &mut edits, lease)?;
+            self.schedule_jobs(jobs, &mut edits)?;
             self.persistence.batch(&changes, &edits)?;
             self.views.check(&changes)?;
             self.behavior.check(&changes)?;
@@ -421,7 +472,7 @@ impl Database {
                 notifications: Vec::new(),
             }));
         }
-        if changes.is_empty() && events.is_empty() && mail.is_empty() && edits.is_empty() {
+        if changes.is_empty() && events.is_empty() && mail.is_empty() && edits.is_empty() && jobs.is_empty() {
             let output = self.resolve_output(output, &[], self.revision, false)?;
             return Ok(Proposal::Done(Outcome {
                 output,
@@ -433,6 +484,7 @@ impl Database {
         Ok(Proposal::Commit(PendingCommit {
             params,
             epoch: self.catalog_epoch,
+            jobs,
             reads,
             changes,
             deleted,
@@ -461,6 +513,7 @@ impl Database {
         let pending = if self.is_current(&pending) {
             pending
         } else {
+            self.metrics.retries += 1;
             // Conflitto: un altro commit ha cambiato ciò che l'azione ha letto.
             // Sotto il lock di scrittura la nuova esecuzione non può fallire
             // per lo stesso motivo.
@@ -472,6 +525,7 @@ impl Database {
         let PendingCommit {
             params,
             mut changes,
+            jobs,
             deleted,
             mail,
             events,
@@ -483,6 +537,7 @@ impl Database {
             self.actors.authorize(id, token)?;
         }
         self.check_references(&params)?;
+        self.schedule_jobs(jobs, &mut edits)?;
         let has_mail = !mail.is_empty();
         self.build_edits(&changes, &deleted, mail, &mut edits, lease)?;
         let committed = !edits.is_empty() || !changes.is_empty() || !events.is_empty();
@@ -560,9 +615,36 @@ impl Database {
 
     fn install(&mut self, slot: Slot, definition: Definition) {
         match slot {
-            Slot::Index(..) | Slot::Dynamic(..) | Slot::Aggregate(..) => self.install_view(slot, definition),
+            Slot::Index(..) | Slot::Composite(..) | Slot::Dynamic(..) | Slot::Aggregate(..) => {
+                self.install_view(slot, definition)
+            }
+            Slot::HistoryMode | Slot::History(_) => {}
+            Slot::ViewSince(g) => {
+                if let Definition::Version(v) = definition {
+                    self.views.created.insert(g, v);
+                }
+            }
+            Slot::SchemaVersion(ty) => {
+                if let Definition::Version(v) = definition {
+                    self.schema_versions.insert(ty, v);
+                }
+            }
+            Slot::Service(name) => {
+                if let Definition::Service(v, data) = definition {
+                    self.services.insert(name, (v, data));
+                }
+            }
+            Slot::Job(rev, i) => {
+                if let Definition::Job(job) = definition {
+                    if job.attempts < after_commit::MAX_ATTEMPTS {
+                        self.ready_jobs.insert((job.due, (rev, i)));
+                    }
+                    self.jobs.insert((rev, i), job);
+                }
+            }
             Slot::Schema(ty) => {
                 if let Definition::Schema(schema) = definition {
+                    self.schema_versions.entry(ty.clone()).or_insert(1);
                     self.behavior.schemas.insert(ty, schema);
                 }
             }
@@ -585,6 +667,7 @@ impl Database {
         output: Output,
         virtual_time: bool,
     ) -> Result<Outcome> {
+        let started = std::time::Instant::now();
         let new_rev = self
             .revision
             .checked_add(1)
@@ -598,23 +681,49 @@ impl Database {
             }
         }
         if !virtual_time {
-            self.behavior.check(&changes)?;
+            // migrate ha già verificato lo schema sostitutivo su tutti i record.
+            if !edits.keys().any(|s| matches!(s, Slot::Schema(_))) {
+                self.behavior.check(&changes)?;
+            }
             self.views.check(&changes)?;
         }
-        self.persist(new_rev, &changes, &edits, virtual_time)?;
-        if edits
-            .keys()
-            .any(|slot| !matches!(slot, Slot::Message(..) | Slot::Temporal(..) | Slot::Expires(..)))
-        {
-            self.catalog_epoch += 1;
-        }
+        let object_count = changes.len();
         let mut entry = LogEntry {
             revision: new_rev,
             changes,
             events,
         };
+        // Il replay persistente comprende anche le righe degli aggregati.
+        let derived = self.persistent_history() && self.views.has_totals();
+        if derived {
+            self.views.reduce_changes(&mut entry);
+        }
+        let io = std::time::Instant::now();
+        if let Err(e) = self.persist(&entry, object_count, &edits, virtual_time) {
+            if derived {
+                self.views.rebuild_totals(&self.objects, &self.groups);
+            }
+            return Err(e);
+        }
+        self.metrics.persistence_us += io.elapsed().as_micros() as u64;
+        if edits.keys().any(|slot| {
+            !matches!(
+                slot,
+                Slot::Message(..) | Slot::Temporal(..) | Slot::Expires(..) | Slot::Job(..)
+            )
+        }) {
+            self.catalog_epoch += 1;
+        }
         self.revision = new_rev;
         for (slot, value) in edits {
+            if let Slot::Job(rev, i) = slot {
+                if let Some(old) = self.jobs.remove(&(rev, i)) {
+                    self.ready_jobs.remove(&(old.due, (rev, i)));
+                }
+                if value.is_some() {
+                    self.persistence.wake = true;
+                }
+            }
             if value.is_none() || !matches!(slot, Slot::Message(..)) {
                 self.actors.remove(&slot);
             }
@@ -622,7 +731,7 @@ impl Database {
                 self.install(slot, def);
             }
         }
-        for ch in &entry.changes {
+        for ch in &entry.changes[..object_count] {
             if let Some(before) = &ch.before {
                 self.views.index(&ch.identity, before, false);
                 for g in &before.groups {
@@ -647,8 +756,14 @@ impl Database {
                 }
             }
         }
-        self.views.reduce(&mut entry, &mut self.groups);
+        if !derived {
+            self.views.reduce_changes(&mut entry);
+        }
+        self.views
+            .publish_totals(&entry.changes[object_count..], &mut self.groups);
         let notifications = self.notifications_for(&entry);
+        self.metrics
+            .record(started.elapsed(), object_count, notifications.len());
         // Riusa le stesse versioni immutabili delle notifiche, senza serializzarle.
         // Espelli prima di inserire per evitare una riallocazione ad anello pieno.
         if self.history_capacity() > 0 {
@@ -682,6 +797,7 @@ impl Database {
                 }
                 (_, None) => {}
                 (ParamUse::Value, Some(Param::Value(v))) => check_value(v)?,
+                (ParamUse::Object, Some(Param::Record(_))) => {}
                 (ParamUse::Object, Some(Param::Object(identity))) => check_name_len(&identity.ty, "type name")?,
                 (ParamUse::Object, Some(Param::Ref(snapshot))) => {
                     if snapshot.instance != self.instance {

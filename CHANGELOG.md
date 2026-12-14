@@ -2,6 +2,34 @@
 
 ## In sviluppo
 
+- **Storico persistente.** `persistent_history: true` conserva su redb la
+  finestra di commit, eventi e delta delle viste. `since` e `at/3` riprendono
+  dalla finestra contigua anche al riavvio. La modalità predefinita resta RAM.
+- **Schemi e indici.** `schema/2` e `migrate_schema/5` gestiscono versioni,
+  rinomina, rimozione, valori predefiniti e conversione con rollback atomico.
+  `index` e `lookup` accettano chiavi composte. `range/6` interroga gli indici
+  ordinati con estremi inclusivi o esclusivi.
+- **Regole AFTER COMMIT.** Una coda persistente conserva i binding del
+  trigger e il sorgente. Il worker OTP esegue il lavoro in un commit successivo.
+  `after_commit_jobs/1` espone anche i fallimenti dopo tre tentativi.
+- **Prestazioni.** `metrics/1` e `diagnostics/1` riportano contatori,
+  tempi, percentili e code dell'istanza.
+- **Dizionari e isolamento.** `define_service/4` accetta `persist: true`.
+  `open/2` e `restore/3` isolano ogni `namespace` in un proprio file.
+- **Verifica e compressione.** `verify_backup/1` controlla il backup senza
+  ripristinarlo. `backup/3` supporta `compression: :gzip`, riconosciuta
+  automaticamente alla verifica e al ripristino.
+- **Compatibilità.** Per costruire `Options` in Rust usare
+  `..Options::default()` per i nuovi campi. Un file che usa le nuove
+  definizioni del catalogo richiede una versione del motore che le conosca.
+
+- **Backup e ripristino.** `EntiaDB.backup/2` rende durevoli le scritture
+  buffered, fissa una revisione e copia oggetti e catalogo in un nuovo file
+  redb mentre i commit proseguono. `EntiaDB.restore/2` e `restore/3`
+  verificano il backup in sola lettura e aprono una copia indipendente.
+  Entrambe le operazioni rifiutano destinazioni esistenti. Nel core Rust
+  sono disponibili `Database::backup`, `Database::begin_backup` e
+  `Database::restore`.
 - **Esecuzione parallela.** Le azioni su uno stesso database si eseguono in
   parallelo sotto un `RwLock` di lettura, con controllo ottimistico:
   `Database::propose` registra gli oggetti letti con la versione, e

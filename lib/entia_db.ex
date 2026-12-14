@@ -47,6 +47,9 @@ defmodule EntiaDB do
 
   Opzioni:
 
+    * `:namespace` — isola dati e catalogo in un file dedicato sotto PATH.namespaces.
+    * `:persistent_history` — salva la finestra di replay, ereditata alle
+      aperture successive. Disattivata sui nuovi file, `false` rimuove lo storico salvato.
     * :persistence — modalità per tipo, ad esempio [session: :memory, sensor: {:buffered, 100}]
     * `:history` — numero massimo di commit conservati nell'anello in RAM
       dell'istanza (predefinito 256). Con `0` rimangono attive le notifiche
@@ -55,8 +58,10 @@ defmodule EntiaDB do
       campionamenti in background dei campi temporali osservati (predefinito
       100). Le operazioni esplicite leggono sempre il valore all'istante esatto.
 
-  La riapertura conserva lo stato durevole e azzera lo storico in RAM.
-  Le modalità memory e buffered invalidano i cursori al riavvio. La prima apertura di un file v1 lo aggiorna al formato v2 e
+  La riapertura ricarica lo storico persistente contiguo, se attivo.
+  Una politica `:memory` invalida i cursori al riavvio. Per garantire la
+  continuità del replay usare un namespace separato per i dati volatili.
+  La prima apertura di un file v1 lo aggiorna al formato v2 e
   rimuove il vecchio registro di replay su disco.
   """
   @spec open(Path.t(), keyword()) :: {:ok, db()} | {:error, Error.t()}
@@ -71,8 +76,7 @@ defmodule EntiaDB do
 
       case config do
         success when success == :ok or elem(success, 0) == :ok ->
-          EntiaDB.Runtime.wake(db)
-          {:ok, db}
+          start_instance(db)
 
         error ->
           Native.close(db)
@@ -82,7 +86,8 @@ defmodule EntiaDB do
   end
 
   @doc """
-  Chiude l'istanza: termina le sottoscrizioni e invalida i piani.
+  Attende i backup in corso, chiude l'istanza, termina le sottoscrizioni
+  e invalida i piani.
   I riferimenti già consegnati restano leggibili.
   """
   @spec close(db()) :: :ok | {:error, Error.t()}
@@ -96,6 +101,69 @@ defmodule EntiaDB do
   end
 
   @doc """
+  Salva il database aperto in un nuovo file redb e restituisce
+  `{:ok, revisione}`. Le scritture possono proseguire durante la copia.
+
+  Include il catalogo e le scritture `:buffered` ancora in attesa, che vengono
+  rese durevoli anche nell'originale. Con `compression: :gzip` comprime il file.
+  Include lo storico persistente, i servizi durevoli e la coda AFTER COMMIT.
+  Esclude oggetti `:memory`, storico solo in RAM, sottoscrizioni e lease.
+  Se il file esiste, restituisce l'errore `:already_exists`.
+  """
+  @spec backup(db(), Path.t(), keyword()) :: {:ok, revision()} | {:error, Error.t()}
+  def backup(db, path, opts \\ []) do
+    with {:ok, opts} <- checked(fn -> Keyword.validate!(opts, compression: :none) end) do
+      case opts[:compression] do
+        mode when mode in [:none, :gzip, true, false] ->
+          db |> Native.execute(:backup, {path, mode in [:gzip, true]}) |> wrap()
+
+        _ ->
+          {:error,
+           %Error{
+             code: :invalid_param,
+             phase: :validate,
+             message: "expected :none or :gzip compression"
+           }}
+      end
+    end
+  end
+
+  @doc "Verifica checksum, formato, oggetti e catalogo, senza aprire un database scrivibile. Riconosce gzip."
+  @spec verify_backup(Path.t()) :: {:ok, map()} | {:error, Error.t()}
+  def verify_backup(path), do: Native.execute(path, :verify_backup, nil) |> wrap()
+
+  @doc """
+  Verifica il backup, ne crea una copia in un percorso nuovo e la apre.
+  Restituisce `{:ok, db}` come `open/2`. Il backup resta invariato e una
+  destinazione esistente produce l'errore `:already_exists`.
+
+  Riconosce automaticamente gzip. Conserva `db_id`, politiche di persistenza e
+  scadenze. Accetta `:namespace`, `:history` (o `:log_retention`),
+  `:persistent_history` e `:temporal_interval`, come `open/2`.
+
+      {:ok, revision} = EntiaDB.backup(db, "backups/logistics.redb")
+      {:ok, restored} = EntiaDB.restore("backups/logistics.redb", "data/restored.redb")
+  """
+  @spec restore(Path.t(), Path.t(), keyword() | map()) :: {:ok, db()} | {:error, Error.t()}
+  def restore(backup_path, path, opts \\ []) do
+    with {:ok, db} <- Native.open({:restore, backup_path, path}, opts) |> wrap() do
+      start_instance(db)
+    end
+  end
+
+  defp start_instance(db) do
+    case EntiaDB.Service.reload(db) do
+      :ok ->
+        EntiaDB.Runtime.wake(db)
+        {:ok, db}
+
+      error ->
+        close(db)
+        error
+    end
+  end
+
+  @doc """
   Restituisce identità, revisione, numero di oggetti e sottoscrizioni.
   `history_capacity` e `history_count` indicano capacità e occupazione in commit.
   `log_start` è la prima revisione disponibile, oppure `revision + 1` ad anello
@@ -103,6 +171,31 @@ defmodule EntiaDB do
   """
   @spec info(db()) :: {:ok, map()} | {:error, Error.t()}
   def info(db), do: db |> Native.execute(:info, nil) |> wrap()
+
+  @doc "Contatori di esecuzione e commit dall'apertura. Tempi cumulativi e percentili approssimati in microsecondi."
+  @spec metrics(db()) :: {:ok, map()} | {:error, Error.t()}
+  def metrics(db), do: Native.execute(db, :metrics, nil) |> wrap()
+
+  @doc "Riepilogo dello stato corrente, delle prestazioni e delle regole asincrone in attesa o fallite."
+  @spec diagnostics(db()) :: {:ok, map()} | {:error, Error.t()}
+  def diagnostics(db) do
+    with {:ok, info} <- info(db),
+         {:ok, metrics} <- metrics(db),
+         {:ok, jobs} <- after_commit_jobs(db) do
+      {:ok, %{info: info, metrics: metrics, jobs: jobs}}
+    end
+  end
+
+  @doc "Lavori AFTER COMMIT con identificatore, revisione di origine ed eventuale ultimo errore."
+  @spec after_commit_jobs(db()) :: {:ok, [map()]} | {:error, Error.t()}
+  def after_commit_jobs(db) do
+    with {:ok, jobs} <- read(db, {:jobs}) do
+      {:ok,
+       Enum.map(jobs, fn {id, origin, name, attempts, error, failed} ->
+         %{id: id, origin: origin, rule: name, attempts: attempts, error: error, failed: failed}
+       end)}
+    end
+  end
 
   @doc "Costruisce un'identità da passare come parametro."
   @spec object(String.t() | atom(), key()) :: identity()
@@ -288,6 +381,9 @@ defmodule EntiaDB do
           {:ok, pos_integer()} | {:error, Error.t()}
   defdelegate define_service(db, name, actions), to: EntiaDB.Service, as: :define
 
+  @doc "Con `persist: true` salva sorgente, dizionario e versione nel catalogo."
+  defdelegate define_service(db, name, actions, opts), to: EntiaDB.Service, as: :define
+
   @doc """
   Restituisce in una sola chiamata il dizionario completo di un servizio:
 
@@ -309,12 +405,24 @@ defmodule EntiaDB do
   def unsubscribe(%Subscription{cache: pid}) when is_pid(pid), do: EntiaDB.Cache.stop(pid)
   def unsubscribe(%Subscription{resource: resource}), do: Native.unsubscribe(resource)
 
-  @doc "Crea un indice secondario persistente. Con unique: true controlla anche i batch."
+  @doc "Crea un indice su un campo o una lista ordinata di campi. Con `unique: true` controlla anche i batch."
   def index(db, type, field, opts \\ []),
     do: command(db, {:index, type, field, Keyword.get(opts, :unique, false)})
 
   @doc "Cerca le identità indicizzate per valore."
   def lookup(db, type, field, value), do: read(db, {:lookup, type, field, value})
+
+  @doc """
+  Interrogazione indicizzata ordinata per chiave, estremi inclusi.
+  Accetta un campo o una lista ordinata e valori di pari arità.
+  Con `include_min: false` o `include_max: false` esclude un estremo.
+  """
+  def range(db, type, fields, lower, upper, opts \\ []) do
+    with {:ok, opts} <-
+           checked(fn -> Keyword.validate!(opts, include_min: true, include_max: true) end) do
+      read(db, {:range, type, fields, lower, upper, opts[:include_min], opts[:include_max]})
+    end
+  end
 
   @doc "Definisce un gruppo dinamico, per esempio type: :vehicle, where: {:lt, :condition, 30}."
   def group(db, name, opts) do
@@ -408,7 +516,7 @@ defmodule EntiaDB do
     end
   end
 
-  @doc "Legge lo stato alla revisione indicata, entro il limite dello storico in RAM."
+  @doc "Legge lo stato alla revisione indicata, entro la finestra dello storico disponibile."
   def at(db, target, revision), do: read(db, {:at, target, revision})
 
   @doc "Area circolare inclusiva. Per default vengono utilizzati i campi x e y."
@@ -474,6 +582,35 @@ defmodule EntiaDB do
 
   @doc "Dichiara i campi obbligatori e il tipo di ciascuno. I campi aggiuntivi restano liberi."
   def define_object(db, type, fields), do: command(db, {:schema, type, Map.new(fields)})
+
+  @doc "Restituisce la versione e i campi obbligatori dello schema di un tipo."
+  @spec schema(db(), atom() | String.t()) :: {:ok, map()} | {:error, Error.t()}
+  def schema(db, type) do
+    with {:ok, {version, fields}} <- read(db, {:schema, type}) do
+      {:ok, %{version: version, fields: fields}}
+    end
+  end
+
+  @doc """
+  Migra in un solo commit lo schema e tutti gli oggetti di un tipo.
+  La versione attesa vale 0 per un tipo senza schema. Applica `:drop` e
+  `:rename` ai campi originali e `:defaults` ai soli campi mancanti.
+  `:convert` elenca i campi da convertire al tipo dichiarato nel nuovo schema.
+  Restituisce `{:ok, nuova_versione, revisione}`.
+  """
+  @spec migrate_schema(db(), atom() | String.t(), non_neg_integer(), map() | keyword(), keyword()) ::
+          {:ok, pos_integer(), revision()} | {:error, Error.t()}
+  def migrate_schema(db, type, version, fields, opts \\ []) do
+    with {:ok, cmd} <-
+           checked(fn ->
+             opts = Keyword.validate!(opts, rename: [], defaults: [], drop: [], convert: [])
+
+             {:migrate, type, version, fields, opts[:rename], Map.new(opts[:defaults]),
+              opts[:drop], opts[:convert]}
+           end) do
+      command(db, cmd)
+    end
+  end
 
   @doc "Registra una reazione sincrona su una variazione del campo. Il piano riceve $self."
   def when_changed(db, name, opts) do

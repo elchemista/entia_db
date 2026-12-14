@@ -196,9 +196,12 @@ defmodule EntiaDB.FeaturesTest do
 
     test "il processo dei timer termina quando non ha più lavoro", %{db: db} do
       seed(db)
-      {:ok, :ok, _} = EntiaDB.ttl(db, f("F3"), 30)
+      # Installa il monitor prima della scadenza breve, anche se il primo
+      # commit durevole impiega più di 30 ms.
+      {:ok, :ok, _} = EntiaDB.ttl(db, f("F3"), 60_000)
       [{pid, _}] = Registry.lookup(EntiaDB.Processes, db)
       ref = Process.monitor(pid)
+      {:ok, :ok, _} = EntiaDB.ttl(db, f("F3"), 30)
       assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 2_000
       assert {:error, %Error{code: :not_found}} = EntiaDB.get(db, f("F3"))
       assert [] = Registry.lookup(EntiaDB.Processes, db)

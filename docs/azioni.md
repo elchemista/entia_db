@@ -196,11 +196,8 @@ revisione e tracciare separatamente la consegna a ciascuno. Un errore su
 una flotta non annulla il lavoro già confermato dalle altre.
 
 Le regole sincrone usano il budget e il rollback della transazione.
-Le reazioni `WHEN` successive al commit che devono sopravvivere al riavvio
-richiederanno una coda durevole dedicata, separata dall'anello di replay, con
-identificatore causale, deduplicazione, limite di profondità e numero massimo
-di azioni derivate. Verificare che due regole che si riattivano a vicenda
-si arrestino entro il limite.
+Le [regole `AFTER COMMIT`](reazioni.md#regole-asincrone) usano una coda
+durevole separata dallo storico di replay.
 
 **P2 · Tempo.** `AFTER`, `AT` ed `EVERY` registrano scadenze persistenti,
 identità dell'azione e versione. Verificare il recupero dopo riavvio,
@@ -330,10 +327,10 @@ Kinetic.
 | Rifiuti | `:unknown_command` senza corrispondenza o con testo in eccesso, `:ambiguous_command` per più azioni, `:invalid_slot` per un valore fuori tipo, `:missing_context` per il contesto mancante. |
 | Versioni | Ogni ridefinizione incrementa la versione. Una richiesta risolta con una versione precedente riceve `:stale_request`. |
 
-I servizi vivono nel livello Elixir, in una tabella ETS per istanza aperta,
-e scompaiono con `EntiaDB.close/1`. Il motore Rust vede solo piani preparati
-e parametri: le sei operazioni native restano invariate. La persistenza
-delle definizioni arriverà con il catalogo P1 e `DEFINE ACTION`. Lo stesso
-vale per il filtro del dizionario in base ai permessi dell'attore.
+I servizi usano una tabella ETS per istanza aperta. Per conservarli nel
+catalogo usare `EntiaDB.define_service(db, :atlas, actions, persist: true)`.
+Il motore salva definizione e versione. Alla riapertura e al ripristino
+Elixir ricrea i piani e il dizionario. Anche le ridefinizioni successive
+sono persistenti. La gestione dei permessi resta all'applicazione.
 
 [Torna al piano](../piano.md)

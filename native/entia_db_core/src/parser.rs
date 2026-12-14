@@ -221,6 +221,10 @@ pub fn parse_catalog(src: &str) -> Result<CatalogStmt> {
     p.expect_kw("DEFINE")?;
     p.expect_kw("RULE")?;
     let name = p.name("a rule name")?;
+    let mut after_commit = p.eat_kw("AFTER");
+    if after_commit {
+        p.expect_kw("COMMIT")?;
+    }
     p.expect_kw("ON")?;
     let trigger = if p.eat_kw("EVENT") {
         match p.next() {
@@ -278,6 +282,10 @@ pub fn parse_catalog(src: &str) -> Result<CatalogStmt> {
         None
     };
     let filter = if p.eat_kw("WHERE") { Some(p.expr()?) } else { None };
+    if !after_commit && p.eat_kw("AFTER") {
+        p.expect_kw("COMMIT")?;
+        after_commit = true;
+    }
     p.expect_kw("DO")?;
     let mut body = Vec::new();
     p.skip_semis();
@@ -292,6 +300,7 @@ pub fn parse_catalog(src: &str) -> Result<CatalogStmt> {
     p.skip_semis();
     p.expect_eof()?;
     Ok(CatalogStmt::DefineRule(Box::new(RuleDef {
+        after_commit,
         name,
         trigger,
         alias,

@@ -174,8 +174,9 @@ defmodule EntiaDB.Runtime do
   defp refresh(s) do
     if s.timer, do: Process.cancel_timer(s.timer)
 
+    # Solo il worker esegue il lavoro asincrono, un commit per risveglio.
     delay =
-      case EntiaDB.command(s.db, {:tick}) do
+      case EntiaDB.command(s.db, {:after_commit}) do
         {:ok, {:pending, delay}, _} -> delay
         {:error, %{code: :closed}} -> nil
         _ -> 1000

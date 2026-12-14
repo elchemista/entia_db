@@ -247,6 +247,7 @@ impl Database {
         expiry
             .into_iter()
             .chain(sample)
+            .chain(self.next_job().map(|(due, _)| due))
             .min()
             .map(|at| at.saturating_sub(t).max(0) as u64)
             .into_iter()

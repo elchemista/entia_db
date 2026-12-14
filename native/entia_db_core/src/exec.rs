@@ -14,14 +14,17 @@ use crate::subscription::Event;
 use crate::value::{check_value, limits, Fields, Group, Identity, Key, Record, Value};
 
 /// Parametro legato a un'esecuzione.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Param {
     Value(Value),
     Object(Identity),
-    Ref(Arc<ObjectSnapshot>),
     /// Record in sola lettura legato da una regola: `$event`, `$old`, `$new`,
     /// `$group`, `$jump`. Si leggono i campi con `$nome.campo`.
     Record(Arc<Fields>),
+    // Le risorse BEAM non sono binding persistibili. La variante esclusa
+    // resta per ultima per mantenere contigui gli indici postcard.
+    #[serde(skip)]
+    Ref(Arc<ObjectSnapshot>),
 }
 
 /// Regola eseguita in una transazione, riportata da `SIMULATE`.
@@ -84,6 +87,7 @@ pub struct Tx<'a, S: ReadState> {
     /// se assenti). Il commit ottimistico li confronta con lo stato corrente.
     reads: RefCell<BTreeMap<Identity, Option<u64>>>,
     pub fired: Vec<Fired>,
+    pub(crate) jobs: Vec<crate::db::catalog::Job>,
     pub writes: BTreeMap<Identity, Option<Record>>,
     /// Identità cancellate nella transazione. Se l'oggetto viene ricreato,
     /// il commit lo tratta come nuovo anche quando i dati coincidono.
@@ -106,6 +110,7 @@ impl<'a, S: ReadState> Tx<'a, S> {
             bindings: None,
             reads: RefCell::new(BTreeMap::new()),
             fired: Vec::new(),
+            jobs: Vec::new(),
             writes: BTreeMap::new(),
             deleted: BTreeSet::new(),
             events: Vec::new(),

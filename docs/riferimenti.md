@@ -34,9 +34,15 @@ operazioni con queste forme.
 | Database | Testo, AST o piano, con parametri in mappa o keyword list | `{:ok, risultato, revisione}` |
 | Database | `:info` | Identità persistente, istanza, revisione, `history_capacity`, `history_count`, `log_start`, oggetti e sottoscrizioni |
 | Database | `:instance` | Identità dell'istanza aperta, letta senza attendere il lock |
+| Database | `:metrics` | Contatori, tempi e percentili dell'istanza |
+| Percorso del backup | `:verify_backup` | Identità, revisione, numero di oggetti e commit, compressione |
+| Database | `:backup` con percorso e opzione di compressione | `{:ok, revisione}` dopo il salvataggio del file |
 | Piano preparato | `:info` | Parametri richiesti con il loro uso e modalità del piano |
 | `ObjectRef` | `:fetch`, `:fields`, `:info` | Campo, mappa della proiezione oppure identità, revisione, versione e proiezione |
 | Sottoscrizione | `:info` | ID e stato |
+
+Il ripristino usa `open({:restore, backup, destinazione}, opzioni)`. Restituisce
+la risorsa della nuova istanza dopo la verifica e la copia del backup.
 
 Gli errori arrivano come `{:error, {codice, fase, messaggio, posizione, percorso}}`.
 `EntiaDB` li trasforma in `%EntiaDB.Error{}`. `execute` e `subscribe` girano
@@ -172,7 +178,9 @@ per `:reference`. Un riferimento già consegnato resta leggibile dopo
 l'espulsione del commit. Se manca la versione necessaria per un nuovo
 replay, il motore richiede un altro snapshot.
 
-La [capacità dello storico](../README.md#quante-modifiche-conservare) limita
+Con `persistent_history: true` la finestra si conserva anche nel catalogo.
+Alla riapertura si recuperano solo le revisioni contigue fino all'ultima
+registrata. La [capacità dello storico](../README.md#size-the-history-ring) limita
 i commit dell'istanza. Le risorse conservate dai client e i messaggi già
 inviati alla BEAM hanno un ciclo di vita indipendente.
 

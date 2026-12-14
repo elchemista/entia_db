@@ -2,7 +2,7 @@
 
 **Implementato (R1)** · Una regola descrive in EAL «quando succede X, esegui
 Y». Il database propaga da solo riserve, trasferimenti e stati derivati,
-nella stessa transazione dell'azione che li provoca. Elixir non interviene.
+per impostazione predefinita nella stessa transazione dell'azione che li provoca. Elixir non interviene.
 Le regole non dipendono dal dominio: qui un ordine riserva la merce e una
 scorta sotto soglia segnala il riordino.
 
@@ -105,6 +105,32 @@ che l'ha attivata.
   EntiaDB.execute(db, ~s|SIMULATE CREATE order(1001) WITH sku = "SKU-1", quantity = 8|)
 ```
 
+## Regole asincrone
+
+```text
+DEFINE RULE audit ON item CHANGE stock
+  WHERE $new.stock < $old.stock
+  AFTER COMMIT DO
+    EMIT "reduced" WITH sku = $self.id, previous = $old.stock, current = $new.stock
+END
+```
+
+Il filtro viene valutato nella transazione di origine. Questa salva nel
+catalogo il sorgente e i parametri del lavoro, identificato dalla coppia
+`{revisione, progressivo}`. Il corpo usa i record del trigger salvati e
+legge gli oggetti per identità al momento dell'esecuzione. Una modifica o
+rimozione della regola non modifica i lavori già accodati. `SIMULATE`
+riporta le attivazioni senza accodarle.
+
+Il processo OTP riprende la coda alla riapertura. Ogni esecuzione riuscita
+conferma insieme effetti e rimozione del lavoro. Un errore del corpo
+lascia intatto il commit originale. Dopo 200 e 400 ms avvengono i due
+tentativi successivi. `EntiaDB.after_commit_jobs/1` mostra i lavori in
+attesa e quelli falliti definitivamente. Un errore di persistenza lascia
+il lavoro in coda. La cascata asincrona ha al massimo 8 livelli e un budget
+di 1.024 attivazioni per origine, ripartito fra i lavori figli. Le scritture
+che includono la coda richiedono la politica `:durable`.
+
 ## Limiti attuali e passi successivi
 
 - Le regole scattano sulle azioni EAL e sui gestori di messaggi. Non scattano
@@ -116,7 +142,5 @@ che l'ha attivata.
 - Solo testo: la forma AST strutturata di `DEFINE RULE` non esiste ancora.
 - **R2.** `START $self.battery RATE -2 PER SECOND MIN 0` e `STOP $self.battery` nel
   corpo delle regole, per collegare i campi temporali a ingressi e uscite.
-- **R3.** `AFTER COMMIT`: regole eseguite in un commit successivo, con coda
-  durevole, identificatore causale e deduplicazione, senza lease Elixir.
 
 [Torna al piano](../piano.md)

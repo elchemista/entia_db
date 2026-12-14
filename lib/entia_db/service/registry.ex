@@ -11,8 +11,11 @@ defmodule EntiaDB.Service.Registry do
   def start_link(_opts), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
 
   @doc "Registra il servizio e restituisce la nuova versione."
-  def put(instance, name, service),
-    do: GenServer.call(__MODULE__, {:put, instance, name, service})
+  def put(db, instance, service, persist),
+    do: GenServer.call(__MODULE__, {:put, db, instance, service, persist}, :infinity)
+
+  def load(instance, service),
+    do: GenServer.call(__MODULE__, {:load, instance, service}, :infinity)
 
   def fetch(instance, name) do
     case :ets.lookup(@table, {instance, name}) do
@@ -33,10 +36,43 @@ defmodule EntiaDB.Service.Registry do
   end
 
   @impl true
-  def handle_call({:put, instance, name, service}, _from, versions) do
-    version = Map.get(versions, {instance, name}, 0) + 1
-    :ets.insert(@table, {{instance, name}, %{service | version: version}})
-    {:reply, version, Map.put(versions, {instance, name}, version)}
+  def handle_call({:load, instance, service}, _from, versions) do
+    key = {instance, service.name}
+    :ets.insert(@table, {key, service})
+    {:reply, :ok, Map.put(versions, key, {service.version, true})}
+  end
+
+  def handle_call({:put, db, instance, service, persist}, _from, versions) do
+    key = {instance, service.name}
+    {old, saved} = Map.get(versions, key, {0, false})
+    version = old + 1
+    durable = saved or persist == true
+
+    result =
+      cond do
+        saved and persist == false ->
+          {:error,
+           %EntiaDB.Error{
+             code: :invalid_service,
+             phase: :service,
+             message: "service is already persistent"
+           }}
+
+        durable ->
+          EntiaDB.command(db, {:service, service.name, version, EntiaDB.Service.encode(service)})
+
+        true ->
+          :ok
+      end
+
+    case result do
+      {:error, _} = error ->
+        {:reply, error, versions}
+
+      _ ->
+        :ets.insert(@table, {key, %{service | version: version}})
+        {:reply, {:ok, version}, Map.put(versions, key, {version, durable})}
+    end
   end
 
   def handle_call({:drop, instance}, _from, versions) do

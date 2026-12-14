@@ -121,9 +121,10 @@ confine Rustler prima di costruire il motore completo.
 - [x] Mantenere sia gruppo → oggetti sia oggetto → gruppi. Rendere
   idempotenti ingresso e uscita. Eliminare tutte le appartenenze insieme
   all'oggetto. L'uscita da un gruppo lascia intatti gli altri.
-- [ ] Introdurre indici di uguaglianza dichiarati per tipo e campo scalare.
+- [x] Introdurre indici di uguaglianza dichiarati per tipo e campo scalare.
   Gestire creazione dell'indice sui dati esistenti, cambio di valore,
-  rimozione del campo e cancellazione dell'oggetto. *Non iniziato.*
+  rimozione del campo e cancellazione dell'oggetto. *Disponibili anche
+  indici composti e interrogazioni per intervallo con `range`.*
 - [ ] Confrontare risultati indicizzati e scansione di riferimento dopo
   sequenze casuali di commit, rollback e riaperture. Verificare che due
   gruppi contenenti la stessa identità restituiscano lo stesso stato.
@@ -235,22 +236,30 @@ Verificare anche che redb non conservi dati volatili.
 | Priorità | Funzionalità | Prova di accettazione |
 | --- | --- | --- |
 | P1 | Catalogo persistente, `DEFINE ACTION`, `EXECUTE` | Riaprire e richiamare un'azione per nome. Verificare visibilità per chiamante e invalidazione dei piani superati. |
-| P1 | [Dizionario di servizio per l'attore](docs/azioni.md#dizionari-di-servizio) | Restituire in una chiamata il dizionario completo per il contesto, inclusi gli esempi. Verificare che un comando Atlas e la corrispondente richiesta strutturata GIP selezionino la stessa azione. *Implementato nel livello Elixir e coperto da `test/service_test.exs`. I servizi non sono ancora persistenti né filtrati per permessi.* |
+| P1 | [Dizionario di servizio per l'attore](docs/azioni.md#dizionari-di-servizio) | Restituire in una chiamata il dizionario completo per il contesto, inclusi gli esempi. Verificare che un comando Atlas e la corrispondente richiesta strutturata GIP selezionino la stessa azione. *Implementato nel livello Elixir e coperto da `test/service_test.exs`. La persistenza si attiva con `persist: true`. Il filtro per permessi resta applicativo.* |
 | P1 | Relazioni tipizzate, indici diretti e inversi, selettore per relazione | Collegare una flotta al comandante, osservare l'arco entrante e verificare la pulizia alla cancellazione. |
 | P1 | Intersezioni e gruppi dinamici indicizzati per tipo e campi dei predicati | Una flotta entra sotto 30 punti salute ed esce quando torna a 30. Un cambio di carburante non rivaluta quel predicato. |
 | P1 | Aggregazioni incrementali per gruppo e chiave con `sum`, `count`, `min`, `max` e `avg` | Confrontare con il ricalcolo completo dopo ingressi, uscite, valori duplicati e rimozione dell'ultimo minimo. |
 | P1 | Mailbox persistenti, acquisizione con lease e token crescente | Riconsegnare un messaggio non confermato dopo un arresto. Rifiutare il vecchio titolare e rendere atomici conferma e aggiornamento di stato. |
-| P1 | `DEFINE OBJECT`, `SEND`, `ON MESSAGE` e reazioni `WHEN` | Verificare consegne indipendenti a un gruppo, rollback delle regole sincrone e arresto di una catena ciclica dopo il commit. *Regole sincrone in EAL implementate: [Regole EAL](docs/reazioni.md). Restano `AFTER COMMIT` e `START`/`STOP` temporali.* |
+| P1 | `DEFINE OBJECT`, `SEND`, `ON MESSAGE` e reazioni `WHEN` | Verificare consegne indipendenti a un gruppo, rollback delle regole sincrone e arresto di una catena ciclica dopo il commit. *Regole sincrone in EAL implementate: [Regole EAL](docs/reazioni.md). Disponibile anche `AFTER COMMIT` con coda persistente. Restano `START`/`STOP` temporali.* |
 | P2 | Campi temporali, TTL e messaggi programmati con `AFTER`, `AT`, `EVERY` | Con orologio simulato, produrre 1.240 risorse da 1.000 in 120 secondi al ritmo di 2 al secondo. Pianificare i passaggi di soglia e recuperare le scadenze dopo un riavvio. |
 | P2 | Estensione spaziale e selettore per regione | Verificare ingresso, movimento interno e uscita, compresi i punti sul confine. |
 | P2 | Server remoto | Riprodurre il contratto locale di snapshot, delta e recupero dopo disconnessione. |
 | P3 | Replica distribuita | Definire prima le garanzie di consistenza, poi verificare arresti, partizioni e riallineamento dei cursori. |
 
-Restano da prioritizzare namespace, indici univoci, letture storiche,
-gruppi virtuali basati su relazioni e viste materializzate generiche.
-Il replay resta limitato all'anello in memoria dell'istanza aperta.
+### Funzioni implementate dopo P0
 
-## 7. Verifiche prima del rilascio P0
+- [x] Storico persistente facoltativo e replay dopo riavvio, verificati
+  anche dopo interruzioni forzate in `native/entia_db_core/tests/durable.rs`.
+- [x] Migrazioni atomiche degli schemi con controllo della versione.
+- [x] Namespace con file e cataloghi indipendenti.
+- [x] Verifica dei backup in sola lettura e compressione gzip.
+- [x] Contatori di esecuzione, percentili dei commit e diagnostica delle code.
+
+Gli esempi sono nel [README](README.md) e le verifiche di integrazione in
+[PersistentFeaturesTest](test/persistent_features_test.exs).
+
+## 7. Verifiche## 7. Verifiche prima del rilascio P0
 
 - [x] Eseguire i test del core Rust, i test di integrazione ExUnit e le
   prove di riavvio su un database temporaneo. Automatizzare format e lint.

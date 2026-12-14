@@ -7,11 +7,13 @@
 //! |-----------|-------------------------------|--------------------------------|
 //! | `meta`    | `format`, `db_id`, `revision` | intero little-endian |
 //! | `objects` | `Identity` in postcard        | `Record` in postcard           |
+//! | `catalog` | `Slot` in postcard            | `Definition` in postcard       |
 //!
 //! Stato corrente e revisione sono scritti nella stessa transazione redb.
-//! L'anello di replay appartiene all'istanza in memoria.
+//! Il catalogo può includere la finestra persistente di replay.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
@@ -19,6 +21,9 @@ use crate::db::catalog::{Definition, Edits, Slot};
 use crate::error::{Error, Phase, Result};
 use crate::subscription::Change;
 use crate::value::{Identity, Record};
+
+mod backup;
+pub use backup::{verify_backup, BackupInfo};
 
 pub const FORMAT_VERSION: u64 = 2;
 
@@ -35,11 +40,23 @@ pub struct Loaded {
     pub objects: Vec<(Identity, Record)>,
 }
 
+/// Vista consistente da salvare anche dopo il rilascio del lock del motore.
+pub trait Backup: Send {
+    /// Crea un file nuovo e restituisce la revisione salvata.
+    fn write_to(self: Box<Self>, path: &Path) -> Result<u64> {
+        self.write_backup(path, false)
+    }
+    fn write_backup(self: Box<Self>, path: &Path, gzip: bool) -> Result<u64>;
+}
+
 pub trait Storage: Send + Sync {
     /// Carica lo stato confermato, inizializzando un database vuoto.
     fn load(&mut self) -> Result<Loaded>;
     /// Salva atomicamente la revisione e lo stato finale degli oggetti toccati.
     fn commit(&mut self, revision: u64, changes: &[Change]) -> Result<()>;
+    fn begin_backup(&self) -> Result<Box<dyn Backup>> {
+        Err(Error::storage("backend does not support backups"))
+    }
     fn catalog(&self) -> Result<Vec<(Slot, Definition)>> {
         Ok(Vec::new())
     }
@@ -53,7 +70,7 @@ pub trait Storage: Send + Sync {
 }
 
 pub struct RedbStorage {
-    db: Database,
+    db: Arc<Database>,
 }
 
 fn storage_err(e: impl std::fmt::Display) -> Error {
@@ -104,11 +121,15 @@ impl RedbStorage {
             }
         }
         let db = Database::create(path).map_err(storage_err)?;
-        Ok(RedbStorage { db })
+        Ok(RedbStorage { db: Arc::new(db) })
     }
 }
 
 impl Storage for RedbStorage {
+    fn begin_backup(&self) -> Result<Box<dyn Backup>> {
+        backup::begin(&self.db)
+    }
+
     fn load(&mut self) -> Result<Loaded> {
         let txn = self.db.begin_write().map_err(storage_err)?;
         let mut loaded = Loaded::default();

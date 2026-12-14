@@ -55,7 +55,7 @@ pub fn matches(v: &Value, op: &str, rhs: &Value) -> bool {
 #[derive(Default)]
 struct Index {
     unique: bool,
-    rows: BTreeMap<Scalar, BTreeSet<Identity>>,
+    rows: BTreeMap<Vec<Scalar>, BTreeSet<Identity>>,
 }
 
 struct Rule {
@@ -67,7 +67,7 @@ struct Rule {
 #[derive(Default)]
 pub(super) struct Views {
     pub types: HashMap<String, BTreeSet<Identity>>,
-    indexes: HashMap<String, BTreeMap<String, Index>>,
+    indexes: HashMap<String, BTreeMap<Vec<String>, Index>>,
     rules: HashMap<String, BTreeMap<String, Vec<Rule>>>,
     pub created: HashMap<Group, u64>,
     totals: HashMap<Group, Vec<Aggregate>>,
@@ -75,31 +75,64 @@ pub(super) struct Views {
 }
 
 impl Views {
-    pub fn index_set(&self, ty: &str, field: &str, value: &Value) -> Option<Option<&BTreeSet<Identity>>> {
-        Some(self.indexes.get(ty)?.get(field)?.rows.get(&Scalar(value.clone())))
+    pub fn index_count(&self) -> usize {
+        self.indexes.values().map(BTreeMap::len).sum()
+    }
+    pub fn index_key(fields: &[String], r: &Record) -> Option<Vec<Scalar>> {
+        fields.iter().map(|f| r.fields.get(f).cloned().map(Scalar)).collect()
     }
 
-    pub fn lookup(&self, ty: &str, field: &str, value: &Value) -> Option<Vec<Identity>> {
-        let index = self.indexes.get(ty)?.get(field)?;
-        Some(
-            index
-                .rows
-                .get(&Scalar(value.clone()))
-                .into_iter()
-                .flatten()
-                .cloned()
-                .collect(),
-        )
+    pub fn index_set(&self, ty: &str, field: &str, value: &Value) -> Option<Option<&BTreeSet<Identity>>> {
+        let index = self.indexes.get(ty)?.get([field.to_owned()].as_slice())?;
+        Some(index.rows.get([Scalar(value.clone())].as_slice()))
+    }
+
+    pub fn lookup(&self, ty: &str, fields: &[String], key: &[Scalar]) -> Option<Vec<Identity>> {
+        let index = self.indexes.get(ty)?.get(fields)?;
+        Some(index.rows.get(key).into_iter().flatten().cloned().collect())
+    }
+
+    pub fn range(
+        &self,
+        ty: &str,
+        fields: &[String],
+        lo: Vec<Scalar>,
+        hi: Vec<Scalar>,
+        inclusive: (bool, bool),
+    ) -> Result<Vec<Identity>> {
+        use std::ops::Bound::{Excluded, Included};
+        let index = self
+            .indexes
+            .get(ty)
+            .and_then(|i| i.get(fields))
+            .ok_or_else(|| fail("not_found", "index does not exist"))?;
+        if lo > hi
+            || lo
+                .iter()
+                .zip(&hi)
+                .any(|(a, b)| a.0.lang_cmp(&b.0).is_none() && a.0.type_name() != b.0.type_name())
+        {
+            return Err(fail("invalid_param", "range bounds must be ordered and comparable"));
+        }
+        if lo == hi && inclusive != (true, true) {
+            return Ok(Vec::new());
+        }
+        let start = if inclusive.0 { Included(lo) } else { Excluded(lo) };
+        let end = if inclusive.1 { Included(hi) } else { Excluded(hi) };
+        Ok(index
+            .rows
+            .range((start, end))
+            .flat_map(|(_, ids)| ids.iter().cloned())
+            .collect())
     }
 
     pub fn unique(&self, ty: &str, field: &str) -> bool {
         self.indexes
             .get(ty)
-            .and_then(|m| m.get(field))
-            .is_some_and(|i| i.unique)
+            .is_some_and(|m| m.iter().any(|(fs, i)| i.unique && fs.iter().any(|f| f == field)))
     }
-    pub fn indexed(&self, ty: &str, field: &str) -> bool {
-        self.indexes.get(ty).is_some_and(|m| m.contains_key(field))
+    pub fn indexed(&self, ty: &str, fields: &[String]) -> bool {
+        self.indexes.get(ty).is_some_and(|m| m.contains_key(fields))
     }
 
     pub fn check(&self, changes: &[Change]) -> Result<()> {
@@ -118,15 +151,17 @@ impl Views {
                 if !index.unique {
                     continue;
                 }
-                if let Some(v) = after.fields.get(field) {
-                    let k = Scalar(v.clone());
+                if let Some(k) = Self::index_key(field, after) {
                     if index
                         .rows
                         .get(&k)
                         .is_some_and(|ids| ids.iter().any(|i| !touched.contains(i)))
                         || !inserted.insert((&ch.identity.ty, field, k))
                     {
-                        return Err(fail("unique_conflict", format!("duplicate {}.{field}", ch.identity.ty)));
+                        return Err(fail(
+                            "unique_conflict",
+                            format!("duplicate {}.{}", ch.identity.ty, field.join(",")),
+                        ));
                     }
                 }
             }
@@ -135,10 +170,10 @@ impl Views {
     }
 
     pub fn between(&self, ty: &str, field: &str, lo: f64, hi: f64) -> Option<Vec<Identity>> {
-        let index = self.indexes.get(ty)?.get(field)?;
+        let index = self.indexes.get(ty)?.get([field.to_owned()].as_slice())?;
         let mut ids: Vec<_> = index
             .rows
-            .range(Scalar(Value::Float(lo))..=Scalar(Value::Float(hi)))
+            .range(vec![Scalar(Value::Float(lo))]..=vec![Scalar(Value::Float(hi))])
             .flat_map(|(_, matches)| matches.iter().cloned())
             .collect();
         ids.sort();
@@ -174,8 +209,7 @@ impl Views {
         }
         if let Some(indexes) = self.indexes.get_mut(id.ty.as_str()) {
             for (field, index) in indexes {
-                if let Some(v) = r.fields.get(field) {
-                    let k = Scalar(v.clone());
+                if let Some(k) = Self::index_key(field, r) {
                     if add {
                         index.rows.entry(k).or_default().insert(id.clone());
                     } else if let Some(ids) = index.rows.get_mut(&k) {
@@ -189,7 +223,45 @@ impl Views {
         }
     }
 
-    pub fn reduce(&mut self, entry: &mut LogEntry, groups: &mut HashMap<Group, BTreeSet<Identity>>) {
+    pub fn has_totals(&self) -> bool {
+        !self.totals.is_empty()
+    }
+
+    // Solo in caso di commit fallito: ripristina le statistiche dai dati
+    // confermati. Le righe visibili e le appartenenze non sono ancora cambiate.
+    pub fn rebuild_totals(&mut self, objects: &HashMap<Identity, Record>, groups: &HashMap<Group, BTreeSet<Identity>>) {
+        for (group, defs) in &mut self.totals {
+            for def in defs {
+                def.states.clear();
+                if def.by.is_none() {
+                    def.states.insert(None, Stats::default());
+                }
+                for id in groups.get(group).into_iter().flatten() {
+                    def.apply(&objects[id], true);
+                }
+            }
+        }
+    }
+
+    pub fn publish_totals(&mut self, changes: &[Change], groups: &mut HashMap<Group, BTreeSet<Identity>>) {
+        for ch in changes {
+            let id = &ch.identity;
+            if let Some(after) = &ch.after {
+                for key in &after.groups {
+                    groups.entry(key.clone()).or_default().insert(id.clone());
+                }
+                self.rows.insert(id.clone(), after.clone());
+            } else if let Some(old) = self.rows.remove(id) {
+                for key in &old.groups {
+                    if let Some(set) = groups.get_mut(key) {
+                        set.remove(id);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn reduce_changes(&mut self, entry: &mut LogEntry) {
         let mut touched = BTreeSet::new();
         for ch in &entry.changes {
             for (r, add) in [(ch.before.as_ref(), false), (ch.after.as_ref(), true)] {
@@ -227,16 +299,6 @@ impl Views {
             {
                 continue;
             }
-            let key = named(TOTAL, &def.name);
-            if let Some(r) = &after {
-                groups.entry(key).or_default().insert(id.clone());
-                self.rows.insert(id.clone(), r.clone());
-            } else {
-                if let Some(set) = groups.get_mut(&key) {
-                    set.remove(&id);
-                }
-                self.rows.remove(&id);
-            }
             entry.changes.push(Change {
                 identity: id,
                 before,
@@ -249,14 +311,17 @@ impl Views {
 impl Database {
     pub(super) fn install_view(&mut self, slot: Slot, def: Definition) {
         match (slot, def) {
-            (Slot::Index(ty, field), Definition::Index { unique }) => {
+            (Slot::Index(ty, field), def @ Definition::Index { .. }) => {
+                self.install_view(Slot::Composite(ty, vec![field]), def);
+            }
+            (Slot::Composite(ty, field), Definition::Index { unique }) => {
                 let mut index = Index {
                     unique,
                     ..Index::default()
                 };
                 for id in self.views.types.get(&ty).into_iter().flatten() {
-                    if let Some(v) = self.objects[id].fields.get(&field) {
-                        index.rows.entry(Scalar(v.clone())).or_default().insert(id.clone());
+                    if let Some(k) = Views::index_key(&field, &self.objects[id]) {
+                        index.rows.entry(k).or_default().insert(id.clone());
                     }
                 }
                 self.views.indexes.entry(ty).or_default().insert(field, index);
