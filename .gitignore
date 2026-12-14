@@ -16,3 +16,6 @@ target/
 # Database locali e dati temporanei dei test
 /data/
 /tmp/
+
+# Piano di sviluppo locale
+/piano.md

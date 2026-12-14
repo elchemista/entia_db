@@ -143,4 +143,4 @@ che includono la coda richiedono la politica `:durable`.
 - **R2.** `START $self.battery RATE -2 PER SECOND MIN 0` e `STOP $self.battery` nel
   corpo delle regole, per collegare i campi temporali a ingressi e uscite.
 
-[Torna al piano](../piano.md)
+[Torna al README](../README.md)

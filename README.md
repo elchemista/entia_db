@@ -1087,7 +1087,7 @@ Run these commands from the repository root.
 | [Elixir examples](test/features_test.exs) and [Rust tests](native/entia_db_core/tests/) | Executable examples and edge cases |
 
 Additional project notes are in Italian. See the [changelog](CHANGELOG.md),
-[development plan](piano.md), [EAL design](docs/azioni.md),
+[EAL design](docs/azioni.md),
 [service dictionaries](docs/azioni.md#dizionari-di-servizio),
 [rules](docs/reazioni.md), and
 [reference and delivery design](docs/riferimenti.md). The design documents

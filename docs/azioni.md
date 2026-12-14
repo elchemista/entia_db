@@ -333,4 +333,4 @@ Il motore salva definizione e versione. Alla riapertura e al ripristino
 Elixir ricrea i piani e il dizionario. Anche le ridefinizioni successive
 sono persistenti. La gestione dei permessi resta all'applicazione.
 
-[Torna al piano](../piano.md)
+[Torna al README](../README.md)

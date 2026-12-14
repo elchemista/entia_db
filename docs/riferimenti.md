@@ -193,4 +193,4 @@ All'uscita rimuovere la riga dalla sola vista interessata. Dopo
 `resync_required` marcare la vista come obsoleta e sostituirla solo quando
 il nuovo snapshot è completo. Le scritture passano sempre dal core Rust.
 
-[Torna al piano](../piano.md)
+[Torna al README](../README.md)
