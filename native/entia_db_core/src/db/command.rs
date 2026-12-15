@@ -201,6 +201,39 @@ fn write_op(t: &Term, db: &Database, appended: &mut BTreeSet<Identity>) -> Resul
 }
 
 impl Database {
+    /// Un `{:write, ops, atomic, leases}` per il group commit: operazioni,
+    /// RELAXED e lease. `None` per altri comandi e per le scritture con
+    /// `append`, la cui chiave dipende dalla revisione: seguono la via ordinaria.
+    pub fn decode_write(&self, cmd: &Term) -> Result<Option<(Vec<super::WriteOp>, bool, Grants)>> {
+        let Term::Tuple(items) = cmd else { return Ok(None) };
+        let Some((tag, args)) = items.split_first() else {
+            return Ok(None);
+        };
+        let (Some("write"), Some(Term::List(ops))) = (tag.as_name(), args.first()) else {
+            return Ok(None);
+        };
+        // Forme non valide seguono la via ordinaria, che le rifiuta.
+        if args.len() > 3
+            || args.get(1).is_some_and(|a| !matches!(a, Term::Bool(_)))
+            || ops
+                .iter()
+                .any(|t| matches!(t, Term::Tuple(p) if p.first().and_then(Term::as_name) == Some("append")))
+        {
+            return Ok(None);
+        }
+        let relaxed = matches!(args.get(1), Some(Term::Bool(false)));
+        let grants = match args.get(2) {
+            Some(t) => decode::grants(t)?,
+            None => Grants::default(),
+        };
+        let mut appended = BTreeSet::new();
+        let ops = ops
+            .iter()
+            .map(|t| write_op(t, self, &mut appended))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some((ops, relaxed, grants)))
+    }
+
     fn record_row(&self, id: Identity) -> Option<(Identity, u64, Arc<Fields>)> {
         let record = self.objects.get(&id)?;
         let fields = Arc::clone(&record.fields);

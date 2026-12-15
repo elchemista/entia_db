@@ -20,7 +20,7 @@ pub mod subscription;
 pub mod term;
 pub mod value;
 
-pub use db::{Basis, Database, Grants, Options, Outcome, Output, PendingFlush};
+pub use db::{Basis, Database, Grants, GroupFlush, Options, Outcome, Output, PendingFlush, Request, Staging};
 pub use error::{Error, Phase, Pos, Result};
 pub use exec::{Param, Params};
 pub use plan::{ParamUse, Plan};

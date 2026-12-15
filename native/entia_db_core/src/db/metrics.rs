@@ -11,10 +11,25 @@ pub struct Metrics {
     pub persistence_us: u64,
     pub commit_us: u64,
     pub max_commit_us: u64,
+    /// Tempo di pubblicazione delle revisioni (RAM, indici, notifiche).
+    pub publish_us: u64,
+    /// Lotti di group commit, revisioni pubblicate nei lotti e lotto più grande.
+    pub batches: u64,
+    pub batched: u64,
+    pub max_batch: u64,
     buckets: [u64; 32],
 }
 
 impl Metrics {
+    pub(super) fn record_batch(&mut self, size: usize) {
+        if size == 0 {
+            return;
+        }
+        self.batches += 1;
+        self.batched += size as u64;
+        self.max_batch = self.max_batch.max(size as u64);
+    }
+
     pub(super) fn record(&mut self, elapsed: Duration, changes: usize, notifications: usize) {
         let us = elapsed.as_micros() as u64;
         self.commits += 1;
@@ -47,7 +62,7 @@ impl Database {
     pub fn metrics(&self) -> &Metrics {
         &self.metrics
     }
-    pub fn diagnostics(&self) -> [(&'static str, u64); 9] {
+    pub fn diagnostics(&self) -> [(&'static str, u64); 10] {
         let failed = self.jobs.len() - self.ready_jobs.len();
         [
             ("pending_jobs", (self.jobs.len() - failed) as u64),
@@ -62,6 +77,11 @@ impl Database {
                 self.actors.queues.values().map(|q| q.len() as u64).sum(),
             ),
             ("groups", self.groups.len() as u64),
+            // Transazioni fisiche su disco: con il group commit meno dei commit.
+            (
+                "physical_writes",
+                self.persistence.writes.load(std::sync::atomic::Ordering::Relaxed),
+            ),
         ]
     }
 }

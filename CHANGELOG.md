@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **Group commit.** Concurrent commits share one redb transaction and one
+  fsync, written outside the database lock: reads and proposals no longer
+  wait for the disk. A batch is published, notified and acknowledged only
+  after it is on disk, and discarded whole if the write fails. Callers that
+  find a batch in progress return to the scheduler and receive the result as
+  a message, so batches are not capped by the dirty schedulers. Dependent
+  requests (same objects or groups, messages, schedules) wait for the next
+  batch. 64 durable writers: from 510 to about 7,800 commits per second.
+- **Delivery lanes and byte windows.** One lane per subscription, sent in
+  parallel; `max_pending_bytes` on `subscribe/3` and `open/2` (default
+  64 MiB with `max_pending`).
+- **Lease fast path.** `claim`, `release` and partition resets do not advance
+  timers and do not wait for a batch in flight.
+- **Metrics.** `physical_writes`, `batches`, `batched_commits`, `max_batch`,
+  `publish_us`, `commit_queue`, `delivery_backlog`, `delivery_bytes`,
+  `delivery_lanes`, `resyncs`.
+- **Tests and benchmarks.** `mix test --only crash` (kill -9 of a writing
+  BEAM, DURABLE, BUFFERED, MEMORY, mixed, STRONGEST and RELAXED) and
+  `bench/commit.exs`.
 - **Delivery outside the database lock.** Notifications are queued in
   revision order during the commit and sent afterwards without holding the
   database lock: a slow delivery no longer blocks the next commit.

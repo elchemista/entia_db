@@ -60,6 +60,10 @@ defmodule EntiaDB do
     * `:temporal_interval` — intervallo minimo in millisecondi fra due
       campionamenti in background dei campi temporali osservati (predefinito
       100). Le operazioni esplicite leggono sempre il valore all'istante esatto.
+    * `:max_pending` — finestra predefinita, in messaggi, delle sottoscrizioni
+      senza `:max_pending` proprio.
+    * `:max_pending_bytes` — finestra predefinita in byte (stima codificata)
+      delle sottoscrizioni con `:max_pending`; senza, 64 MiB.
 
   La riapertura ricarica lo storico persistente contiguo, se attivo.
   Una politica `:memory` invalida i cursori al riavvio. Per garantire la
@@ -480,6 +484,9 @@ defmodule EntiaDB do
     * `:on` — sottoinsieme di `[:enter, :change, :exit]` (solo strutturato);
     * :delivery — :delta (predefinito), :reference, :binary (ETF) o :materialized
     * :max_pending — finestra di messaggi inclusi gli snapshot, confermati con demand/2
+    * `:max_pending_bytes` — finestra in byte degli stessi messaggi (richiede
+      `:max_pending`, predefinita 64 MiB o quella di `open/2`, `:infinity` la
+      disattiva). Oltre una delle due finestre arriva `{:resync_required, id}`.
     * `:cache` — `:ets` oppure `{:ets, [compressed: true, batch_size: 256, async: false]}`
       mantiene la proiezione in ETS. Vedi `cache/3` ed `EntiaDB.Cache`.
     * `:since` — invia i delta successivi alla revisione indicata, poi

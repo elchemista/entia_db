@@ -232,6 +232,51 @@ pub enum Message {
     ResyncRequired,
 }
 
+fn value_bytes(v: &Value) -> u64 {
+    match v {
+        Value::Str(s) => 16 + s.len() as u64,
+        Value::Bytes(b) => 16 + b.len() as u64,
+        _ => 16,
+    }
+}
+
+fn fields_bytes(fields: &Fields) -> u64 {
+    fields.iter().map(|(k, v)| 8 + k.len() as u64 + value_bytes(v)).sum()
+}
+
+fn payload_bytes(p: &Payload) -> u64 {
+    match p {
+        Payload::Fields(f) => fields_bytes(f),
+        Payload::Binary(b) => b.len() as u64,
+        // Un riferimento condivide lo snapshot: costa solo la risorsa.
+        Payload::Ref(_) => 64,
+    }
+}
+
+impl Message {
+    /// Stima dei byte del messaggio codificato, per la finestra in byte
+    /// delle sottoscrizioni e la metrica delle code di consegna.
+    pub fn approx_bytes(&self) -> u64 {
+        const ROW: u64 = 48;
+        match self {
+            Message::Snapshot { rows, .. } => 32 + rows.iter().map(|(_, p)| ROW + payload_bytes(p)).sum::<u64>(),
+            Message::Delta { changes, .. } => {
+                32 + changes
+                    .iter()
+                    .map(|c| match c {
+                        RowChange::Enter { payload, .. } => ROW + payload_bytes(payload),
+                        RowChange::Change { payload, removed, .. } => {
+                            ROW + payload_bytes(payload) + removed.iter().map(|r| 8 + r.len() as u64).sum::<u64>()
+                        }
+                        RowChange::Exit { .. } | RowChange::Event(_) => ROW,
+                    })
+                    .sum::<u64>()
+            }
+            Message::ResyncRequired => 16,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Notification {
     pub subscription: u64,

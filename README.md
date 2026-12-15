@@ -1184,16 +1184,51 @@ is lost.
 | Executing actions and rules, read-only queries, `SIMULATE`, `VALIDATE` | Yes |
 | Computing deltas for many distinct views, projecting large snapshots | Yes, on a Rayon thread pool |
 | Identical subscriptions | Computed once per commit and shared |
-| Encoding and sending notifications | After the commit lock is released, in revision order |
-| Durable commit | No. One commit at a time per database |
+| Encoding and sending notifications | After the commit lock is released; in revision order per subscription, subscriptions in parallel |
+| Durable commit | Grouped: concurrent commits share one transaction and one fsync, written outside the lock |
 
 Measured on 18 cores with Elixir callers (best of five runs, noisy machine):
 EAL reads reach about 369,000 operations per second with 16 processes,
 compared with about 175,000 when every action ran under the exclusive lock.
-Write throughput is unchanged, because commits stay serialized. A commit
-watched by 2,000 identical `:binary` subscriptions on a 64 KiB field dropped
-from 5.3 s to 7 ms because the payload is compressed once. Separate database
-files are fully independent.
+A commit watched by 2,000 identical `:binary` subscriptions on a 64 KiB field
+dropped from 5.3 s to 7 ms because the payload is compressed once. Separate
+database files are fully independent.
+
+### Group commit
+
+Commits that arrive while another one is being written form the next batch.
+The leader stages the batch under the lock, in arrival order: each request
+gets its revision, passes every check (versions, unique keys across the
+batch, leases, schemas) and is written into one redb transaction. The lock is
+then released for the fsync, so reads and action proposals continue on the
+published state. Once the transaction is on disk the batch is published in
+revision order, notifications are queued and every caller gets its result.
+Nothing in a batch is visible, notified or acknowledged before it is on disk;
+if the write fails, the whole batch is discarded and its revisions are reused.
+
+There is no artificial delay: alone, a commit forms a batch of one. A caller
+that finds a batch in progress does not hold a scheduler while waiting: the
+native call returns at once and the result arrives as a message, so batches
+grow with the number of writers and are not limited by the dirty schedulers.
+A request that read or wrote an object already written by the batch, or that
+sends messages, acknowledges them or schedules work, waits for the next batch.
+Concurrent commits on the same object therefore still take one fsync each:
+give a hot object an owning actor, or a `BUFFERED` policy.
+
+`bench/commit.exs`, 18 cores, NVMe, `DURABLE` writes on distinct objects:
+
+| Writers | Before (ops/s, p99) | Group commit (ops/s, p99) | fsync per commit |
+| --- | --- | --- | --- |
+| 1 | 476, 6.7 ms | 504, 6.3 ms | 1 |
+| 4 | 478, 18.9 ms | 995, 12.7 ms | 0.5 |
+| 16 | 493, 243 ms | 2,961, 14.0 ms | 0.125 |
+| 64 | 510, 246 ms | 7,792, 16.3 ms | 0.031 |
+
+Point reads during 16 durable writers went from 56 per second with a 3 s
+maximum (they waited for the fsync) to about 1,040,000 per second, p99 1 µs,
+maximum 0.9 ms. `BUFFERED` writes are unchanged (about 105,000 per second
+with one writer). Sixteen writers on the same counter stay at about 500
+commits per second.
 
 ## Persistence and memory
 
@@ -1448,6 +1483,14 @@ after that measurement. `p50_commit_us`, `p95_commit_us` and `p99_commit_us`
 are approximate upper bounds from power-of-two histogram buckets, capped at
 `max_commit_us`.
 
+Group commit and delivery add `physical_writes` (transactions written to
+disk), `batches`, `batched_commits`, `max_batch`, `publish_us` (time spent
+making revisions visible), `commit_queue` (requests waiting for a batch),
+`delivery_backlog`, `delivery_bytes` and `delivery_lanes` (messages, estimated
+bytes and subscriptions waiting to be sent) and `resyncs` (subscriptions
+closed with `resync_required`). `physical_writes / commits` is the share of
+commits that paid an fsync.
+
 `DB.diagnostics(db)` combines `info`, `metrics` and `jobs`. It includes counts
 of indexes, groups, schemas, rules, leases, queued messages, buffered objects
 and pending or failed jobs. These are successive reads and can reflect
@@ -1489,6 +1532,14 @@ max_pending: n)` gives direct subscriptions without their own `max_pending` a
 window of `n` unconfirmed messages (`demand/2`); past it the subscription
 receives `{:resync_required, id}`. `max_pending: :infinity` opts a
 subscription out. Caches and watches set their own window.
+
+A window also has a size in bytes, estimated from the encoded message:
+`max_pending_bytes` on `subscribe/3` or as an `open/2` default, 64 MiB when
+not given. It applies only to subscriptions with `max_pending`, and a message
+always passes when nothing is unconfirmed. Each subscription has its own
+delivery lane: messages keep revision order within it, and different
+subscriptions are sent in parallel. A cache page is sent only after every
+delta already queued for that subscription.
 
 ### The runtime: timers, schedules and deliveries
 
@@ -1550,6 +1601,9 @@ Run these commands from the repository root.
 | --- | --- |
 | `mix test` | Run the Elixir API and Rustler integration tests. |
 | `MIX_ENV=test mix run bench/reads.exs` | Compare point reads, batches, JSON, ETF and ETS loading with in-memory synthetic data. |
+| `MIX_ENV=test mix run bench/commit.exs` | Measure concurrent durable and buffered writes, contention, reads during fsync and delivery (files under `tmp/`, not tmpfs). |
+| `mix test --only crash` | Kill a separate BEAM with `kill -9` while it writes and check durability and atomicity on reopen. |
+| `mix test --only load` | Deliver messages among 100,000 idle leases. |
 | `(cd native && cargo test --workspace)` | Exercise the Rust core, storage, and recovery. |
 | `mix check` | Check formatting, run Clippy, and run both test suites. |
 | `(cd native && cargo run --release -p entia_db_core --example memory)` | Measure live Rust allocations with 100,000 objects and a separate history workload. |

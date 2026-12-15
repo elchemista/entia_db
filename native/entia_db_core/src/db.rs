@@ -32,6 +32,7 @@ pub use ownership::{actor_identity, ACTOR};
 mod cache;
 pub use actors::{DueWork, Ready};
 pub use cache::{CacheCursor, CachePage};
+pub use persistence::GroupFlush;
 pub use persistence::PendingFlush;
 mod after_commit;
 mod metrics;
@@ -155,6 +156,39 @@ pub struct PendingCommit {
     jobs: Vec<catalog::Job>,
     events: Vec<Event>,
     output: PendingOutput,
+}
+
+/// Richiesta di commit per il group commit: un'azione già proposta sullo
+/// stato pubblicato oppure una scrittura in blocco.
+pub enum Request {
+    Action {
+        plan: Arc<Plan>,
+        pending: Box<PendingCommit>,
+        grants: Grants,
+        expected: Option<Basis>,
+    },
+    Write {
+        ops: Vec<WriteOp>,
+        relaxed: bool,
+        grants: Grants,
+    },
+}
+
+/// Esito della preparazione di una richiesta in un lotto.
+pub enum Staging {
+    /// Conclusa senza revisione da pubblicare, o fallita.
+    Done(Result<Outcome>),
+    /// Preparata: il suo esito è il n-esimo di `end_group`.
+    Staged(usize),
+    /// Dipende dal lotto in corso: va nel lotto successivo.
+    Deferred(Request),
+}
+
+impl PendingCommit {
+    /// Nessun effetto sul catalogo: messaggi, lavori e pianificazioni.
+    fn edits_free(&self) -> bool {
+        self.mail.is_empty() && self.jobs.is_empty() && self.schedules.is_empty() && self.cancels.is_empty()
+    }
 }
 
 /// Lease presentati da un comando: l'autorità del chiamante su oggetti o
@@ -292,6 +326,15 @@ pub struct Database {
     /// Azioni pianificate per chiave e coda (scadenza, -priorità, chiave).
     schedules: BTreeMap<String, Box<catalog::Scheduled>>,
     ready_schedules: BTreeSet<(i64, i64, String)>,
+    /// Group commit: revisioni preparate ma non ancora pubblicate, in ordine.
+    staged: Vec<persistence::Staged>,
+    /// Scritture del lotto in corso (oggetti e gruppi), per riconoscere una
+    /// richiesta dipendente che deve aspettare il lotto successivo.
+    staged_writes: std::collections::HashSet<Identity>,
+    staged_groups: std::collections::HashSet<Group>,
+    /// Revisioni preparate già riportate negli insiemi qui sopra: si
+    /// costruiscono solo quando una richiesta successiva va confrontata.
+    staged_indexed: usize,
     metrics: Metrics,
     /// Cresce a ogni modifica del catalogo (regole, indici, viste, schemi,
     /// politiche): una proposta calcolata con un catalogo diverso si riesegue.
@@ -358,6 +401,10 @@ impl Database {
             ready_jobs: BTreeSet::new(),
             schedules: BTreeMap::new(),
             ready_schedules: BTreeSet::new(),
+            staged: Vec::new(),
+            staged_writes: std::collections::HashSet::new(),
+            staged_groups: std::collections::HashSet::new(),
+            staged_indexed: 0,
             metrics: Metrics::default(),
             catalog_epoch: 0,
             by_type: HashMap::new(),
@@ -440,6 +487,11 @@ impl Database {
     /// Identità persistente del database.
     pub fn db_id(&self) -> u128 {
         self.db_id
+    }
+
+    /// Ultima revisione assegnata: pubblicata più quelle preparate nel lotto.
+    pub(super) fn base_revision(&self) -> u64 {
+        self.revision + self.staged.len() as u64
     }
 
     pub fn revision(&self) -> u64 {
@@ -729,6 +781,15 @@ impl Database {
     /// Con relaxed=true una sola revisione può essere persistita in parti.
     /// `grants` sono i lease presentati dal chiamante (oggetti o attori).
     pub fn write_with(&mut self, ops: &[WriteOp], relaxed: bool, grants: &Grants) -> Result<Outcome> {
+        match self.prepare_write(ops, relaxed, grants)? {
+            (Proposal::Done(outcome), _) => Ok(outcome),
+            (Proposal::Commit(pending), edits) => self.commit_pending(pending, grants, edits, relaxed),
+        }
+    }
+
+    /// Esegue le operazioni sullo stato pubblicato e propone il commit, con
+    /// le modifiche al catalogo di conferme e pianificazioni.
+    fn prepare_write(&mut self, ops: &[WriteOp], _relaxed: bool, grants: &Grants) -> Result<(Proposal, Edits)> {
         grants.authorize(&self.actors)?;
         let mut edits = Edits::new();
         for op in ops {
@@ -752,10 +813,8 @@ impl Database {
         tx.apply_batch(ops)?;
         self.react(&mut tx)?;
         let effects = Effects::take(tx);
-        match self.proposal(effects, Params::new(), Mode::Execute, grants, &edits)? {
-            Proposal::Done(outcome) => Ok(outcome),
-            Proposal::Commit(pending) => self.commit_pending(pending, grants, edits, relaxed),
-        }
+        let proposal = self.proposal(effects, Params::new(), Mode::Execute, grants, &edits)?;
+        Ok((proposal, edits))
     }
 
     /// Esito di una simulazione ancora valido: stesso catalogo e stesse
@@ -776,6 +835,96 @@ impl Database {
         } else {
             Err(fail("stale_simulation", "the state read by the simulation has changed"))
         }
+    }
+
+    /// Prepara una richiesta nel lotto aperto con `begin_group`. La prima del
+    /// lotto ha la semantica completa; le successive entrano solo se non
+    /// toccano catalogo, messaggi, lavori o pianificazioni e non leggono né
+    /// scrivono oggetti e gruppi già scritti dal lotto.
+    pub fn stage_request(&mut self, request: Request) -> Staging {
+        let first = self.staged.is_empty();
+        let before = self.staged.len();
+        let result = match request {
+            Request::Action {
+                plan,
+                pending,
+                grants,
+                expected,
+            } => {
+                if let Some(basis) = &expected {
+                    if let Err(e) = self.check_basis(basis) {
+                        return Staging::Done(Err(e));
+                    }
+                }
+                let pending = if self.is_current(&pending) {
+                    pending
+                } else {
+                    self.metrics.retries += 1;
+                    match self.propose_with(&plan, pending.params, &grants, &Edits::new()) {
+                        Ok(Proposal::Done(out)) => return Staging::Done(Ok(out)),
+                        Ok(Proposal::Commit(p)) => Box::new(p),
+                        Err(e) => return Staging::Done(Err(e)),
+                    }
+                };
+                if !first && !self.independent(&pending) {
+                    return Staging::Deferred(Request::Action {
+                        plan,
+                        pending,
+                        grants,
+                        expected,
+                    });
+                }
+                let relaxed = plan.action.relaxed;
+                self.commit_pending(*pending, &grants, Edits::new(), relaxed)
+            }
+            Request::Write { ops, relaxed, grants } => {
+                if !first
+                    && ops.iter().any(|op| {
+                        matches!(
+                            op,
+                            WriteOp::Send(..) | WriteOp::Ack(..) | WriteOp::Schedule(..) | WriteOp::CancelSchedule(_)
+                        )
+                    })
+                {
+                    return Staging::Deferred(Request::Write { ops, relaxed, grants });
+                }
+                match self.prepare_write(&ops, relaxed, &grants) {
+                    Err(e) => Err(e),
+                    Ok((Proposal::Done(out), _)) => Ok(out),
+                    Ok((Proposal::Commit(pending), edits)) => {
+                        if !first && !self.independent(&pending) {
+                            return Staging::Deferred(Request::Write { ops, relaxed, grants });
+                        }
+                        self.commit_pending(pending, &grants, edits, relaxed)
+                    }
+                }
+            }
+        };
+        match result {
+            Err(e) => Staging::Done(Err(e)),
+            Ok(out) if self.staged.len() == before => Staging::Done(Ok(out)),
+            Ok(_) => Staging::Staged(self.staged.len() - 1),
+        }
+    }
+
+    /// La proposta non dipende da ciò che il lotto ha già scritto.
+    fn independent(&mut self, pending: &PendingCommit) -> bool {
+        for staged in &self.staged[self.staged_indexed..] {
+            for ch in &staged.entry.changes {
+                self.staged_writes.insert(ch.identity.clone());
+                for r in ch.before.iter().chain(ch.after.iter()) {
+                    self.staged_groups.extend(r.groups.iter().cloned());
+                }
+            }
+        }
+        self.staged_indexed = self.staged.len();
+        pending.edits_free()
+            && pending.reads.iter().all(|(id, _)| !self.staged_writes.contains(id))
+            && pending
+                .changes
+                .iter()
+                .all(|c| !self.staged_writes.contains(&c.identity))
+            && pending.group_reads.iter().all(|(g, _)| !self.staged_groups.contains(g))
     }
 
     /// La proposta è stata calcolata sullo stato attuale?
@@ -845,7 +994,7 @@ impl Database {
         let has_mail = !mail.is_empty();
         if !changes.is_empty() {
             let rev = self
-                .revision
+                .base_revision()
                 .checked_add(1)
                 .ok_or_else(|| fail("overflow", "revision exhausted"))?;
             self.assign_groups(&mut changes, rev)?;
@@ -853,7 +1002,7 @@ impl Database {
         self.build_edits(&changes, &deleted, mail, &mut edits, grants)?;
         let committed = !edits.is_empty() || !changes.is_empty() || !events.is_empty();
         let new_rev = self
-            .revision
+            .base_revision()
             .checked_add(u64::from(committed))
             .ok_or_else(|| fail("overflow", "revision exhausted"))?;
         let output = self.resolve_output(output, &changes, new_rev, false)?;
@@ -867,8 +1016,14 @@ impl Database {
         }
         let result = self.commit_assigned(changes, events, edits, output, CommitKind::transaction(relaxed))?;
         self.persistence.wake |= has_mail;
-        for id in deleted {
-            self.actors.release(&id);
+        match self.staged.last_mut() {
+            // Nel lotto il lease cade solo quando la cancellazione è visibile.
+            Some(staged) if self.persistence.grouping() => staged.released.extend(deleted),
+            _ => {
+                for id in deleted {
+                    self.actors.release(&id);
+                }
+            }
         }
         Ok(result)
     }
@@ -1045,7 +1200,7 @@ impl Database {
         kind: CommitKind,
     ) -> Result<Outcome> {
         let new_rev = self
-            .revision
+            .base_revision()
             .checked_add(1)
             .ok_or_else(|| fail("overflow", "revision exhausted"))?;
         self.assign_groups(&mut changes, new_rev)?;
@@ -1071,9 +1226,32 @@ impl Database {
         output: Output,
         kind: CommitKind,
     ) -> Result<Outcome> {
+        let staged = self.stage(changes, events, edits, output, kind)?;
+        if self.persistence.grouping() {
+            self.staged.push(staged);
+            return Ok(Outcome {
+                output: Output::None,
+                revision: self.base_revision(),
+                committed: true,
+                notifications: Vec::new(),
+            });
+        }
+        Ok(self.publish(staged))
+    }
+
+    /// Verifiche, revisione e persistenza: nulla diventa visibile. In un lotto
+    /// la scrittura su disco si accumula e la revisione resta da pubblicare.
+    fn stage(
+        &mut self,
+        changes: Vec<Change>,
+        events: Vec<Event>,
+        edits: Edits,
+        output: Output,
+        kind: CommitKind,
+    ) -> Result<persistence::Staged> {
         let started = std::time::Instant::now();
         let new_rev = self
-            .revision
+            .base_revision()
             .checked_add(1)
             .ok_or_else(|| fail("overflow", "revision exhausted"))?;
         if !matches!(kind, CommitKind::Sample) {
@@ -1082,6 +1260,17 @@ impl Database {
                 self.behavior.check(&changes)?;
             }
             self.views.check(&changes)?;
+            // Nel lotto gli indici pubblicati non vedono ancora le revisioni
+            // preparate: chiavi univoche ripetute fra loro restano un conflitto.
+            if !self.staged.is_empty() {
+                let mut all: Vec<Change> = self
+                    .staged
+                    .iter()
+                    .flat_map(|s| s.entry.changes[..s.object_count].iter().cloned())
+                    .collect();
+                all.extend(changes.iter().cloned());
+                self.views.check(&all)?;
+            }
         }
         let object_count = changes.len();
         let mut entry = LogEntry {
@@ -1102,6 +1291,31 @@ impl Database {
             return Err(e);
         }
         self.metrics.persistence_us += io.elapsed().as_micros() as u64;
+        Ok(persistence::Staged {
+            entry,
+            object_count,
+            edits,
+            output,
+            derived,
+            started,
+            released: Vec::new(),
+        })
+    }
+
+    /// Rende visibile una revisione preparata: catalogo, oggetti, gruppi,
+    /// indici, aggregati, storico e notifiche.
+    fn publish(&mut self, staged: persistence::Staged) -> Outcome {
+        let persistence::Staged {
+            mut entry,
+            object_count,
+            edits,
+            output,
+            derived,
+            started,
+            released,
+        } = staged;
+        let new_rev = entry.revision;
+        let publish_started = std::time::Instant::now();
         if edits.keys().any(|slot| {
             !matches!(
                 slot,
@@ -1174,12 +1388,16 @@ impl Database {
             }
             self.history.push_back(entry);
         }
-        Ok(Outcome {
+        for id in released {
+            self.actors.release(&id);
+        }
+        self.metrics.publish_us += publish_started.elapsed().as_micros() as u64;
+        Outcome {
             output,
             revision: new_rev,
             committed: true,
             notifications,
-        })
+        }
     }
 
     fn check_params(&self, plan: &Plan, params: &Params, require_all: bool) -> Result<()> {

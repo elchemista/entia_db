@@ -88,9 +88,102 @@ pub(super) struct Persistence {
     /// Flush in background in corso e suoi esiti, condivisi con il thread
     /// che scrive fuori dal lock del motore.
     gate: Arc<Gate>,
+    /// Group commit in corso: le scritture immediate si accumulano qui.
+    group: Option<GroupWrite>,
+    /// Transazioni fisiche scritte su disco (fsync), anche fuori dal lock.
+    pub writes: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// Una revisione preparata in attesa di pubblicazione.
+pub(super) struct Staged {
+    pub entry: LogEntry,
+    pub object_count: usize,
+    pub edits: Edits,
+    pub output: Output,
+    pub derived: bool,
+    pub started: Instant,
+    /// Oggetti cancellati: i loro lease si rilasciano alla pubblicazione.
+    pub released: Vec<Identity>,
+}
+
+/// Scritture di un lotto, in una sola transazione redb, e lo stato della
+/// persistenza da ripristinare se la scrittura fallisce.
+#[derive(Default)]
+struct GroupWrite {
+    /// Almeno una scrittura immediata, anche della sola revisione.
+    dirty: bool,
+    revision: u64,
+    reserved: u64,
+    rows: BTreeMap<Identity, Option<Record>>,
+    edits: Edits,
+    restore: Option<Box<Snapshot>>,
+    /// Modifiche ai buffer fatte dal lotto, da annullare in ordine inverso se
+    /// la scrittura fallisce: costano quanto le modifiche, non quanto i buffer.
+    undo: Vec<Undo>,
+}
+
+enum Undo {
+    /// Riga buffered sostituita: il valore precedente, se c'era.
+    Pending(Identity, Option<Option<Record>>),
+    History(Slot, Option<Option<Definition>>),
+    /// Buffer svuotati da un commit durevole che li ha portati con sé.
+    Cleared(BTreeMap<Identity, Option<Record>>, Edits),
+}
+
+/// Valori scalari della persistenza all'inizio di un lotto.
+struct Snapshot {
+    replay_len: u64,
+    due: Option<Instant>,
+    written: u64,
+    reserved: u64,
+}
+
+/// Il lotto da scrivere fuori dal lock: una transazione e un fsync.
+pub struct GroupFlush {
+    storage: Option<Box<dyn Storage>>,
+    revision: u64,
+    reserved: u64,
+    changes: Vec<Change>,
+    edits: Edits,
+    gate: Arc<Gate>,
+    writes: Arc<std::sync::atomic::AtomicU64>,
+    done: bool,
+}
+
+impl GroupFlush {
+    /// Scrive il lotto. L'esito va riportato con `Database::end_group`.
+    pub fn write(mut self) -> Result<()> {
+        let storage = self.storage.as_mut().expect("detached storage");
+        let result = storage.commit_reserved(self.revision, self.reserved, &self.changes, &self.edits);
+        self.done = true;
+        match result {
+            Ok(()) => {
+                self.writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.gate.finish(Some(self.reserved), None);
+                Ok(())
+            }
+            Err(e) => {
+                // Il ripristino dello stato avviene in end_group(false).
+                self.gate.finish(None, None);
+                Err(e)
+            }
+        }
+    }
+}
+
+impl Drop for GroupFlush {
+    fn drop(&mut self) {
+        if !self.done {
+            self.gate.finish(None, None);
+        }
+    }
 }
 
 impl Persistence {
+    pub(super) fn grouping(&self) -> bool {
+        self.group.is_some()
+    }
+
     pub(super) fn written(revision: u64) -> Self {
         Persistence {
             written: revision,
@@ -492,11 +585,151 @@ impl Database {
     // La chiave `reserved` si riscrive solo per abbassarla: un valore uguale
     // o già superato dalla revisione resta valido così com'è su disco.
     fn write_at(&mut self, revision: u64, reserved: u64, changes: &[Change], edits: &Edits) -> Result<()> {
-        if reserved < self.reserved {
+        // In un lotto la scrittura si accumula: una transazione per tutte.
+        if let Some(group) = &mut self.persistence.group {
+            group.dirty = true;
+            group.revision = revision;
+            group.reserved = reserved;
+            for ch in changes {
+                group.rows.insert(ch.identity.clone(), ch.after.clone());
+            }
+            for (slot, def) in edits {
+                group.edits.insert(slot.clone(), def.clone());
+            }
+            return Ok(());
+        }
+        let result = if reserved < self.reserved {
             self.storage.commit_reserved(revision, reserved, changes, edits)
         } else {
             self.storage.commit_all(revision, changes, edits)
+        };
+        if result.is_ok() {
+            self.persistence
+                .writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        result
+    }
+
+    /// Apre un lotto di group commit: le scritture immediate si accumulano e
+    /// le revisioni restano da pubblicare fino a `end_group`.
+    pub fn begin_group(&mut self) {
+        self.reclaim();
+        let snapshot = Snapshot {
+            replay_len: self.persistence.replay_len,
+            due: self.persistence.due,
+            written: self.persistence.written,
+            reserved: self.reserved,
+        };
+        self.persistence.group = Some(GroupWrite {
+            restore: Some(Box::new(snapshot)),
+            ..Default::default()
+        });
+        self.staged_writes.clear();
+        self.staged_groups.clear();
+        self.staged_indexed = 0;
+    }
+
+    /// Chiude l'accumulo e restituisce la scrittura del lotto da eseguire
+    /// fuori dal lock (`None` se nulla va su disco). Senza un secondo
+    /// accesso allo storage la scrive subito.
+    pub fn take_group(&mut self) -> Result<Option<GroupFlush>> {
+        let Some(group) = self.persistence.group.as_mut() else {
+            return Ok(None);
+        };
+        if !group.dirty {
+            return Ok(None);
+        }
+        group.dirty = false;
+        let changes: Vec<Change> = std::mem::take(&mut group.rows)
+            .into_iter()
+            .map(|(identity, after)| Change {
+                identity,
+                before: None,
+                after,
+            })
+            .collect();
+        let edits = std::mem::take(&mut group.edits);
+        let (revision, reserved) = (group.revision, group.reserved);
+        self.settle();
+        let detached = self.storage.detach();
+        // Gli aggregati del replay persistente si aggiornano già nella
+        // preparazione: il lotto si scrive sotto il lock, senza finestra in
+        // cui un lettore li vedrebbe prima della pubblicazione.
+        let derived = self.staged.iter().any(|s| s.derived);
+        if detached.is_none() || derived || !self.persistence.gate.begin() {
+            self.storage.commit_reserved(revision, reserved, &changes, &edits)?;
+            self.persistence
+                .writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(None);
+        }
+        Ok(Some(GroupFlush {
+            storage: detached,
+            revision,
+            reserved,
+            changes,
+            edits,
+            gate: Arc::clone(&self.persistence.gate),
+            writes: Arc::clone(&self.persistence.writes),
+            done: false,
+        }))
+    }
+
+    /// Pubblica il lotto in ordine se la scrittura è riuscita; altrimenti lo
+    /// scarta e ripristina lo stato della persistenza: nessuna revisione del
+    /// lotto diventa visibile e nessuna notifica parte.
+    pub fn end_group(&mut self, written: bool) -> Vec<Outcome> {
+        let group = self.persistence.group.take();
+        let staged = std::mem::take(&mut self.staged);
+        self.staged_writes.clear();
+        self.staged_groups.clear();
+        self.staged_indexed = 0;
+        if !written {
+            if let Some(mut group) = group {
+                let p = &mut self.persistence;
+                while let Some(undo) = group.undo.pop() {
+                    match undo {
+                        Undo::Pending(id, Some(prev)) => {
+                            p.pending.insert(id, prev);
+                        }
+                        Undo::Pending(id, None) => {
+                            p.pending.remove(&id);
+                        }
+                        Undo::History(slot, Some(prev)) => {
+                            p.buffered_history.insert(slot, prev);
+                        }
+                        Undo::History(slot, None) => {
+                            p.buffered_history.remove(&slot);
+                        }
+                        // Ciò che resta sono righe più vecchie rimesse in coda
+                        // da un flush fallito: valgono solo dove manca il buffer.
+                        Undo::Cleared(pending, history) => {
+                            let reclaimed = std::mem::replace(&mut p.pending, pending);
+                            for (id, row) in reclaimed {
+                                p.pending.entry(id).or_insert(row);
+                            }
+                            let reclaimed = std::mem::replace(&mut p.buffered_history, history);
+                            for (slot, def) in reclaimed {
+                                p.buffered_history.entry(slot).or_insert(def);
+                            }
+                        }
+                    }
+                }
+                if let Some(snapshot) = group.restore {
+                    self.persistence.replay_len = snapshot.replay_len;
+                    self.persistence.due = snapshot.due;
+                    self.persistence.written = snapshot.written;
+                    self.reserved = snapshot.reserved;
+                }
+            }
+            if staged.iter().any(|s| s.derived) {
+                self.views.rebuild_totals(&self.objects, &self.groups);
+            }
+            return Vec::new();
+        }
+        self.metrics.record_batch(staged.len());
+        staged.into_iter().map(|s| self.publish(s)).collect()
     }
 
     fn buffer_empty(&self) -> bool {
@@ -665,8 +898,11 @@ impl Database {
         }
         let capacity = self.history_capacity();
 
+        // In un lotto solo la prima revisione può svuotare lo storico in
+        // anticipo: dopo, il buffer contiene righe non ancora pubblicate.
         if !immediate
             && logging
+            && self.staged.is_empty()
             && !self.persistence.buffered_history.is_empty()
             && self.persistence.buffered_history.len() as u64 >= capacity.saturating_mul(2)
         {
@@ -748,8 +984,11 @@ impl Database {
                 let mut all = self.persistence.buffered_history.clone();
                 all.extend(disk_edits.iter().map(|(k, v)| (k.clone(), v.clone())));
                 self.write_at(revision, reserved, &rows, &all)?;
-                self.persistence.pending.clear();
-                self.persistence.buffered_history.clear();
+                let pending = std::mem::take(&mut self.persistence.pending);
+                let history = std::mem::take(&mut self.persistence.buffered_history);
+                if let Some(group) = &mut self.persistence.group {
+                    group.undo.push(Undo::Cleared(pending, history));
+                }
                 self.persistence.due = None;
             }
             self.persistence.written = revision;
@@ -764,7 +1003,14 @@ impl Database {
                 self.reserved = ceiling;
             }
         }
-        self.persistence.buffered_history.extend(deferred);
+        if let Some(group) = &mut self.persistence.group {
+            for (slot, def) in deferred {
+                let prev = self.persistence.buffered_history.insert(slot.clone(), def);
+                group.undo.push(Undo::History(slot, prev));
+            }
+        } else {
+            self.persistence.buffered_history.extend(deferred);
+        }
         self.persistence.replay_len = replay_len;
         if let Some(ms) = batch.delay {
             let deadline = Instant::now() + Duration::from_millis(ms);
@@ -773,7 +1019,10 @@ impl Database {
                 self.persistence.due = Some(deadline);
             }
             for ch in batch.buffered.iter() {
-                self.persistence.pending.insert(ch.identity.clone(), ch.after.clone());
+                let prev = self.persistence.pending.insert(ch.identity.clone(), ch.after.clone());
+                if let Some(group) = &mut self.persistence.group {
+                    group.undo.push(Undo::Pending(ch.identity.clone(), prev));
+                }
             }
         }
         Ok(())

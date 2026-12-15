@@ -66,17 +66,18 @@ under the lock. The result is always equivalent to a serial execution. The
 write lock covers the durable commit and delivery accounting (`max_pending`
 windows, closing on overflow), kept in a separate `Mutex` so that `demand`
 does not wait for commits. Term encoding and sending happen after release,
-under a second delivery lock acquired before releasing the first. Messages
-stay in revision order, and the next commit proceeds while the previous one
-delivers. With 2,000 `:materialized` subscriptions on a 64 KB field, an
-`execute` takes about 46 ms for delivery, while a concurrent `info` responds
-in 24 µs median, with a maximum of 5 ms caused by the commit. The durable
-commit stays serialized under the lock: reads that do not wait for the
-commit would require MVCC views.
+in one lane per subscription: messages stay in revision order within a
+subscription, different subscriptions are sent in parallel, and the next
+commit proceeds while the previous one delivers. With 2,000 `:materialized`
+subscriptions on a 64 KB field, an `execute` takes about 46 ms for
+delivery, while a concurrent `info` responds in 24 µs median, with a maximum
+of 5 ms caused by the commit. Durable commits are grouped and their fsync
+happens outside the lock, so reads no longer wait for it (see Group commit
+in the README).
 
-Not yet present: `:binary` mode, delivery credits and per-observer memory
-limits, the ETS cache, and measurement of the native memory freed after the
-last reference.
+Not yet present at the time: `:binary` mode, delivery credits and
+per-observer memory limits, the ETS cache, and measurement of the native
+memory freed after the last reference.
 
 ## Two ways to refer to F6
 
