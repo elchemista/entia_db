@@ -87,7 +87,7 @@ impl Database {
 
     /// Reazioni registrate da Elixir e regole EAL, alternate fino a quando
     /// nessuna delle due scatta più.
-    pub(super) fn react(&self, tx: &mut Tx<'_, HashMap<Identity, Record>>) -> Result<()> {
+    pub(super) fn react(&self, tx: &mut Tx<'_, crate::exec::Committed<'_>>) -> Result<()> {
         let mut legacy = (BTreeSet::new(), limits::MAX_STATEMENTS);
         let mut run = super::rules::RuleRun::default();
         loop {
@@ -101,7 +101,7 @@ impl Database {
 
     fn react_legacy<'r>(
         &'r self,
-        tx: &mut Tx<'_, HashMap<Identity, Record>>,
+        tx: &mut Tx<'_, crate::exec::Committed<'_>>,
         (fired, budget): &mut (BTreeSet<(Identity, &'r String)>, usize),
     ) -> Result<bool> {
         if self.behavior.reactions.is_empty() {
@@ -220,7 +220,7 @@ impl Database {
                 }),
             );
         }
-        self.run_with(&plan, params, Some((&id, token)), edits)
+        self.run_with(&plan, params, &Grants::one(id, token), edits)
     }
 }
 

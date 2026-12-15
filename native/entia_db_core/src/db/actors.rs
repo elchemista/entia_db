@@ -2,11 +2,6 @@ use super::*;
 use catalog::Clock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-fn next_fence() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
 pub(super) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -16,6 +11,7 @@ pub(super) fn now() -> i64 {
 
 pub(super) struct Lease {
     pub token: String,
+    pub epoch: u64,
     pub deadline: Instant,
     pub inflight: Option<(i64, u64)>,
 }
@@ -26,6 +22,10 @@ pub(super) struct Actors {
     /// Istante dell'ultimo campionamento dei campi temporali.
     pub last_sample: i64,
     pub leases: HashMap<Identity, Lease>,
+    /// Epoca dell'ultimo lease concesso e limite già riservato su disco:
+    /// le epoche crescono anche attraverso le riaperture.
+    pub epoch: u64,
+    pub epoch_reserved: u64,
     pub queues: HashMap<Identity, BTreeMap<(i64, u64), Definition>>,
     pub clocks: HashMap<Identity, BTreeMap<String, Clock>>,
     expires: HashMap<Identity, i64>,
@@ -47,43 +47,61 @@ impl Actors {
         }
     }
 
-    pub fn claim(&mut self, id: Identity, ms: u64, renew: Option<&str>) -> Result<String> {
+    /// Il token porta l'epoca nei primi 16 caratteri esadecimali. Senza
+    /// epoche riservate restituisce `None`: il chiamante ne riserva altre.
+    pub fn claim(&mut self, id: Identity, ms: u64, renew: Option<&str>) -> Result<Option<String>> {
         if let Some(token) = renew {
             self.authorize(&id, token)?;
         } else {
             self.guard(&id, None)?;
+            if self.epoch >= self.epoch_reserved {
+                return Ok(None);
+            }
         }
+        let epoch = if renew.is_some() {
+            self.leases[&id].epoch
+        } else {
+            self.epoch + 1
+        };
         let token = renew
             .map(str::to_owned)
-            .unwrap_or_else(|| format!("{:016x}{:032x}", next_fence(), crate::store::random_u128()));
+            .unwrap_or_else(|| format!("{epoch:016x}{:032x}", crate::store::random_u128()));
         let deadline = Instant::now()
             .checked_add(Duration::from_millis(ms))
             .ok_or_else(|| fail("overflow", "lease duration"))?;
         if renew.is_some() {
             self.leases.get_mut(&id).unwrap().deadline = deadline;
-            return Ok(token);
+            return Ok(Some(token));
         }
+        self.epoch = epoch;
         self.leases.insert(
             id,
             Lease {
                 token: token.clone(),
+                epoch,
                 deadline,
                 inflight: None,
             },
         );
-        Ok(token)
+        Ok(Some(token))
     }
 
-    pub fn guard(&self, id: &Identity, lease: Option<(&Identity, &str)>) -> Result<()> {
-        if let Some((owner, token)) = lease {
-            if id == owner {
-                return self.authorize(id, token);
-            }
+    /// Con un token presentato lo verifica; senza, rifiuta un lease attivo.
+    pub fn guard(&self, id: &Identity, token: Option<&str>) -> Result<()> {
+        if let Some(token) = token {
+            return self.authorize(id, token);
         }
-        if self.leases.get(id).is_some_and(|l| l.deadline > Instant::now()) {
-            return Err(fail("lease_busy", format!("{id} has an active lease")));
+        if self.active(id) {
+            return Err(fail(
+                "lease_busy",
+                format!("{} has an active lease", super::ownership::describe(id)),
+            ));
         }
         Ok(())
+    }
+
+    pub fn active(&self, id: &Identity) -> bool {
+        self.leases.get(id).is_some_and(|l| l.deadline > Instant::now())
     }
 
     pub fn release(&mut self, id: &Identity) {

@@ -270,6 +270,12 @@ impl Database {
             if value.is_none() {
                 continue;
             }
+            // La mailbox di un attore ha la propria policy (`MAILBOX`).
+            if let Slot::Message(id, _) = slot {
+                if self.mailbox_policy(id).is_some() {
+                    continue;
+                }
+            }
             if let Slot::Temporal(id, _) | Slot::Expires(id) | Slot::Message(id, _) = slot {
                 let row = changes
                     .iter()
@@ -576,6 +582,43 @@ impl Database {
         Ok(Some(flush))
     }
 
+    /// Separa i messaggi delle mailbox buffered o memory dalle altre modifiche
+    /// del catalogo: restituisce le altre, i messaggi da rimandare al flush e
+    /// il ritardo più breve fra le loro mailbox.
+    fn split_mailbox<'e>(&self, edits: &'e Edits) -> (Cow<'e, Edits>, Edits, u64) {
+        let deferred = |slot: &Slot| match slot {
+            Slot::Message(id, _) => !matches!(self.mailbox_policy(id), None | Some(Policy::Durable)),
+            _ => false,
+        };
+        if self.views.actors.is_empty() || !edits.keys().any(deferred) {
+            return (Cow::Borrowed(edits), Edits::new(), 0);
+        }
+        let (mut kept, mut mail, mut delay) = (Edits::new(), Edits::new(), u64::MAX);
+        for (slot, def) in edits {
+            if !deferred(slot) {
+                kept.insert(slot.clone(), def.clone());
+                continue;
+            }
+            let Slot::Message(id, _) = slot else { unreachable!() };
+            if let Some(Policy::Buffered(ms)) = self.mailbox_policy(id) {
+                delay = delay.min(ms);
+                mail.insert(slot.clone(), def.clone());
+            }
+        }
+        (Cow::Owned(kept), mail, delay)
+    }
+
+    /// Salva il limite delle epoche dei lease nel catalogo, alla revisione già
+    /// scritta: nessuna revisione nuova, nessun dato in attesa coinvolto.
+    pub(super) fn reserve_epochs(&mut self, limit: u64) -> Result<()> {
+        self.settle();
+        let edits = Edits::from([(Slot::LeaseEpoch, Some(Definition::Version(limit)))]);
+        self.storage
+            .commit_reserved(self.persistence.written, self.reserved, &[], &edits)?;
+        self.actors.epoch_reserved = limit;
+        Ok(())
+    }
+
     /// Se un flush è dovuto (per il worker che lo esegue fuori dal lock).
     pub fn flush_due(&self) -> bool {
         self.persistence.delay() == Some(0) && !self.persistence.gate.busy()
@@ -591,9 +634,14 @@ impl Database {
         self.reclaim();
         let changes = &entry.changes[..object_count];
         self.validate_persistence(changes, edits)?;
+        // I messaggi per gli attori seguono la policy MAILBOX: con il commit
+        // (DURABLE), con il prossimo flush delle righe buffered (BUFFERED) o
+        // mai (MEMORY). In RAM sono comunque visibili subito.
+        let (edits, mail, mail_delay) = self.split_mailbox(edits);
+        let edits = edits.as_ref();
         let revision = entry.revision;
         let logging = self.persistent_history();
-        let batch = match &kind {
+        let mut batch = match &kind {
             CommitKind::Policies(rows) => Batch {
                 durable: Cow::Borrowed(rows),
                 volatile: rows.iter().any(|c| c.after.is_none()),
@@ -612,6 +660,9 @@ impl Database {
         let immediate = !batch.durable.is_empty()
             || !edits.is_empty()
             || (changes.is_empty() && (logging || revision > self.reserved));
+        if !immediate && !mail.is_empty() {
+            batch.delay = Some(batch.delay.map_or(mail_delay, |ms| ms.min(mail_delay)));
+        }
         let capacity = self.history_capacity();
 
         if !immediate
@@ -626,6 +677,11 @@ impl Database {
         // della parte su disco. Un errore non lascia metà operazione in RAM.
         let mut disk_edits = Cow::Borrowed(edits);
         let mut deferred = Edits::new();
+        if immediate {
+            disk_edits.to_mut().extend(mail);
+        } else {
+            deferred.extend(mail);
+        }
         let mut replay_len = self.persistence.replay_len;
         if logging {
             if batch.volatile {

@@ -73,7 +73,12 @@ impl Database {
             return Err(Error::storage("invalid job source"));
         };
         let rule = self.compile_rule(&def, &job.source)?;
-        self.run_with(&rule.body, job.bindings.clone(), None, Edits::from([(slot, None)]))
+        self.run_with(
+            &rule.body,
+            job.bindings.clone(),
+            &Grants::default(),
+            Edits::from([(slot, None)]),
+        )
     }
 
     pub(super) fn process_job(&mut self) -> Result<(Reply, Vec<Notification>)> {

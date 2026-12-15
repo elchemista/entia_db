@@ -32,6 +32,20 @@ and built-in access control are outside the current implementation.
 [Namespaces](#namespaces) · [Diagnostics](#performance-diagnostics) ·
 [Limits](#errors-and-limits) · [Development](#development)
 
+## Scope
+
+EntiaDB stores entities and makes Elixir actors persistent, observable and
+recoverable after a crash. The boundary:
+
+| EntiaDB | Your Elixir application |
+| --- | --- |
+| objects, groups, relations, indexes | behaviour and decisions |
+| ownership, leases, mailboxes, timers | simulations, algorithms, game or business rules |
+| atomic transactions, persistence, history | coordination between processes (OTP) |
+| ETS views, subscriptions, simple aggregates | computed views |
+
+EAL declares data and simple reactions. It is not meant to replace Elixir.
+
 ## Installation
 
 Use Elixir `~> 1.17` with a compatible Erlang/OTP installation, Rust 1.91 or later,
@@ -223,6 +237,8 @@ also work through `DB.execute/3`. Pass the arguments separately.
 | Send a delayed command | `SEND "check" TO $vehicle WITH priority = 1 AFTER 30 SECONDS` |
 | Return a calculation | `RETURN $vehicle.battery * 2 AS range` |
 | Delete an object | `DELETE vehicle("V6")` |
+| Visit the members of a group | `FOR EACH vehicle $v IN group company("A") DO SET $v.checked TO true END` |
+| Compute over a group | `RETURN SUM vehicle.battery IN group company("A") AS charge, COUNT IN group company("A") AS fleet` |
 
 ### Identity, version, and optimistic writes
 
@@ -864,6 +880,115 @@ and selects members at enqueue time. Each recipient processes its own command
 independently. `after:` and `every:` use milliseconds. `at:` accepts Unix time
 in milliseconds. The next interval starts when the previous command is
 acknowledged. `repeat: false` stops that series.
+
+### Actors that own their objects
+
+An actor instance owns every object of a keyed group. While a process holds
+the instance's lease, only that process can write those objects: no other
+command conflicts with its state, and no other writer slips in between.
+
+```elixir
+{:ok, _, _} =
+  DB.execute(db, """
+  DEFINE GROUP account BY owner_id FOR order, item
+  DEFINE ACTOR account OWNS GROUP account END
+  """)
+
+{:ok, lease} = DB.claim(db, {:actor, :account, 7})
+{:ok, _} = DB.write(lease, [{:put, DB.object(:order, 1), %{"owner_id" => 7}}])
+{:ok, {:actor, "account", 7}} = DB.owner(db, DB.object(:order, 1))
+{:error, %DB.Error{code: :lease_busy}} = DB.write(db, [{:patch, DB.object(:order, 1), %{"n" => 1}}])
+```
+
+- Every object of an owned type needs a valid owner key. Without one, the write
+  fails with `:owner_required`. Defining the actor fails the same way while
+  existing objects lack the key.
+- An instance without an active lease accepts ordinary optimistic writes.
+- Changing the key moves the object to another owner. When both instances
+  are leased, the write must present both leases: `DB.write([from, to], ops)`.
+  `DB.execute/3` also accepts a list of leases.
+- `lease.epoch` grows with every new lease of the database, including across
+  reopens. The token check runs on every commit, and reopening invalidates every
+  lease. An external side effect can compare epochs to discard a superseded
+  owner.
+
+Three ways to read inside a command, with `DB.write/3`:
+
+| Read | How | Checked at commit |
+| --- | --- | --- |
+| owned | objects of the instance you hold the lease of | no need: nobody else writes them |
+| observe | another owner's objects, a snapshot | no: they may change, the commit still succeeds |
+| consistent | another owner's object your decision depends on | yes: add `{:expect, object, version}` |
+
+### Groups as actors (holons)
+
+A group can be an actor that coordinates its members without owning them.
+Every member stays with its own owner and joins or leaves by changing its
+own field. The group owns only its own state and reads its members.
+
+```elixir
+{:ok, _, _} =
+  DB.execute(db, """
+  DEFINE GROUP empire BY player_id FOR fleet
+  DEFINE GROUP union BY union_id FOR fleet
+  DEFINE ACTOR empire OWNS GROUP empire MAILBOX BUFFERED 50 MS END
+  DEFINE ACTOR union STATE alliance MEMBERS GROUP union END
+  DEFINE AGGREGATE union_speed MIN speed OVER GROUP union(*)
+  DEFINE AGGREGATE union_damage SUM damage BY player_id OVER GROUP union(*)
+  """)
+
+{:ok, 3} = DB.aggregate_value(db, "union_speed", 77)      # the slowest member
+{:ok, %{1 => 60, 2 => 30}} = DB.aggregate_value(db, "union_damage", 77)
+{:ok, [_, _]} = DB.actor_members(db, {:actor, :union, 77})
+```
+
+A rule can then share a reward among the members, as game rules that you
+change in EAL:
+
+```text
+DEFINE RULE share_loot ON EVENT "won" DO
+  FOR EACH fleet $f IN group union($event.union) DO
+    SEND "loot" TO ACTOR empire($f.player_id)
+      WITH amount = $event.loot * $f.damage / SUM fleet.damage IN group union($event.union)
+  END
+END
+```
+
+### Actor mailboxes
+
+An actor instance `{:actor, name, key}` has its own mailbox. `MAILBOX` sets
+the persistence of its messages: `DURABLE` (default), `BUFFERED n MS`, or
+`MEMORY`. A buffered message reaches the disk in the same flush as the
+buffered rows of the commit that sent it, so a crash loses both or neither.
+
+```elixir
+{:ok, _, _} =
+  DB.execute(db, """
+  DEFINE TYPE trip PERSIST BUFFERED 50 MS
+  DEFINE ACTOR courier MAILBOX BUFFERED 50 MS END
+  """)
+
+# The departure and its arrival message: one commit.
+{:ok, _} =
+  DB.write(db, [
+    {:put, trip, %{"status" => "travelling"}},
+    {:send, {:actor, :courier, 1}, :arrive, %{trip: 1}, after: 5_000}
+  ])
+
+{:ok, lease} = DB.claim(db, {:actor, :courier, 1})
+
+receive do
+  {:entia_db, %DB.Message{name: "arrive"} = message} ->
+    # The effects and the acknowledgement: one commit.
+    {:ok, _} = DB.write(lease, [{:patch, trip, %{"status" => "arrived"}}, {:ack, message}])
+end
+```
+
+`{:ack, message}` removes the message in the same commit as the other
+operations and presents the message's lease. A message that is redelivered
+after a crash and already acknowledged no longer exists: the write fails with
+`:not_found`, so the effect never applies twice. `DB.send/5` to an actor uses
+the same path.
 
 ## Time-dependent fields and expiration
 

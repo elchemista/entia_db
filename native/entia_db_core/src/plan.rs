@@ -40,6 +40,8 @@ pub fn validate(mut action: Action, instance: u64) -> Result<Plan> {
     }
     let mut v = Validator {
         params: BTreeMap::new(),
+        locals: Vec::new(),
+        count: 0,
     };
     let mut results = 0;
     let mut emits = 0;
@@ -76,6 +78,10 @@ pub fn validate(mut action: Action, instance: u64) -> Result<Plan> {
 
 struct Validator {
     params: BTreeMap<String, ParamUse>,
+    /// Variabili di `FOR EACH` visibili: non sono parametri dell'azione.
+    locals: Vec<String>,
+    /// Istruzioni annidate contate contro il limite dell'azione.
+    count: usize,
 }
 
 fn unique_names<'a>(names: impl Iterator<Item = &'a String>, what: &str) -> Result<()> {
@@ -96,6 +102,17 @@ fn unique_names<'a>(names: impl Iterator<Item = &'a String>, what: &str) -> Resu
 impl Validator {
     fn param(&mut self, name: &str, usage: ParamUse) -> Result<()> {
         check_name_len(name, "parameter name")?;
+        if self.locals.iter().any(|l| l == name) {
+            return if usage == ParamUse::Object {
+                Ok(())
+            } else {
+                Err(Error::new(
+                    "invalid_param",
+                    Phase::Validate,
+                    format!("`${name}` is an object: read a field with `${name}.field`"),
+                ))
+            };
+        }
         match self.params.get(name) {
             Some(prev) if *prev != usage => Err(Error::new(
                 "invalid_param",
@@ -160,6 +177,38 @@ impl Validator {
                 check_name_len(name, "message name")?;
                 self.assigns(fields, "message field")
             }
+            StmtKind::ForEach { ty, var, group, body } => {
+                if let Some(ty) = ty {
+                    check_name_len(ty, "type name")?;
+                }
+                check_name_len(var, "variable name")?;
+                if var == "self" || self.locals.contains(var) {
+                    return Err(Error::new(
+                        "invalid_param",
+                        Phase::Validate,
+                        format!("`${var}` is already bound"),
+                    ));
+                }
+                self.group(group)?;
+                self.locals.push(var.clone());
+                for stmt in body.iter_mut() {
+                    self.count += 1;
+                    if self.count > limits::MAX_STATEMENTS {
+                        return Err(Error::new("limit_exceeded", Phase::Validate, "too many statements"));
+                    }
+                    if stmt.kind.produces_result() {
+                        return Err(stmt.loc.attach(Error::new(
+                            "invalid_ast",
+                            Phase::Validate,
+                            "GET and RETURN cannot appear inside FOR EACH",
+                        )));
+                    }
+                    let loc = stmt.loc.clone();
+                    self.stmt(&mut stmt.kind).map_err(|e| loc.attach(e))?;
+                }
+                self.locals.pop();
+                Ok(())
+            }
             StmtKind::Emit { name, fields } => {
                 check_name_len(name, "event name")?;
                 self.assigns(fields, "event field")
@@ -209,7 +258,11 @@ impl Validator {
         match target {
             Target::Param(p) => self.param(p, ParamUse::Object),
             Target::Literal { ty, id } => {
-                check_name_len(ty, "type name")?;
+                // `ACTOR nome(chiave)` arriva con il prefisso interno degli attori.
+                match ty.strip_prefix(crate::db::ACTOR) {
+                    Some(actor) => check_name_len(actor, "actor name")?,
+                    None => check_name_len(ty, "type name")?,
+                }
                 self.expr(id)
             }
         }
@@ -243,6 +296,12 @@ impl Validator {
             Expr::InGroup(t, g) => {
                 self.target(t)?;
                 self.group(g)
+            }
+            Expr::Reduce { ty, field, group, .. } => {
+                for name in ty.iter().chain(field) {
+                    check_name_len(name, "name")?;
+                }
+                self.group(group)
             }
         }
     }

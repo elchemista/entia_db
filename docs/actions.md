@@ -120,6 +120,8 @@ can share one call to `EntiaDB.execute/2`. Each target can occur once.
 DEFINE TYPE <type> PERSIST <policy> [FORCE]
 DEFINE GROUP <family> PERSIST <policy> [AT LEAST | OVERRIDE] [FORCE]
 DEFINE GROUP <family> BY <field> FOR <type>, … [PERSIST <policy> [AT LEAST | OVERRIDE] [FORCE]]
+DEFINE ACTOR <name> [OWNS GROUP <keyed family>] [STATE <type>, …] [MEMBERS GROUP <keyed family>] [MAILBOX <policy>] END
+DEFINE AGGREGATE <name> COUNT | SUM | MIN | MAX | AVG [<field>] [BY <field>] OVER GROUP <family>(<key> | *)
 <policy> = DURABLE | BUFFERED <positive integer> MS | MEMORY
 ```
 
@@ -135,6 +137,27 @@ on that family fail with `keyed_group` for those types. A repeated identical
 declaration does nothing. A different field or type list redefines the
 group: existing objects move, join or leave in the same commit. Policy
 declarations in the same call apply first.
+
+`DEFINE ACTOR <name> OWNS GROUP <family> END` makes the instance
+`<name>(<key>)` the owner of every object in `<family>(<key>)`. The family
+must be a keyed group, owned by one actor only. Owned objects need a valid
+key (`owner_required`). While an instance is leased (`{:actor, name, key}`),
+writes to its objects must present the lease. Moving an object between two
+leased owners needs both leases. `MAILBOX` sets the persistence of the
+messages sent to `{:actor, name, key}` (default `DURABLE`). A buffered
+message is written in the same flush as the buffered rows of its commit. A
+`MEMORY` message never reaches the disk.
+
+`STATE <type>` makes `<type>(<key>)` the actor's own state: only the holder
+of the lease on `<name>(<key>)` writes it. `MEMBERS GROUP <family>` names
+the actor's parts, `<family>(<key>)`: the actor reads them but does not own
+them. Each part joins or leaves by changing its own field, with its own
+owner's lease. A group is an actor that does not take its members (a holon).
+
+`DEFINE AGGREGATE … OVER GROUP <family>(*)` keeps one aggregate for every
+group of the family, updated in the commit that changes a member. Each row
+carries `group` (the group key), `value` and, with `BY`, `key`. A fixed group
+(`OVER GROUP sector(12)`) is the same as `DB.aggregate/3`.
 
 `ATOMIC [STRONGEST | RELAXED] … END` selects persistence for one command.
 The default `STRONGEST` saves all persistent changes with the strongest
@@ -153,13 +176,31 @@ accepts `{:atomic, statements}`, `{:atomic, :strongest, statements}` and
 | Membership | `JOIN $ship TO group sector(12)` · `LEAVE $ship FROM group sector(12)` · `MOVE $ship FROM group sector($from) TO group sector($to)` |
 | Control | `REQUIRE expression` · `EMIT "name" WITH field = expression` |
 | Result | `RETURN $ship.fuel` · `RETURN $ship.fuel, $ship.id, $cost * 2 AS double` · `RETURN REF $ship FIELDS fuel` |
+| Iteration | `FOR EACH fleet $f IN group union($u) DO SET $f.status TO "regrouped" END` |
+| Message | `SEND "loot" TO ACTOR empire($f.player_id) WITH amount = 10 AFTER 5 SECONDS` |
 
 An object is given by a parameter (`$ship`, holding an identity or an
 `ObjectRef`) or by a literal identity `type(id)`. The ID is an integer or a
 string. `$ship.id` returns the ID and is reserved: `id` cannot be a field.
 Expressions accept literals (`null`, `true`, `false`, 64-bit integers, floats,
 strings), parameters, fields, `+ - * /`, comparisons `= != < <= > >=`, `AND`,
-`OR`, `NOT`, `$x IS type`, `EXISTS type(id)`, and `$x IN group name(key)`.
+`OR`, `NOT`, `$x IS type`, `EXISTS type(id)`, `$x IN group name(key)`, and
+reductions over the members of a group: `COUNT [type] IN group g(k)`,
+`SUM [type.]field IN group g(k)`, and likewise `MIN`, `MAX`, `AVG`.
+`COUNT` and `SUM` of an empty group are 0, the others `null`.
+
+`FOR EACH [type] $x IN group g(k) DO … END` runs its statements for every
+member, in identity order, inside the same transaction. `$x` is an object;
+`GET` and `RETURN` are not allowed inside. Members are the committed ones
+plus the action's own writes, with keyed and dynamic groups already
+recomputed (also for `IN group`). The membership read is validated like the
+objects read: if a member joins or leaves before the commit, the action runs
+again on the current state. One action visits at most 4,096 members in all.
+`ACTOR name(key)` is a recipient for `SEND`.
+
+EAL describes data and simple reactions. Behaviour, simulations and
+algorithms belong in the application (Elixir): iteration and reductions are
+for small, bounded operations.
 Integer division truncates. An ordering comparison between different types
 produces `type_error`.
 

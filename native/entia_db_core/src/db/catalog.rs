@@ -28,6 +28,10 @@ pub enum Slot {
     GroupPolicy(String),
     /// Gruppo a chiave: `DEFINE GROUP nome BY campo FOR tipi`.
     Keyed(String),
+    /// `DEFINE ACTOR nome [OWNS GROUP famiglia] [MAILBOX policy] END`.
+    Actor(String),
+    /// Limite delle epoche dei lease già riservate: crescono tra le riaperture.
+    LeaseEpoch,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,6 +81,21 @@ pub enum Definition {
         field: String,
         types: Vec<String>,
     },
+    /// `family`: il gruppo a chiave posseduto; `mailbox`: la policy dei
+    /// messaggi per le istanze `{:actor, nome, chiave}`.
+    /// Un aggregato per ogni gruppo `family(chiave)`: `OVER GROUP family(*)`.
+    FamilyAggregate {
+        family: String,
+        op: String,
+        field: Option<String>,
+        by: Option<String>,
+    },
+    Actor {
+        family: Option<String>,
+        state: Vec<String>,
+        members: Option<String>,
+        mailbox: Policy,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,7 +139,7 @@ impl Policy {
         }
     }
 
-    fn valid(self) -> bool {
+    pub(crate) fn valid(self) -> bool {
         !matches!(self, Self::Buffered(ms) if ms == 0 || ms > u32::MAX as u64)
     }
 }
@@ -137,7 +156,10 @@ impl Definition {
             (slot, self),
             (Slot::Index(..) | Slot::Composite(..), Self::Index { .. })
                 | (Slot::Dynamic(_), Self::Dynamic { .. })
-                | (Slot::Aggregate(_), Self::Aggregate { .. })
+                | (
+                    Slot::Aggregate(_),
+                    Self::Aggregate { .. } | Self::FamilyAggregate { .. }
+                )
                 | (Slot::Message(..), Self::Message { .. })
                 | (Slot::Temporal(..), Self::Temporal(_))
                 | (Slot::Expires(_), Self::Expires(_))
@@ -153,8 +175,10 @@ impl Definition {
                 | (Slot::Service(_), Self::Service(..))
                 | (Slot::Job(..), Self::Job(_))
                 | (Slot::Keyed(_), Self::Keyed { .. })
+                | (Slot::Actor(_), Self::Actor { .. })
+                | (Slot::LeaseEpoch, Self::Version(_))
         ) && !matches!(self, Self::Temporal(clock) if clock.step<=0)
-            && !matches!(self, Self::Policy(p) | Self::GroupPolicy(p, _) if !p.valid())
+            && !matches!(self, Self::Policy(p) | Self::GroupPolicy(p, _) | Self::Actor { mailbox: p, .. } if !p.valid())
         {
             Ok(())
         } else {

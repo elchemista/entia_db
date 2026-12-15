@@ -151,6 +151,14 @@ pub enum StmtKind {
         target: Target,
         fields: Option<Vec<String>>,
     },
+    /// `FOR EACH [tipo] $x IN group g(k) DO … END`: le istruzioni per ogni
+    /// membro del gruppo, in ordine di identità.
+    ForEach {
+        ty: Option<String>,
+        var: String,
+        group: GroupRef,
+        body: Vec<Stmt>,
+    },
 }
 
 impl StmtKind {
@@ -227,6 +235,14 @@ pub enum Expr {
     Is(Target, String),
     Exists(Target),
     InGroup(Target, Box<GroupRef>),
+    /// `SUM [tipo.]campo IN group g(k)`, `COUNT [tipo] IN group g(k)`, `MIN`,
+    /// `MAX`, `AVG`: calcolato sui membri del gruppo.
+    Reduce {
+        op: String,
+        ty: Option<String>,
+        field: Option<String>,
+        group: Box<GroupRef>,
+    },
 }
 
 // ---- Regole -----------------------------------------------------------------
@@ -304,8 +320,45 @@ pub enum CatalogStmt {
     /// `DEFINE GROUP … BY campo FOR tipi`, in un solo blocco.
     Declarations {
         groups: Vec<KeyedDecl>,
+        actors: Vec<ActorDecl>,
+        aggregates: Vec<AggregateDecl>,
         policies: Vec<PolicyDecl>,
     },
+}
+
+/// `DEFINE ACTOR nome [OWNS GROUP f] [STATE tipi] [MEMBERS GROUP f] [MAILBOX policy] END`: l'istanza
+/// `nome(chiave)` possiede gli oggetti del gruppo a chiave `famiglia(chiave)`
+/// e riceve messaggi salvati con la policy della mailbox (predefinita
+/// `DURABLE`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActorDecl {
+    pub name: String,
+    pub family: Option<String>,
+    /// `STATE tipo, …`: l'oggetto `tipo(chiave)` è lo stato dell'istanza
+    /// `nome(chiave)`, che sola lo scrive.
+    pub state: Vec<String>,
+    /// `MEMBERS GROUP famiglia`: le parti dell'istanza, `famiglia(chiave)`.
+    /// L'attore le legge; ogni parte decide da sé se entrare o uscire.
+    pub members: Option<String>,
+    pub mailbox: crate::db::catalog::Policy,
+}
+
+/// `DEFINE AGGREGATE nome OP [campo] [BY campo] OVER GROUP g(chiave) | g(*)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AggregateDecl {
+    pub name: String,
+    pub over: AggregateOver,
+    /// `count`, `sum`, `min`, `max`, `avg`.
+    pub op: String,
+    pub field: Option<String>,
+    pub by: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AggregateOver {
+    Group(crate::value::Group),
+    /// Ogni gruppo della famiglia: una riga per chiave.
+    Family(String),
 }
 
 /// Gruppo a chiave: ogni oggetto dei tipi elencati appartiene a

@@ -76,7 +76,7 @@ defmodule EntiaDB.Runtime do
   def handle_call({:claim, obj, pid, ms}, _, s) do
     case EntiaDB.command(s.db, {:claim, obj, ms, nil}) do
       {:ok, token, _} ->
-        lease = %Lease{db: s.db, object: obj, token: token}
+        lease = Lease.new(s.db, obj, token)
 
         owner = %{
           lease: lease,

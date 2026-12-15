@@ -158,8 +158,18 @@ fn write_op(t: &Term, db: &Database, appended: &mut BTreeSet<Identity>) -> Resul
         (Some("put"), [id, map]) => Ok(WriteOp::Put(decode::identity(id)?, fields(map)?)),
         (Some("patch"), [id, map]) => Ok(WriteOp::Patch(decode::identity(id)?, fields(map)?)),
         (Some("delete"), [id]) => Ok(WriteOp::Delete(decode::identity(id)?)),
+        (Some("send"), [id, n, map, delay]) => Ok(WriteOp::Send(
+            decode::identity(id)?,
+            name(n)?,
+            fields(map)?,
+            if *delay == Term::Nil { 0 } else { integer(delay)? },
+        )),
+        (Some("ack"), [id, seq]) => Ok(WriteOp::Ack(
+            decode::identity(id)?,
+            u64::try_from(integer(seq)?).map_err(|_| invalid("negative message id"))?,
+        )),
         _ => Err(invalid(
-            "expected {:append, type, fields}, {:expect, id, version}, {:put, id, fields}, {:patch, id, fields} or {:delete, id}",
+            "expected {:append, type, fields}, {:expect, id, version}, {:put, id, fields}, {:patch, id, fields}, {:delete, id}, {:send, id, name, payload, delay_ms} or {:ack, id, message_id}",
         )),
     }
 }
@@ -247,7 +257,7 @@ impl Database {
         }
     }
 
-    fn existing(&self, id: &Identity) -> Result<&Record> {
+    pub(super) fn existing(&self, id: &Identity) -> Result<&Record> {
         self.objects
             .get(id)
             .ok_or_else(|| fail("not_found", format!("missing object {id}")))
@@ -298,6 +308,13 @@ impl Database {
                     .collect::<Result<Vec<_>>>()?;
                 let outcome = self.define_policies(declarations)?;
                 return Ok((Reply::Done, outcome.notifications));
+            }
+            (Some("actor_members"), [target]) => {
+                return read(Reply::Identities(self.actor_members(&decode::identity(target)?)?));
+            }
+            (Some("owner"), [target]) => {
+                let owner = self.owner_of(&decode::identity(target)?)?;
+                return read(Reply::Identities(owner.into_iter().collect()));
             }
             (Some("persistence"), [target]) => {
                 return read(Reply::Policy(self.object_policy(&decode::identity(target)?)?));
@@ -410,8 +427,15 @@ impl Database {
             (Some("after_commit"), []) => return self.process_job(),
             (Some("jobs"), []) => return read(Reply::Jobs(self.job_info())),
             (Some("actions"), []) => return read(Reply::Actions(self.actions.keys().cloned().collect())),
-            (Some("write"), [Term::List(ops)] | [Term::List(ops), Term::Bool(_)]) => {
+            (
+                Some("write"),
+                [Term::List(ops)] | [Term::List(ops), Term::Bool(_)] | [Term::List(ops), Term::Bool(_), _],
+            ) => {
                 let relaxed = matches!(args.get(1), Some(Term::Bool(false)));
+                let grants = match args.get(2) {
+                    Some(t) => decode::grants(t)?,
+                    None => Grants::default(),
+                };
                 let mut appended = BTreeSet::new();
                 let ops = ops
                     .iter()
@@ -429,7 +453,7 @@ impl Database {
                         }
                     }
                 }
-                let outcome = self.write_with(&ops, relaxed)?;
+                let outcome = self.write_with(&ops, relaxed, &grants)?;
                 return Ok((Reply::Number(outcome.revision), outcome.notifications));
             }
             (Some("rules"), []) => return read(Reply::Actions(self.rules())),
@@ -536,24 +560,28 @@ impl Database {
                 edits.insert(Slot::Dynamic(n), Some(Definition::Dynamic { ty, op, field, value }));
             }
             (Some("aggregate"), [n, g, op, field, by]) => {
-                let (n, group, op) = (name(n)?, decode::group_key(g)?, name(op)?);
-                if !matches!(op.as_str(), "count" | "sum" | "min" | "max" | "avg") || group.name == views::TOTAL {
-                    return Err(invalid("invalid aggregate"));
-                }
-                self.view_revision(&Selector::Group {
-                    group: group.clone(),
-                    ty: None,
-                })?;
-                if self.views.created.contains_key(&views::named(views::TOTAL, &n)) {
-                    return Err(fail("already_exists", "aggregate exists"));
-                }
-                let field = if op == "count" && matches!(field, Term::Nil | Term::Bool(true)) {
+                // `{:family, nome}`: un aggregato per ogni gruppo nome(*).
+                let over = match g {
+                    Term::Tuple(parts) if parts.len() == 2 && parts[0].is_atom("family") => {
+                        crate::ast::AggregateOver::Family(name(&parts[1])?)
+                    }
+                    _ => crate::ast::AggregateOver::Group(decode::group_key(g)?),
+                };
+                let field = if matches!(field, Term::Nil | Term::Bool(true)) {
                     None
                 } else {
                     Some(name(field)?)
                 };
                 let by = if *by == Term::Nil { None } else { Some(name(by)?) };
-                edits.insert(Slot::Aggregate(n), Some(Definition::Aggregate { group, op, field, by }));
+                let decl = crate::ast::AggregateDecl {
+                    name: name(n)?,
+                    over,
+                    op: name(op)?,
+                    field,
+                    by,
+                };
+                let (slot, def) = self.aggregate_definition(decl)?;
+                edits.insert(slot, Some(def));
             }
             (Some("temporal"), [target, f, initial, rate, step, min, max, start]) => {
                 let id = decode::identity(target)?;
@@ -669,17 +697,12 @@ impl Database {
             }
             (Some("claim"), [target, duration, token]) => {
                 let id = decode::identity(target)?;
-                self.existing(&id)?;
                 let renew = match token {
                     Term::Nil => None,
                     Term::Str(t) => Some(t.as_str()),
                     _ => return Err(invalid("token")),
                 };
-                return read(Reply::Lease(self.actors.claim(
-                    id,
-                    positive(duration)? as u64,
-                    renew,
-                )?));
+                return read(Reply::Lease(self.claim(id, positive(duration)? as u64, renew)?));
             }
             (Some("release"), [target, Term::Str(token)]) => {
                 let id = decode::identity(target)?;

@@ -133,13 +133,16 @@ fn suspending_a_card_between_authorization_and_commit_voids_the_purchase() {
     let plan = db
         .prepare_text("CREATE purchase(81) WITH card = 1, price = 650")
         .unwrap();
-    let Proposal::Commit(pending) = db.propose(&plan, Params::new(), None).unwrap() else {
+    let Proposal::Commit(pending) = db.propose(&plan, Params::new(), &Grants::default()).unwrap() else {
         panic!("attesa proposta di acquisto")
     };
 
     // Il blocco modifica solo un oggetto letto dalla regola, non il saldo.
     let suspended = run(&mut db, "SET card(1).active TO false").revision;
-    assert_eq!(db.finish(&plan, pending, None).unwrap_err().code, "requirement_failed");
+    assert_eq!(
+        db.finish(&plan, pending, &Grants::default()).unwrap_err().code,
+        "requirement_failed"
+    );
     assert_eq!(db.revision(), suspended);
     assert!(db.object(&Identity::new("purchase", Key::Int(81))).is_none());
     assert_eq!(value(&run(&mut db, "RETURN wallet(1).cents")), Value::Int(900));

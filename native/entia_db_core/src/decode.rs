@@ -422,14 +422,34 @@ impl Decoder {
 /// `selector` è `{:object, type, id}`, `{:group, name, key}`,
 /// `{:group, name, key, type}` oppure `{:events, name | nil}`.
 /// `opts` può contenere `fields`, `where: {field, value}` e `on`.
+/// `{:object, tipo, id}` oppure `{:actor, nome, chiave}` (lease e mailbox).
 pub(crate) fn identity(t: &Term) -> Result<Identity> {
     match tuple(t, "object")? {
         [tag, ty, key] if tag.is_atom("object") => Ok(Identity::new(
             name(ty, "type")?,
             Key::from_value(&scalar(key).ok_or_else(|| invalid("object", "invalid id"))?)?,
         )),
-        _ => Err(invalid("object", "expected {:object, type, id}")),
+        [tag, n, key] if tag.is_atom("actor") => Ok(crate::db::actor_identity(
+            &name(n, "actor")?,
+            Key::from_value(&scalar(key).ok_or_else(|| invalid("actor", "invalid key"))?)?,
+        )),
+        _ => Err(invalid("object", "expected {:object, type, id} or {:actor, name, key}")),
     }
+}
+
+/// Lista di lease `[{identità, token}]`.
+pub(crate) fn grants(t: &Term) -> Result<crate::db::Grants> {
+    let Term::List(items) = t else {
+        return Err(invalid("leases", "expected a list of {identity, token}"));
+    };
+    items
+        .iter()
+        .map(|item| match tuple(item, "lease")? {
+            [id, Term::Str(token)] => Ok((identity(id)?, token.clone())),
+            _ => Err(invalid("lease", "expected {identity, token}")),
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(crate::db::Grants)
 }
 
 pub(crate) fn group_key(t: &Term) -> Result<Group> {

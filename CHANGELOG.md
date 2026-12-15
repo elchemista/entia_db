@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+- **Groups as actors (holons).** `DEFINE ACTOR union STATE alliance MEMBERS
+  GROUP union END`: `STATE` types are the actor's own state, written only
+  under its lease; `MEMBERS` names its parts, which stay with their own
+  owners and join or leave by themselves. `DB.actor_members/2`.
+- **Aggregates per group of a family.** `DEFINE AGGREGATE name MIN speed OVER
+  GROUP union(*)` (also from `DB.aggregate/3` with `group: {:union, :*}`)
+  keeps one row per group, updated in the commit. `DB.aggregate_value/3`.
+  EAL `DEFINE AGGREGATE` also accepts a fixed group.
+- **EAL iteration and reductions.** `FOR EACH [type] $x IN group g(k) DO …
+  END`; `COUNT`, `SUM`, `MIN`, `MAX`, `AVG` `… IN group g(k)` in
+  expressions; `SEND "name" TO ACTOR name(key)`.
+
+- **Actors own their objects.** `DEFINE ACTOR name OWNS GROUP family END`
+  over a keyed group. `DB.claim(db, {:actor, name, key})` leases an
+  instance; while leased, only its holder writes the instance's objects.
+  Owned objects need a valid key (`:owner_required`). A transfer between
+  two leased owners needs both leases: `DB.write/3` and `DB.execute/3`
+  accept a lease or a list of leases. Leases carry an `epoch` that grows
+  across reopens. New `DB.owner/2`. Rust: `Grants` replaces the single
+  optional lease in `run`, `propose`, `finish` and `write_with`.
+
+- **Actor mailboxes with their own persistence.** `DEFINE ACTOR name
+  MAILBOX BUFFERED 50 MS END` (also `DURABLE`, the default, and `MEMORY`);
+  `OWNS GROUP` is optional. A buffered message is flushed together with the
+  buffered rows of the commit that sent it. `DB.write/3` accepts
+  `{:send, target, name, payload, after: ms}` and `{:ack, message}`, so a
+  departure and its arrival message, or a message's effects and its
+  acknowledgement, commit together. An acknowledged message is gone: a
+  redelivered duplicate fails with `:not_found`. Rust: `WriteOp::Send` and
+  `WriteOp::Ack`.
+
 - **Keyed groups.** `DEFINE GROUP empire BY player_id FOR fleet, colony`
   keeps each object in `empire(<player_id>)` in the same commit as the
   write, including `write/2` batches. Existing objects enter when the group

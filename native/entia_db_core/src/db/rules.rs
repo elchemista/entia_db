@@ -117,6 +117,7 @@ fn write_target(kind: &StmtKind) -> Vec<&Target> {
         | StmtKind::Increase { field, .. }
         | StmtKind::Decrease { field, .. } => vec![&field.target],
         StmtKind::Link { source, target, .. } => vec![source, target],
+        StmtKind::ForEach { body, .. } => body.iter().flat_map(|s| write_target(&s.kind)).collect(),
         _ => Vec::new(),
     }
 }
@@ -133,6 +134,7 @@ fn self_only(e: &Expr) -> bool {
         Expr::InGroup(t, g) => target_ok(t) && self_only(&g.key),
         Expr::Not(a) | Expr::Neg(a) => self_only(a),
         Expr::Bin(_, a, b) => self_only(a) && self_only(b),
+        Expr::Reduce { .. } => false,
     }
 }
 
@@ -268,24 +270,42 @@ impl Database {
     pub fn catalog_text(&mut self, text: &str) -> Result<Outcome> {
         match parser::parse_catalog(text)? {
             // Prima le policy, che possono fallire per FORCE o stato
-            // persistente; i gruppi a chiave sono già validati.
-            CatalogStmt::Declarations { groups, policies } => {
+            // persistente; gruppi a chiave e attori sono già validati.
+            CatalogStmt::Declarations {
+                groups,
+                actors,
+                aggregates,
+                policies,
+            } => {
                 self.validate_keyed(&groups)?;
-                let mut out = if policies.is_empty() {
-                    None
-                } else {
-                    Some(self.define_policies(policies)?)
-                };
-                let keyed = self.define_keyed(groups)?;
-                Ok(match out.take() {
-                    None => keyed,
-                    Some(mut first) => {
-                        first.notifications.extend(keyed.notifications);
-                        first.committed |= keyed.committed;
-                        first.revision = self.revision;
-                        first
+                self.validate_actors(&actors, &groups)?;
+                let mut outcomes = Vec::new();
+                if !policies.is_empty() {
+                    outcomes.push(self.define_policies(policies)?);
+                }
+                outcomes.push(self.define_keyed(groups)?);
+                outcomes.push(self.define_actors(actors)?);
+                if !aggregates.is_empty() {
+                    let mut edits = Edits::new();
+                    for decl in aggregates {
+                        let (slot, def) = self.aggregate_definition(decl)?;
+                        if edits.insert(slot, Some(def)).is_some() {
+                            return Err(fail("duplicate_argument", "aggregate declared twice"));
+                        }
                     }
-                })
+                    outcomes.push(self.commit(Vec::new(), Vec::new(), edits, Output::None, CommitKind::Strongest)?);
+                }
+                let mut out = Outcome {
+                    output: Output::None,
+                    revision: self.revision,
+                    committed: false,
+                    notifications: Vec::new(),
+                };
+                for o in outcomes {
+                    out.committed |= o.committed;
+                    out.notifications.extend(o.notifications);
+                }
+                Ok(out)
             }
             CatalogStmt::DefineRule(def) => {
                 let rule = Arc::new(self.compile_rule(&def, text)?);
@@ -328,7 +348,7 @@ impl Database {
 
     /// Esegue le regole fino al punto fisso. Restituisce `true` se almeno una
     /// regola è stata eseguita.
-    pub(super) fn fire_rules(&self, tx: &mut Tx<'_, HashMap<Identity, Record>>, run: &mut RuleRun) -> Result<bool> {
+    pub(super) fn fire_rules(&self, tx: &mut Tx<'_, crate::exec::Committed<'_>>, run: &mut RuleRun) -> Result<bool> {
         if self.behavior.rules.is_empty() {
             return Ok(false);
         }
@@ -423,7 +443,7 @@ impl Database {
     }
 
     /// Trigger prodotti dall'ultimo passaggio.
-    fn collect(&self, tx: &Tx<'_, HashMap<Identity, Record>>, run: &mut RuleRun) -> Result<Vec<Firing>> {
+    fn collect(&self, tx: &Tx<'_, crate::exec::Committed<'_>>, run: &mut RuleRun) -> Result<Vec<Firing>> {
         let mut out = Vec::new();
         let ids: Vec<Identity> = tx.writes.keys().cloned().collect();
         for id in ids {

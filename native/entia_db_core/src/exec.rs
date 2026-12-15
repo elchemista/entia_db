@@ -57,11 +57,47 @@ pub type Params = BTreeMap<String, Param>;
 /// Stato confermato visibile all'esecutore.
 pub trait ReadState {
     fn object(&self, identity: &Identity) -> Option<&Record>;
+    /// Membri confermati di un gruppo, per `FOR EACH` e le riduzioni.
+    fn members(&self, _group: &Group) -> Vec<Identity> {
+        Vec::new()
+    }
+    /// Ricalcola i gruppi a chiave e dinamici di un record scritto dalla
+    /// transazione, come farà il commit.
+    fn regroup(&self, _id: &Identity, _record: &mut Record) {}
 }
 
 impl ReadState for HashMap<Identity, Record> {
     fn object(&self, identity: &Identity) -> Option<&Record> {
         self.get(identity)
+    }
+}
+
+/// Stato confermato con l'indice dei gruppi.
+pub struct Committed<'a> {
+    pub objects: &'a HashMap<Identity, Record>,
+    pub groups: &'a HashMap<Group, BTreeSet<Identity>>,
+    pub(crate) views: &'a dyn Classify,
+}
+
+/// Calcolo dei gruppi a chiave e dinamici, fornito dal database.
+pub(crate) trait Classify {
+    fn classify(&self, id: &Identity, before: Option<&Record>, record: &mut Record);
+}
+
+impl ReadState for Committed<'_> {
+    fn object(&self, identity: &Identity) -> Option<&Record> {
+        self.objects.get(identity)
+    }
+
+    fn members(&self, group: &Group) -> Vec<Identity> {
+        self.groups
+            .get(group)
+            .map(|m| m.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn regroup(&self, id: &Identity, record: &mut Record) {
+        self.views.classify(id, self.objects.get(id), record);
     }
 }
 
@@ -86,6 +122,10 @@ pub struct Tx<'a, S: ReadState> {
     /// Oggetti letti dallo stato confermato, con la versione vista (`None`
     /// se assenti). Il commit ottimistico li confronta con lo stato corrente.
     reads: RefCell<BTreeMap<Identity, Option<u64>>>,
+    /// Membri confermati dei gruppi visitati, validati come le letture.
+    group_reads: RefCell<BTreeMap<Group, Vec<Identity>>>,
+    /// Membri visitati da `FOR EACH` e riduzioni in tutta l'azione.
+    visits: std::cell::Cell<usize>,
     pub fired: Vec<Fired>,
     pub(crate) jobs: Vec<crate::db::catalog::Job>,
     pub writes: BTreeMap<Identity, Option<Record>>,
@@ -110,6 +150,8 @@ impl<'a, S: ReadState> Tx<'a, S> {
             receiver: None,
             bindings: None,
             reads: RefCell::new(BTreeMap::new()),
+            group_reads: RefCell::new(BTreeMap::new()),
+            visits: std::cell::Cell::new(0),
             fired: Vec::new(),
             jobs: Vec::new(),
             writes: BTreeMap::new(),
@@ -119,6 +161,37 @@ impl<'a, S: ReadState> Tx<'a, S> {
             mail: Vec::new(),
             output: PendingOutput::None,
         }
+    }
+
+    /// Membri del gruppo visti dalla transazione: quelli confermati più le
+    /// sue scritture, con i gruppi a chiave e dinamici già ricalcolati. I
+    /// membri confermati restano nell'insieme di lettura della proposta.
+    fn members(&self, group: &Group, ty: Option<&str>) -> Result<Vec<Identity>> {
+        let committed = self.base.members(group);
+        self.group_reads
+            .borrow_mut()
+            .entry(group.clone())
+            .or_insert_with(|| committed.clone());
+        let mut ids: BTreeSet<Identity> = committed.into_iter().collect();
+        for id in self.writes.keys() {
+            if self.in_group(id, group) {
+                ids.insert(id.clone());
+            } else {
+                ids.remove(id);
+            }
+        }
+        if let Some(ty) = ty {
+            ids.retain(|id| id.ty == ty);
+        }
+        let visits = self.visits.get() + ids.len();
+        if visits > limits::MAX_TOUCHED_OBJECTS {
+            return Err(exec_err(
+                "limit_exceeded",
+                "too many group members visited in one action",
+            ));
+        }
+        self.visits.set(visits);
+        Ok(ids.into_iter().collect())
     }
 
     pub(crate) fn run_for(&mut self, id: Identity, action: &Action) -> Result<()> {
@@ -173,6 +246,25 @@ impl<'a, S: ReadState> Tx<'a, S> {
     /// Insieme di lettura della transazione, per la validazione ottimistica.
     pub fn take_reads(&mut self) -> Vec<(Identity, Option<u64>)> {
         std::mem::take(self.reads.get_mut()).into_iter().collect()
+    }
+
+    /// Gruppi visitati con i membri confermati visti.
+    pub fn take_group_reads(&mut self) -> Vec<(Group, Vec<Identity>)> {
+        std::mem::take(self.group_reads.get_mut()).into_iter().collect()
+    }
+
+    /// Appartenenza come la vede la transazione: per le sue scritture
+    /// ricalcola i gruppi a chiave e dinamici.
+    fn in_group(&self, id: &Identity, group: &Group) -> bool {
+        match self.writes.get(id) {
+            Some(Some(r)) => {
+                let mut r = r.clone();
+                self.base.regroup(id, &mut r);
+                r.groups.contains(group)
+            }
+            Some(None) => false,
+            None => self.read(id).is_some_and(|r| r.groups.contains(group)),
+        }
     }
 
     fn read_existing(&self, identity: &Identity) -> Result<&Record> {
@@ -276,6 +368,21 @@ impl<'a, S: ReadState> Tx<'a, S> {
                 Some(_) => self.delete_object(identity.clone()),
                 None => Ok(()),
             },
+            WriteOp::Send(identity, name, payload, delay) => {
+                // Gli attori non sono oggetti: il database ne verifica la dichiarazione.
+                if !identity.ty.as_str().starts_with(crate::db::ACTOR) {
+                    self.read_existing(identity)?;
+                }
+                if *delay < 0 {
+                    return Err(exec_err("invalid_param", "negative delay"));
+                }
+                check_field_count(payload)?;
+                self.mail
+                    .push((identity.clone(), name.clone(), payload.clone(), *delay));
+                Ok(())
+            }
+            // Le conferme diventano modifiche del catalogo (Database::write_with).
+            WriteOp::Ack(..) => Ok(()),
         }
     }
 
@@ -450,13 +557,43 @@ impl<'a, S: ReadState> Tx<'a, S> {
                 delay_ms,
             } => {
                 let id = self.target(target)?;
-                self.read_existing(&id)?;
+                // Un attore non è un oggetto: il database ne verifica la dichiarazione.
+                if !id.ty.as_str().starts_with(crate::db::ACTOR) {
+                    self.read_existing(&id)?;
+                }
                 let payload = fields
                     .iter()
                     .map(|(k, e)| Ok((k.clone(), self.eval(e)?)))
                     .collect::<Result<Fields>>()?;
                 self.mail.push((id, name.clone(), payload, *delay_ms));
                 Ok(())
+            }
+            StmtKind::ForEach { ty, var, group, body } => {
+                let group = self.group(group)?;
+                let previous = self.bindings.clone();
+                let mut scope = match &self.bindings {
+                    Some(b) => b.clone(),
+                    None => {
+                        let mut p = self.params.clone();
+                        if let Some(receiver) = &self.receiver {
+                            p.entry("self".into()).or_insert_with(|| receiver.clone());
+                        }
+                        p
+                    }
+                };
+                let mut result = Ok(());
+                for id in self.members(&group, ty.as_deref())? {
+                    scope.insert(var.clone(), Param::Object(id));
+                    self.bindings = Some(scope.clone());
+                    result = body
+                        .iter()
+                        .try_for_each(|stmt| self.stmt(&stmt.kind).map_err(|e| stmt.loc.attach(e)));
+                    if result.is_err() {
+                        break;
+                    }
+                }
+                self.bindings = previous;
+                result
             }
             StmtKind::Emit { name, fields } => {
                 let fields = fields
@@ -630,11 +767,63 @@ impl<'a, S: ReadState> Tx<'a, S> {
                 Expr::InGroup(t, g) => {
                     let identity = self.target(t)?;
                     let group = self.group(g)?;
-                    Value::Bool(self.read(&identity).is_some_and(|r| r.groups.contains(&group)))
+                    Value::Bool(self.in_group(&identity, &group))
                 }
+                Expr::Reduce { op, ty, field, group } => self.reduce(op, ty.as_deref(), field.as_deref(), group)?,
             };
         check_value(&v).map_err(|e| e.with_phase(Phase::Execute))?;
         Ok(v)
+    }
+
+    /// `COUNT` conta i membri (con un campo, quelli che lo hanno); `SUM` e
+    /// `AVG` usano i valori numerici; `MIN` e `MAX` i valori confrontabili.
+    /// Un insieme vuoto dà 0 per `COUNT` e `SUM`, NULL per gli altri.
+    fn reduce(&self, op: &str, ty: Option<&str>, field: Option<&str>, group: &GroupRef) -> Result<Value> {
+        let group = self.group(group)?;
+        let mut values = Vec::new();
+        for id in self.members(&group, ty)? {
+            let Some(r) = self.read(&id) else { continue };
+            match field {
+                None => values.push(Value::Int(1)),
+                Some(f) => {
+                    if let Some(v) = r.fields.get(f) {
+                        values.push(v.clone());
+                    }
+                }
+            }
+        }
+        let numbers = || values.iter().filter(|v| matches!(v, Value::Int(_) | Value::Float(_)));
+        Ok(match op {
+            "count" => Value::Int(values.len() as i64),
+            "sum" | "avg" => {
+                let mut total = Value::Int(0);
+                for v in numbers() {
+                    total = arith(BinOp::Add, &total, v)?;
+                }
+                let n = numbers().count();
+                match (op, n) {
+                    ("sum", _) => total,
+                    (_, 0) => Value::Null,
+                    _ => Value::Float(as_f64(&total) / n as f64),
+                }
+            }
+            "min" | "max" => {
+                let mut best: Option<Value> = None;
+                for v in values {
+                    let better = match &best {
+                        None => true,
+                        Some(b) => v
+                            .lang_cmp(b)
+                            .is_some_and(|o| if op == "min" { o.is_lt() } else { o.is_gt() }),
+                    };
+                    if better {
+                        best = Some(v);
+                    }
+                }
+                best.unwrap_or(Value::Null)
+            }
+            _ => return Err(exec_err("invalid_ast", format!("unknown reduction `{op}`"))),
+        })
     }
 
     fn boolean(&self, e: &Expr) -> Result<bool> {

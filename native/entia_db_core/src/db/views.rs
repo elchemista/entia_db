@@ -6,6 +6,8 @@ use std::cmp::Ordering as Cmp;
 
 pub const DYNAMIC: &str = "\0dynamic";
 pub const TOTAL: &str = "\0aggregate";
+/// Segnaposto interno per gli aggregati di famiglia.
+const FAMILY: &str = "\0family";
 pub fn named(kind: &str, name: &str) -> Group {
     Group::new(kind, Key::Str(name.into()))
 }
@@ -60,6 +62,14 @@ struct Index {
     rows: BTreeMap<Vec<Scalar>, BTreeSet<Identity>>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ActorDef {
+    pub family: Option<String>,
+    pub state: Vec<String>,
+    pub members: Option<String>,
+    pub mailbox: catalog::Policy,
+}
+
 struct Rule {
     group: Group,
     op: String,
@@ -73,11 +83,22 @@ pub(super) struct Views {
     rules: HashMap<String, BTreeMap<String, Vec<Rule>>>,
     pub created: HashMap<Group, u64>,
     totals: HashMap<Group, Vec<Aggregate>>,
+    /// Aggregati su ogni gruppo di una famiglia (`OVER GROUP famiglia(*)`).
+    family_totals: HashMap<String, Vec<Aggregate>>,
     /// Gruppi a chiave per nome: campo e tipi.
     pub keyed: BTreeMap<String, (String, Vec<String>)>,
+    /// Attori: la famiglia di gruppi a chiave che possiedono e la policy
+    /// della mailbox.
+    pub actors: BTreeMap<String, ActorDef>,
     /// Gruppi a chiave per tipo: `(nome, campo)`.
     keyed_by_type: HashMap<String, Vec<(String, String)>>,
     pub rows: HashMap<Identity, Record>,
+}
+
+impl crate::exec::Classify for Views {
+    fn classify(&self, id: &Identity, before: Option<&Record>, record: &mut Record) {
+        Views::classify(self, id, before, record);
+    }
 }
 
 impl Views {
@@ -279,7 +300,7 @@ impl Views {
     }
 
     pub fn has_totals(&self) -> bool {
-        !self.totals.is_empty()
+        !self.totals.is_empty() || !self.family_totals.is_empty()
     }
 
     // Solo in caso di commit fallito: ripristina le statistiche dai dati
@@ -287,12 +308,19 @@ impl Views {
     pub fn rebuild_totals(&mut self, objects: &HashMap<Identity, Record>, groups: &HashMap<Group, BTreeSet<Identity>>) {
         for (group, defs) in &mut self.totals {
             for def in defs {
-                def.states.clear();
-                if def.by.is_none() {
-                    def.states.insert(None, Stats::default());
-                }
+                def.reset();
                 for id in groups.get(group).into_iter().flatten() {
-                    def.apply(&objects[id], true);
+                    def.apply(&objects[id], true, None);
+                }
+            }
+        }
+        for (family, defs) in &mut self.family_totals {
+            for def in defs {
+                def.reset();
+                for (group, ids) in groups.iter().filter(|(g, _)| g.name == family.as_str()) {
+                    for id in ids {
+                        def.apply(&objects[id], true, Some(&group.key));
+                    }
                 }
             }
         }
@@ -317,12 +345,19 @@ impl Views {
     }
 
     pub fn reduce_changes(&mut self, entry: &mut LogEntry) {
+        // Chiave del gruppo nel set dei toccati: per una famiglia il nome.
+        let family_mark = |name: &str| Group::new(FAMILY, Key::Str(name.into()));
         let mut touched = BTreeSet::new();
         for ch in &entry.changes {
             for (r, add) in [(ch.before.as_ref(), false), (ch.after.as_ref(), true)] {
                 let Some(r) = r else { continue };
                 for group in &r.groups {
-                    if let Some(defs) = self.totals.get_mut(group) {
+                    let fixed = self.totals.get_mut(group).map(|d| (d, None));
+                    let family = self
+                        .family_totals
+                        .get_mut(group.name.as_str())
+                        .map(|d| (d, Some(&group.key)));
+                    for (defs, key) in fixed.into_iter().chain(family) {
                         for (i, def) in defs.iter_mut().enumerate() {
                             if let (Some(a), Some(b)) = (&ch.before, &ch.after) {
                                 if a.groups.contains(group)
@@ -336,8 +371,13 @@ impl Views {
                                     continue;
                                 }
                             }
-                            if let Some(k) = def.apply(r, add) {
-                                touched.insert((group.clone(), i, k));
+                            if let Some(k) = def.apply(r, add, key) {
+                                let owner = if key.is_some() {
+                                    family_mark(group.name.as_str())
+                                } else {
+                                    group.clone()
+                                };
+                                touched.insert((owner, i, k));
                             }
                         }
                     }
@@ -345,7 +385,12 @@ impl Views {
             }
         }
         for (group, i, bucket) in touched {
-            let def = &self.totals[&group][i];
+            let def = if group.name == FAMILY {
+                let Key::Str(name) = &group.key else { unreachable!() };
+                &self.family_totals[&**name][i]
+            } else {
+                &self.totals[&group][i]
+            };
             let id = def.id(&bucket);
             let before = self.rows.get(&id).cloned();
             let after = def.row(&bucket, entry.revision);
@@ -383,6 +428,14 @@ impl Database {
                     return Err(fail("duplicate_argument", format!("type `{ty}` listed twice")));
                 }
             }
+        }
+        // Una ridefinizione non può dare a un tipo un secondo proprietario.
+        if !self.views.actors.is_empty() {
+            let mut keyed = self.views.keyed.clone();
+            for d in decls {
+                keyed.insert(d.name.clone(), (d.field.clone(), d.types.clone()));
+            }
+            super::ownership::check_single_owner(&self.views.actors, &keyed)?;
         }
         Ok(())
     }
@@ -526,39 +579,40 @@ impl Database {
                 self.views.keyed.insert(name, (field, types));
             }
             (Slot::Aggregate(name), Definition::Aggregate { group, op, field, by }) => {
-                let key = named(TOTAL, &name);
-                self.views.created.insert(key.clone(), self.revision);
-                let mut def = Aggregate {
-                    name,
-                    op,
-                    field,
-                    by,
-                    states: BTreeMap::new(),
-                };
-                if def.by.is_none() {
-                    def.states.insert(None, Stats::default());
-                }
+                let mut def = Aggregate::new(name, op, field, by, false);
                 for id in self.groups.get(&group).into_iter().flatten() {
-                    def.apply(&self.objects[id], true);
+                    def.apply(&self.objects[id], true, None);
                 }
-                for bucket in def.states.keys() {
-                    let id = def.id(bucket);
-                    self.groups.entry(key.clone()).or_default().insert(id.clone());
-                    self.views.rows.insert(id, def.row(bucket, self.revision).unwrap());
-                }
+                self.publish_aggregate(&def);
                 self.views.totals.entry(group).or_default().push(def);
+            }
+            (Slot::Aggregate(name), Definition::FamilyAggregate { family, op, field, by }) => {
+                let mut def = Aggregate::new(name, op, field, by, true);
+                for (group, ids) in self.groups.iter().filter(|(g, _)| g.name == family.as_str()) {
+                    for id in ids {
+                        def.apply(&self.objects[id], true, Some(&group.key));
+                    }
+                }
+                self.publish_aggregate(&def);
+                self.views.family_totals.entry(family).or_default().push(def);
             }
             _ => unreachable!("validated view definition"),
         }
     }
 }
 
+/// Bucket di un aggregato: chiave del gruppo (solo per una famiglia) e
+/// chiave di `BY`.
+type Bucket = (Option<Key>, Option<Key>);
+
 struct Aggregate {
     name: String,
     op: String,
     field: Option<String>,
     by: Option<String>,
-    states: BTreeMap<Option<Key>, Stats>,
+    /// Un aggregato per ogni gruppo di una famiglia.
+    family: bool,
+    states: BTreeMap<Bucket, Stats>,
 }
 
 #[derive(Default)]
@@ -570,19 +624,98 @@ struct Stats {
     extrema: BTreeMap<Scalar, usize>,
 }
 
+impl Database {
+    /// Valida un aggregato e ne prepara la definizione per il catalogo.
+    pub(super) fn aggregate_definition(&self, d: crate::ast::AggregateDecl) -> Result<(Slot, Definition)> {
+        use crate::ast::AggregateOver;
+        if !matches!(d.op.as_str(), "count" | "sum" | "min" | "max" | "avg") || (d.op != "count" && d.field.is_none()) {
+            return Err(fail("invalid_param", "invalid aggregate"));
+        }
+        if self.views.created.contains_key(&named(TOTAL, &d.name)) {
+            return Err(fail("already_exists", "aggregate exists"));
+        }
+        let def = match d.over {
+            AggregateOver::Group(group) => {
+                if group.name == TOTAL {
+                    return Err(fail("invalid_param", "invalid aggregate"));
+                }
+                self.view_revision(&crate::subscription::Selector::Group {
+                    group: group.clone(),
+                    ty: None,
+                })?;
+                Definition::Aggregate {
+                    group,
+                    op: d.op,
+                    field: d.field,
+                    by: d.by,
+                }
+            }
+            AggregateOver::Family(family) => {
+                check_name_len(&family, "group")?;
+                if family.is_empty() || family.starts_with('\0') {
+                    return Err(fail("invalid_param", "invalid aggregate family"));
+                }
+                Definition::FamilyAggregate {
+                    family,
+                    op: d.op,
+                    field: d.field,
+                    by: d.by,
+                }
+            }
+        };
+        Ok((Slot::Aggregate(d.name), def))
+    }
+
+    fn publish_aggregate(&mut self, def: &Aggregate) {
+        let key = named(TOTAL, &def.name);
+        self.views.created.insert(key.clone(), self.revision);
+        for bucket in def.states.keys() {
+            let id = def.id(bucket);
+            self.groups.entry(key.clone()).or_default().insert(id.clone());
+            self.views.rows.insert(id, def.row(bucket, self.revision).unwrap());
+        }
+    }
+}
+
 impl Aggregate {
-    fn id(&self, key: &Option<Key>) -> Identity {
-        match key {
-            None => Identity::new(TOTAL, Key::Str(self.name.as_str().into())),
-            Some(k) => Identity::new(format!("{TOTAL}\0{}", self.name), k.clone()),
+    fn new(name: String, op: String, field: Option<String>, by: Option<String>, family: bool) -> Self {
+        let mut def = Aggregate {
+            name,
+            op,
+            field,
+            by,
+            family,
+            states: BTreeMap::new(),
+        };
+        def.reset();
+        def
+    }
+
+    /// Un aggregato semplice senza `BY` ha sempre la sua riga, anche vuota.
+    fn reset(&mut self) {
+        self.states.clear();
+        if self.by.is_none() && !self.family {
+            self.states.insert((None, None), Stats::default());
         }
     }
 
-    fn apply(&mut self, r: &Record, add: bool) -> Option<Option<Key>> {
-        let bucket = match &self.by {
+    fn id(&self, bucket: &Bucket) -> Identity {
+        match bucket {
+            (None, None) => Identity::new(TOTAL, Key::Str(self.name.as_str().into())),
+            (None, Some(k)) | (Some(k), None) => Identity::new(format!("{TOTAL}\0{}", self.name), k.clone()),
+            (Some(g), Some(k)) => Identity::new(
+                format!("{TOTAL}\0{}", self.name),
+                Key::Str(format!("{g}/{k}").as_str().into()),
+            ),
+        }
+    }
+
+    fn apply(&mut self, r: &Record, add: bool, group: Option<&Key>) -> Option<Bucket> {
+        let by = match &self.by {
             Some(by) => Some(Key::from_value(r.fields.get(by)?).ok()?),
             None => None,
         };
+        let bucket = (group.cloned(), by);
         let v = if let Some(field) = &self.field {
             let x = r.fields.get(field)?;
             if self.op != "count" {
@@ -620,13 +753,13 @@ impl Aggregate {
             },
             _ => {}
         }
-        if bucket.is_some() && s.count == 0 {
+        if bucket != (None, None) && s.count == 0 {
             self.states.remove(&bucket);
         }
         Some(bucket)
     }
 
-    fn row(&self, bucket: &Option<Key>, version: u64) -> Option<Record> {
+    fn row(&self, bucket: &Bucket, version: u64) -> Option<Record> {
         let s = self.states.get(bucket)?;
         let sum = s.integers as f64 + s.sum;
         let value = match self.op.as_str() {
@@ -655,7 +788,10 @@ impl Aggregate {
                 Value::Null
             },
         );
-        if let Some(k) = bucket {
+        if let Some(g) = &bucket.0 {
+            fields.insert("group", g.to_value());
+        }
+        if let Some(k) = &bucket.1 {
             fields.insert("key", k.to_value());
         }
         Some(Record {

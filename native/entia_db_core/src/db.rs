@@ -25,6 +25,8 @@ use crate::term::Term;
 use crate::value::{check_name_len, check_value, Group, Identity, Record, Value};
 
 mod actors;
+mod ownership;
+pub use ownership::{actor_identity, ACTOR};
 mod cache;
 pub use cache::{CacheCursor, CachePage};
 pub use persistence::PendingFlush;
@@ -113,12 +115,36 @@ pub struct PendingCommit {
     params: Params,
     epoch: u64,
     reads: Vec<(Identity, Option<u64>)>,
+    /// Membri dei gruppi letti (`FOR EACH`, riduzioni): un ingresso o
+    /// un'uscita concorrente rende la proposta superata.
+    group_reads: Vec<(Group, Vec<Identity>)>,
     changes: Vec<Change>,
     deleted: BTreeSet<Identity>,
     mail: Vec<(Identity, String, crate::value::Fields, i64)>,
     jobs: Vec<catalog::Job>,
     events: Vec<Event>,
     output: PendingOutput,
+}
+
+/// Lease presentati da un comando: l'autorità del chiamante su oggetti o
+/// istanze di attori (`{:actor, nome, chiave}`). Un commit che tocca qualcosa
+/// sotto lease attivo deve presentarne il token. Più lease servono per le
+/// operazioni che attraversano due proprietari, come un trasferimento.
+#[derive(Debug, Clone, Default)]
+pub struct Grants(pub Vec<(Identity, String)>);
+
+impl Grants {
+    pub fn one(id: Identity, token: impl Into<String>) -> Self {
+        Grants(vec![(id, token.into())])
+    }
+
+    pub fn token(&self, id: &Identity) -> Option<&str> {
+        self.0.iter().find(|(g, _)| g == id).map(|(_, t)| t.as_str())
+    }
+
+    fn authorize(&self, actors: &actors::Actors) -> Result<()> {
+        self.0.iter().try_for_each(|(id, token)| actors.authorize(id, token))
+    }
 }
 
 /// Operazione di [`Database::write`].
@@ -132,11 +158,19 @@ pub enum WriteOp {
     Patch(Identity, crate::value::Fields),
     /// Cancella l'oggetto se esiste.
     Delete(Identity),
+    /// Accoda un messaggio per un oggetto o un'istanza di attore, consegnato
+    /// dopo `delay` ms. Va su disco con il resto del commit.
+    Send(Identity, String, crate::value::Fields, i64),
+    /// Conferma il messaggio `seq` della mailbox: lo rimuove nello stesso commit
+    /// delle altre operazioni. Richiede il lease del destinatario. Un messaggio
+    /// già confermato non esiste più (`not_found`): l'effetto non si ripete.
+    Ack(Identity, u64),
 }
 
 /// Effetti raccolti da una transazione, prima della proposta.
 struct Effects {
     reads: Vec<(Identity, Option<u64>)>,
+    group_reads: Vec<(Group, Vec<Identity>)>,
     writes: BTreeMap<Identity, Option<Record>>,
     jobs: Vec<catalog::Job>,
     deleted: BTreeSet<Identity>,
@@ -147,8 +181,9 @@ struct Effects {
 }
 
 impl Effects {
-    fn take(mut tx: Tx<'_, HashMap<Identity, Record>>) -> Effects {
+    fn take(mut tx: Tx<'_, crate::exec::Committed<'_>>) -> Effects {
         let reads = tx.take_reads();
+        let group_reads = tx.take_group_reads();
         let Tx {
             writes,
             jobs,
@@ -161,6 +196,7 @@ impl Effects {
         } = tx;
         Effects {
             reads,
+            group_reads,
             writes,
             jobs,
             deleted,
@@ -293,6 +329,9 @@ impl Database {
                 db.install(slot, definition);
             }
         }
+        // Le epoche riservate prima dell'arresto possono essere state usate:
+        // i nuovi lease partono dopo il blocco intero.
+        db.actors.epoch = db.actors.epoch_reserved;
         // Dopo un riavvio nessun cursore deve coprire dati volatili persi.
         let replay_enabled = db.options.persistent_history.unwrap_or(saved_mode);
         let flushed = saved_mode && replay_enabled && replay.contains_key(&db.revision);
@@ -407,23 +446,17 @@ impl Database {
     }
 
     pub fn execute(&mut self, plan: &Plan, params: Params) -> Result<Outcome> {
-        self.run(plan, params, None)
+        self.run(plan, params, &Grants::default())
     }
 
-    pub fn run(&mut self, plan: &Plan, params: Params, lease: Option<(&Identity, &str)>) -> Result<Outcome> {
-        self.run_with(plan, params, lease, Edits::new())
+    pub fn run(&mut self, plan: &Plan, params: Params, grants: &Grants) -> Result<Outcome> {
+        self.run_with(plan, params, grants, Edits::new())
     }
 
-    fn run_with(
-        &mut self,
-        plan: &Plan,
-        params: Params,
-        lease: Option<(&Identity, &str)>,
-        edits: Edits,
-    ) -> Result<Outcome> {
-        match self.propose_with(plan, params, lease, &edits)? {
+    fn run_with(&mut self, plan: &Plan, params: Params, grants: &Grants, edits: Edits) -> Result<Outcome> {
+        match self.propose_with(plan, params, grants, &edits)? {
             Proposal::Done(outcome) => Ok(outcome),
-            Proposal::Commit(pending) => self.finish_with(plan, pending, lease, edits),
+            Proposal::Commit(pending) => self.finish_with(plan, pending, grants, edits),
         }
     }
 
@@ -433,27 +466,19 @@ impl Database {
     /// sotto un lock di lettura. Il risultato è definitivo per `VALIDATE`,
     /// `SIMULATE` e per le azioni senza effetti; altrimenti va confermato con
     /// [`Database::finish`] sotto il lock di scrittura.
-    pub fn propose(&self, plan: &Plan, params: Params, lease: Option<(&Identity, &str)>) -> Result<Proposal> {
-        self.propose_with(plan, params, lease, &Edits::new())
+    pub fn propose(&self, plan: &Plan, params: Params, grants: &Grants) -> Result<Proposal> {
+        self.propose_with(plan, params, grants, &Edits::new())
     }
 
     /// Conferma una proposta. Se gli oggetti letti o il catalogo sono cambiati
     /// dopo la proposta, riesegue l'azione sullo stato corrente: il risultato
     /// equivale sempre a un'esecuzione seriale.
-    pub fn finish(&mut self, plan: &Plan, pending: PendingCommit, lease: Option<(&Identity, &str)>) -> Result<Outcome> {
-        self.finish_with(plan, pending, lease, Edits::new())
+    pub fn finish(&mut self, plan: &Plan, pending: PendingCommit, grants: &Grants) -> Result<Outcome> {
+        self.finish_with(plan, pending, grants, Edits::new())
     }
 
-    fn propose_with(
-        &self,
-        plan: &Plan,
-        params: Params,
-        lease: Option<(&Identity, &str)>,
-        edits: &Edits,
-    ) -> Result<Proposal> {
-        if let Some((id, token)) = lease {
-            self.actors.authorize(id, token)?;
-        }
+    fn propose_with(&self, plan: &Plan, params: Params, grants: &Grants, edits: &Edits) -> Result<Proposal> {
+        grants.authorize(&self.actors)?;
         if plan.instance != self.instance {
             return Err(Error::new(
                 "foreign_plan",
@@ -475,11 +500,12 @@ impl Database {
         }
         self.check_references(&params)?;
 
-        let mut tx = Tx::new(&self.objects, &params);
+        let state = self.committed();
+        let mut tx = Tx::new(&state, &params);
         tx.run(&plan.action)?;
         self.react(&mut tx)?;
         let effects = Effects::take(tx);
-        self.proposal(effects, params, mode, lease, edits)
+        self.proposal(effects, params, mode, grants, edits)
     }
 
     /// Trasforma gli effetti di una transazione in una proposta di commit.
@@ -488,11 +514,12 @@ impl Database {
         effects: Effects,
         params: Params,
         mode: Mode,
-        lease: Option<(&Identity, &str)>,
+        grants: &Grants,
         edits: &Edits,
     ) -> Result<Proposal> {
         let Effects {
             reads,
+            group_reads,
             writes,
             jobs,
             deleted,
@@ -524,7 +551,7 @@ impl Database {
 
         if mode == Mode::Simulate {
             let mut edits = edits.clone();
-            self.build_edits(&changes, &deleted, mail, &mut edits, lease)?;
+            self.build_edits(&changes, &deleted, mail, &mut edits, grants)?;
             self.schedule_jobs(jobs, &mut edits)?;
             self.validate_persistence(&changes, &edits)?;
             self.views.check(&changes)?;
@@ -562,6 +589,7 @@ impl Database {
             epoch: self.catalog_epoch,
             jobs,
             reads,
+            group_reads,
             changes,
             deleted,
             mail,
@@ -578,20 +606,30 @@ impl Database {
     /// precedono le scritture, in qualunque ordine compaiano. Un controllo
     /// fallito restituisce `revision_conflict` e non scrive nulla.
     pub fn write(&mut self, ops: &[WriteOp]) -> Result<Outcome> {
-        self.write_with(ops, false)
+        self.write_with(ops, false, &Grants::default())
     }
 
     /// Con relaxed=true una sola revisione può essere persistita in parti.
-    pub fn write_with(&mut self, ops: &[WriteOp], relaxed: bool) -> Result<Outcome> {
+    /// `grants` sono i lease presentati dal chiamante (oggetti o attori).
+    pub fn write_with(&mut self, ops: &[WriteOp], relaxed: bool, grants: &Grants) -> Result<Outcome> {
+        grants.authorize(&self.actors)?;
+        let mut edits = Edits::new();
+        for op in ops {
+            match op {
+                WriteOp::Ack(id, seq) => self.ack_edits(id, *seq, grants, &mut edits)?,
+                WriteOp::Send(id, ..) => self.check_recipient(id)?,
+                _ => {}
+            }
+        }
         let params = Params::new();
-        let mut tx = Tx::new(&self.objects, &params);
+        let state = self.committed();
+        let mut tx = Tx::new(&state, &params);
         tx.apply_batch(ops)?;
         self.react(&mut tx)?;
         let effects = Effects::take(tx);
-        let edits = Edits::new();
-        match self.proposal(effects, Params::new(), Mode::Execute, None, &edits)? {
+        match self.proposal(effects, Params::new(), Mode::Execute, grants, &edits)? {
             Proposal::Done(outcome) => Ok(outcome),
-            Proposal::Commit(pending) => self.commit_pending(pending, None, edits, relaxed),
+            Proposal::Commit(pending) => self.commit_pending(pending, grants, edits, relaxed),
         }
     }
 
@@ -602,15 +640,13 @@ impl Database {
                 .reads
                 .iter()
                 .all(|(id, version)| self.objects.get(id).map(|r| r.version) == *version)
+            && pending
+                .group_reads
+                .iter()
+                .all(|(group, seen)| self.groups.get(group).map_or(seen.is_empty(), |m| m.iter().eq(seen)))
     }
 
-    fn finish_with(
-        &mut self,
-        plan: &Plan,
-        pending: PendingCommit,
-        lease: Option<(&Identity, &str)>,
-        edits: Edits,
-    ) -> Result<Outcome> {
+    fn finish_with(&mut self, plan: &Plan, pending: PendingCommit, grants: &Grants, edits: Edits) -> Result<Outcome> {
         let pending = if self.is_current(&pending) {
             pending
         } else {
@@ -618,19 +654,19 @@ impl Database {
             // Conflitto: un altro commit ha cambiato ciò che l'azione ha letto.
             // Sotto il lock di scrittura la nuova esecuzione non può fallire
             // per lo stesso motivo.
-            match self.propose_with(plan, pending.params, lease, &edits)? {
+            match self.propose_with(plan, pending.params, grants, &edits)? {
                 Proposal::Done(outcome) => return Ok(outcome),
                 Proposal::Commit(pending) => pending,
             }
         };
-        self.commit_pending(pending, lease, edits, plan.action.relaxed)
+        self.commit_pending(pending, grants, edits, plan.action.relaxed)
     }
 
     /// Conferma una proposta già verificata sullo stato corrente.
     fn commit_pending(
         &mut self,
         pending: PendingCommit,
-        lease: Option<(&Identity, &str)>,
+        grants: &Grants,
         mut edits: Edits,
         relaxed: bool,
     ) -> Result<Outcome> {
@@ -645,13 +681,11 @@ impl Database {
             ..
         } = pending;
         // Lease e riferimenti possono essere cambiati dopo la proposta.
-        if let Some((id, token)) = lease {
-            self.actors.authorize(id, token)?;
-        }
+        grants.authorize(&self.actors)?;
         self.check_references(&params)?;
         self.schedule_jobs(jobs, &mut edits)?;
         let has_mail = !mail.is_empty();
-        self.build_edits(&changes, &deleted, mail, &mut edits, lease)?;
+        self.build_edits(&changes, &deleted, mail, &mut edits, grants)?;
         let committed = !edits.is_empty() || !changes.is_empty() || !events.is_empty();
         let new_rev = self
             .revision
@@ -682,10 +716,10 @@ impl Database {
         deleted: &BTreeSet<Identity>,
         mail: Vec<(Identity, String, crate::value::Fields, i64)>,
         edits: &mut Edits,
-        lease: Option<(&Identity, &str)>,
+        grants: &Grants,
     ) -> Result<()> {
         for ch in changes {
-            self.actors.guard(&ch.identity, lease)?;
+            self.guard_change(ch, grants)?;
             if deleted.contains(&ch.identity) {
                 edits.retain(|slot, def| !matches!(slot, Slot::Message(id, _) if def.is_some() && id == &ch.identity));
                 self.actors.cleanup(&ch.identity, edits);
@@ -699,6 +733,9 @@ impl Database {
             if let (Slot::Message(_, n), Some(_)) = (slot, value) {
                 seq = seq.max(*n);
             }
+        }
+        for (id, ..) in &mail {
+            self.check_recipient(id)?;
         }
         for (id, name, payload, delay) in mail {
             seq = seq
@@ -718,6 +755,14 @@ impl Database {
             );
         }
         Ok(())
+    }
+
+    pub(crate) fn committed(&self) -> crate::exec::Committed<'_> {
+        crate::exec::Committed {
+            objects: &self.objects,
+            groups: &self.groups,
+            views: &self.views,
+        }
     }
 
     /// Gruppi calcolati (a chiave e dinamici) e versione delle modifiche, una
@@ -778,6 +823,30 @@ impl Database {
             Slot::Policy(ty) => {
                 if let Definition::Policy(policy) = definition {
                     self.persistence.policies.types.insert(ty, policy);
+                }
+            }
+            Slot::Actor(name) => {
+                if let Definition::Actor {
+                    family,
+                    state,
+                    members,
+                    mailbox,
+                } = definition
+                {
+                    self.views.actors.insert(
+                        name,
+                        views::ActorDef {
+                            family,
+                            state,
+                            members,
+                            mailbox,
+                        },
+                    );
+                }
+            }
+            Slot::LeaseEpoch => {
+                if let Definition::Version(v) = definition {
+                    self.actors.epoch_reserved = self.actors.epoch_reserved.max(v);
                 }
             }
             Slot::GroupPolicy(name) => {

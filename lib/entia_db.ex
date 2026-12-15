@@ -279,12 +279,9 @@ defmodule EntiaDB do
 
   defp run_action(db, action, params) do
     {db, action} =
-      case db do
-        %EntiaDB.Lease{db: database, object: obj, token: token} ->
-          {database, {:leased, obj, token, normalize(action)}}
-
-        _ ->
-          {db, normalize(action)}
+      case authority(db) do
+        {database, []} -> {database, normalize(action)}
+        {database, grants} -> {database, {:granted, grants, normalize(action)}}
       end
 
     case Native.execute(db, action, params) do
@@ -577,17 +574,63 @@ defmodule EntiaDB do
   propria policy. In RAM il commit è unico. Un arresto improvviso può lasciare
   su disco solo una parte delle modifiche.
   """
-  @spec write(db(), [tuple()]) :: {:ok, revision()} | {:error, Error.t()}
-  def write(db, ops) when is_list(ops) do
-    with {:ok, revision, _} <- command(db, {:write, ops}), do: {:ok, revision}
-  end
+  @spec write(db() | authority(), [tuple()]) :: {:ok, revision()} | {:error, Error.t()}
+  def write(db, ops) when is_list(ops), do: write(db, ops, [])
 
-  @spec write(db(), [tuple()], keyword()) :: {:ok, revision()} | {:error, Error.t()}
+  @spec write(db() | authority(), [tuple()], keyword()) :: {:ok, revision()} | {:error, Error.t()}
   def write(db, ops, opts) when is_list(ops) do
+    {db, grants} = authority(db)
+    acked = for {:ack, %EntiaDB.Message{} = message} <- ops, do: message
+    # Confermare un messaggio presenta anche la lease con cui è arrivato.
+    grants = Enum.uniq(grants ++ Enum.map(acked, &{&1.lease.object, &1.lease.token}))
+
     with {:ok, config} <- checked(fn -> Keyword.validate!(opts, atomic: true) end),
-         {:ok, revision, _} <- command(db, {:write, ops, config[:atomic]}) do
+         {:ok, ops} <- checked(fn -> Enum.map(ops, &write_op/1) end),
+         {:ok, revision, _} <- command(db, {:write, ops, config[:atomic], grants}) do
+      Enum.each(acked, &EntiaDB.Runtime.acked(&1.lease, &1.id))
       {:ok, revision}
     end
+  end
+
+  # Messaggi nel commit: `{:send, destinatario, nome, payload[, after: ms | at: ms]}`
+  # e `{:ack, %EntiaDB.Message{}}`.
+  defp write_op({:send, target, name, payload}), do: write_op({:send, target, name, payload, []})
+
+  defp write_op({:send, target, name, payload, opts}) do
+    opts = Keyword.validate!(opts, [:after, :at])
+
+    delay =
+      case opts do
+        [after: ms] when is_integer(ms) and ms >= 0 -> ms
+        [at: at] when is_integer(at) -> max(at - System.system_time(:millisecond), 0)
+        [] -> 0
+        _ -> raise ArgumentError, "use one of after: or at:"
+      end
+
+    {:send, target, name, Map.new(payload), delay}
+  end
+
+  defp write_op({:ack, %EntiaDB.Message{lease: lease, id: id}}), do: {:ack, lease.object, id}
+  defp write_op(op), do: op
+
+  @typedoc "Una lease o più lease dello stesso database: l'autorità di chi scrive."
+  @type authority :: EntiaDB.Lease.t() | [EntiaDB.Lease.t(), ...]
+
+  # Database e lease presentate: `{db, [{identità, token}]}`.
+  defp authority(%EntiaDB.Lease{db: db} = lease), do: {db, [{lease.object, lease.token}]}
+
+  defp authority([%EntiaDB.Lease{db: db} | _] = leases),
+    do: {db, Enum.map(leases, &{&1.object, &1.token})}
+
+  defp authority(db), do: {db, []}
+
+  @doc """
+  L'istanza di attore che possiede l'oggetto, `{:actor, nome, chiave}`, oppure
+  `nil` se nessun attore ne possiede il tipo (`DEFINE ACTOR … OWNS GROUP`).
+  """
+  @spec owner(db(), identity()) :: {:ok, {:actor, String.t(), term()} | nil} | {:error, Error.t()}
+  def owner(db, object) do
+    with {:ok, owners} <- read(db, {:owner, object}), do: {:ok, List.first(owners)}
   end
 
   defp read_rows(db, cmd) do
@@ -673,22 +716,55 @@ defmodule EntiaDB do
            checked(fn ->
              [{op, field}] = Keyword.take(opts, [:sum, :count, :min, :max, :avg])
 
-             {:aggregate, name, selector(Keyword.fetch!(opts, :group)), op, field,
-              opts[:group_by]}
+             # `{famiglia, :*}`: un aggregato per ogni gruppo famiglia(chiave).
+             over =
+               case Keyword.fetch!(opts, :group) do
+                 {family, :*} -> {:family, family}
+                 group -> selector(group)
+               end
+
+             {:aggregate, name, over, op, field, opts[:group_by]}
            end) do
       command(db, cmd)
     end
   end
 
-  @doc "Restituisce il valore corrente o una mappa chiave-valore per group_by."
+  @doc """
+  Restituisce il valore corrente o una mappa chiave-valore per group_by.
+  Per un aggregato su una famiglia (`group: {:union, :*}`) restituisce una
+  mappa per chiave del gruppo; `aggregate_value/3` legge un solo gruppo.
+  """
   def aggregate_value(db, name) do
     with {:ok, rows, _} <- snapshot(db, {:aggregate, name}) do
       case rows do
-        [{{:aggregate, _}, %{"value" => v}}] -> {:ok, v}
-        _ -> {:ok, Map.new(rows, fn {_, %{"key" => k, "value" => v}} -> {k, v} end)}
+        [{{:aggregate, _}, %{"value" => v}}] ->
+          {:ok, v}
+
+        _ ->
+          {:ok,
+           Enum.reduce(rows, %{}, fn {_, row}, acc ->
+             case row do
+               %{"group" => g, "key" => k, "value" => v} ->
+                 Map.update(acc, g, %{k => v}, &Map.put(&1, k, v))
+
+               %{"group" => g, "value" => v} ->
+                 Map.put(acc, g, v)
+
+               %{"key" => k, "value" => v} ->
+                 Map.put(acc, k, v)
+             end
+           end)}
       end
     end
   end
+
+  @doc "Il valore di un aggregato su una famiglia per un solo gruppo, `nil` se vuoto."
+  def aggregate_value(db, name, group_key) do
+    with {:ok, values} <- aggregate_value(db, name), do: {:ok, Map.get(values, group_key)}
+  end
+
+  @doc "Le parti di un'istanza di attore: i membri del suo gruppo `MEMBERS`."
+  def actor_members(db, {:actor, _, _} = actor), do: read(db, {:actor_members, actor})
 
   @doc "Legge una proiezione consistente e la revisione con cui proseguire usando since:."
   def snapshot(db, target, opts \\ []) do
@@ -740,7 +816,18 @@ defmodule EntiaDB do
   at: è un istante Unix in ms. La ricorrenza parte dalla conferma precedente.
   Per terminarla confermare con repeat: false.
   """
-  def send(db, target, name, payload \\ %{}, opts \\ []) do
+  def send(db, target, name, payload \\ %{}, opts \\ [])
+
+  # Un attore non è un oggetto: il messaggio passa da write/3, con la policy
+  # della sua mailbox.
+  def send(db, {:actor, _, _} = target, name, payload, opts) do
+    with {:ok, revision} <- write(db, [{:send, target, name, payload, opts}]) do
+      EntiaDB.Runtime.wake(db)
+      {:ok, nil, revision}
+    end
+  end
+
+  def send(db, target, name, payload, opts) do
     with {:ok, cmd} <-
            checked(fn ->
              due =

@@ -21,7 +21,7 @@ use read::{short_read, BatchMaps};
 mod atoms {
     rustler::atoms! {
         ok, error, nil, object, snapshot, delta, resync_required, enter, change, exit, event,
-        registered, wake, command, leased, pending, mail, binary, bytes, demand, aggregate, backup, restore,
+        registered, wake, command, leased, granted, actor, pending, mail, binary, bytes, demand, aggregate, backup, restore,
         metrics, verify_backup, namespace, persistent_history, compressed, cache, cache_page, cache_sync, retry, durable, buffered, memory,
         delta_mode = "delta", reference, materialized,
         get, fetch, fields, info, read, id, identity, revision, version, projection, instance, db_id,
@@ -342,6 +342,14 @@ fn to_identity(term: Term) -> Res<Option<core::Identity>> {
             let key = core::Key::from_value(&to_value(*id)?)?;
             Ok(Some(core::Identity::new(ty, key)))
         }
+        [tag, name, id] if tag.decode::<Atom>().is_ok_and(|a| a == atoms::actor()) => {
+            let name = match to_core(*name, 0)? {
+                core::Term::Str(s) | core::Term::Atom(s) => s,
+                _ => return Err(arg_error("actor names must be strings or atoms")),
+            };
+            let key = core::Key::from_value(&to_value(*id)?)?;
+            Ok(Some(core::db::actor_identity(&name, key)))
+        }
         _ => Ok(None),
     }
 }
@@ -417,6 +425,9 @@ fn encode_identity<'a>(env: Env<'a>, i: &core::Identity) -> Term<'a> {
     }
     if let Some(name) = i.ty.strip_prefix("\0aggregate\0") {
         return (atoms::aggregate(), name, encode_key(env, &i.id)).encode(env);
+    }
+    if let Some(name) = i.ty.strip_prefix(core::db::ACTOR) {
+        return (atoms::actor(), name, encode_key(env, &i.id)).encode(env);
     }
     make_tuple(
         env,
@@ -1081,21 +1092,38 @@ fn execute_db<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, action: Term<'a>, 
         }
         return Ok((atoms::ok(), reply, rev).encode(env));
     }
-    let mut lease = None;
+    // `{:leased, identità, token, azione}` oppure `{:granted, [{identità, token}], azione}`.
+    let mut grants = core::Grants::default();
     let mut action = action;
     if let Ok(parts) = get_tuple(action) {
-        if let [head, id, token, inner] = parts.as_slice() {
-            if head.decode::<Atom>().is_ok_and(|a| a == atoms::leased()) {
-                lease = Some((
+        match parts.as_slice() {
+            [head, id, token, inner] if head.decode::<Atom>().is_ok_and(|a| a == atoms::leased()) => {
+                grants.0.push((
                     to_identity(*id)?.ok_or_else(|| arg_error("expected lease identity"))?,
                     token.decode::<String>().map_err(|_| arg_error("invalid token"))?,
                 ));
                 action = *inner;
             }
+            [head, list, inner] if head.decode::<Atom>().is_ok_and(|a| a == atoms::granted()) => {
+                for item in list
+                    .decode::<Vec<Term>>()
+                    .map_err(|_| arg_error("expected a list of leases"))?
+                {
+                    match get_tuple(item).ok().as_deref() {
+                        Some([id, token]) => grants.0.push((
+                            to_identity(*id)?.ok_or_else(|| arg_error("expected lease identity"))?,
+                            token.decode::<String>().map_err(|_| arg_error("invalid token"))?,
+                        )),
+                        _ => return Err(arg_error("expected {identity, token}")),
+                    }
+                }
+                action = *inner;
+            }
+            _ => {}
         }
     }
     // Le dichiarazioni del catalogo sono serializzate insieme ai commit.
-    if lease.is_none() && action.is_binary() {
+    if grants.0.is_empty() && action.is_binary() {
         let text: String = action
             .decode()
             .map_err(|_| core::Error::new("type_error", core::Phase::Parse, "action text must be valid UTF-8"))?;
@@ -1148,17 +1176,20 @@ fn execute_db<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, action: Term<'a>, 
     } else {
         prepared.as_ref().unwrap()
     };
-    let lease = lease.as_ref().map(|(i, t)| (i, t.as_str()));
     // Fase parallela: l'azione gira sotto il lock di lettura, insieme alle
     // altre. Solo se ha effetti si prende il lock di scrittura per il commit.
-    let proposal = db.read_db().as_ref().ok_or_else(closed)?.propose(plan, params, lease)?;
+    let proposal = db
+        .read_db()
+        .as_ref()
+        .ok_or_else(closed)?
+        .propose(plan, params, &grants)?;
     let (outcome, wake) = match proposal {
         core::db::Proposal::Done(outcome) => (outcome, false),
         core::db::Proposal::Commit(pending) => {
             let mut state = Session::new(env, db);
             let (slot, subs) = state.parts();
             let database = slot.as_mut().ok_or_else(closed)?;
-            let mut outcome = database.finish(plan, pending, lease)?;
+            let mut outcome = database.finish(plan, pending, &grants)?;
             let wake = database.take_wakeup();
             let notifications = std::mem::take(&mut outcome.notifications);
             deliver(env, db, slot, subs, notifications);

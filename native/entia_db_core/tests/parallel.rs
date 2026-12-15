@@ -18,7 +18,7 @@ fn counter(db: &Database, id: i64) -> Value {
 }
 
 fn pending(db: &Database, plan: &Plan, params: Params) -> entia_db_core::db::PendingCommit {
-    match db.propose(plan, params, None).unwrap() {
+    match db.propose(plan, params, &Grants::default()).unwrap() {
         Proposal::Commit(p) => p,
         Proposal::Done(o) => panic!("expected a commit, got {o:?}"),
     }
@@ -34,7 +34,7 @@ fn a_stale_proposal_is_executed_again_without_losing_updates() {
         .unwrap();
     let stale = pending(&db, &plan, Params::new());
     run(&mut db, "INCREASE counter(1).n BY 10");
-    let out = db.finish(&plan, stale, None).unwrap();
+    let out = db.finish(&plan, stale, &Grants::default()).unwrap();
     assert_eq!(value(&out), Value::Int(11), "re-executed on the committed state");
     assert_eq!(counter(&db, 1), Value::Int(11));
 }
@@ -50,7 +50,7 @@ fn a_proposal_on_untouched_objects_commits_as_is() {
     let plan = db.prepare_text("INCREASE counter(1).n BY 1").unwrap();
     let p = pending(&db, &plan, Params::new());
     run(&mut db, "INCREASE counter(2).n BY 5");
-    db.finish(&plan, p, None).unwrap();
+    db.finish(&plan, p, &Grants::default()).unwrap();
     assert_eq!((counter(&db, 1), counter(&db, 2)), (Value::Int(1), Value::Int(5)));
 }
 
@@ -62,7 +62,7 @@ fn a_catalog_change_between_proposal_and_commit_is_honoured() {
     let p = pending(&db, &plan, Params::new());
     db.catalog_text("DEFINE RULE mark ON item CREATE DO SET $self.marked TO true END")
         .unwrap();
-    db.finish(&plan, p, None).unwrap();
+    db.finish(&plan, p, &Grants::default()).unwrap();
     let item = db.object(&Identity::new("item", Key::Int(1))).unwrap();
     assert_eq!(item.fields.get("marked"), Some(&Value::Bool(true)));
 }
@@ -80,7 +80,10 @@ fn read_only_actions_finish_during_the_proposal() {
     ] {
         let plan = db.prepare_text(text).unwrap();
         assert!(
-            matches!(db.propose(&plan, Params::new(), None).unwrap(), Proposal::Done(_)),
+            matches!(
+                db.propose(&plan, Params::new(), &Grants::default()).unwrap(),
+                Proposal::Done(_)
+            ),
             "{text}"
         );
     }
@@ -100,9 +103,13 @@ fn parallel_writers_on_one_object_are_serializable() {
             let (db, plan) = (Arc::clone(&db), Arc::clone(&plan));
             std::thread::spawn(move || {
                 for _ in 0..50 {
-                    let proposal = db.read().unwrap().propose(&plan, Params::new(), None).unwrap();
+                    let proposal = db
+                        .read()
+                        .unwrap()
+                        .propose(&plan, Params::new(), &Grants::default())
+                        .unwrap();
                     if let Proposal::Commit(p) = proposal {
-                        db.write().unwrap().finish(&plan, p, None).unwrap();
+                        db.write().unwrap().finish(&plan, p, &Grants::default()).unwrap();
                     }
                 }
             })

@@ -212,7 +212,11 @@ pub fn is_catalog(src: &str) -> bool {
     }
     let (kind, _) = word(rest);
     kind.eq_ignore_ascii_case("RULE")
-        || (define && (kind.eq_ignore_ascii_case("TYPE") || kind.eq_ignore_ascii_case("GROUP")))
+        || (define
+            && (kind.eq_ignore_ascii_case("TYPE")
+                || kind.eq_ignore_ascii_case("GROUP")
+                || kind.eq_ignore_ascii_case("ACTOR")
+                || kind.eq_ignore_ascii_case("AGGREGATE")))
 }
 
 /// Analizza le dichiarazioni di persistenza, `DEFINE RULE …` o `DROP RULE nome`.
@@ -238,20 +242,31 @@ pub fn parse_catalog(src: &str) -> Result<CatalogStmt> {
         return Ok(CatalogStmt::DropRule(name));
     }
     p.expect_kw("DEFINE")?;
-    if p.at_kw("TYPE") || p.at_kw("GROUP") {
-        let (mut groups, mut policies) = (Vec::new(), Vec::new());
+    if p.at_kw("TYPE") || p.at_kw("GROUP") || p.at_kw("ACTOR") || p.at_kw("AGGREGATE") {
+        let (mut groups, mut actors, mut aggregates, mut policies) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         loop {
-            if groups.len() + policies.len() >= limits::MAX_STATEMENTS {
+            if groups.len() + actors.len() + aggregates.len() + policies.len() >= limits::MAX_STATEMENTS {
                 return Err(Error::new("limit_exceeded", Phase::Parse, "too many declarations").at(p.pos()));
             }
-            p.declaration(&mut groups, &mut policies)?;
+            if p.eat_kw("ACTOR") {
+                actors.push(p.actor()?);
+            } else if p.eat_kw("AGGREGATE") {
+                aggregates.push(p.aggregate()?);
+            } else {
+                p.declaration(&mut groups, &mut policies)?;
+            }
             p.skip_semis();
             if !p.eat_kw("DEFINE") {
                 break;
             }
         }
         p.expect_eof()?;
-        return Ok(CatalogStmt::Declarations { groups, policies });
+        return Ok(CatalogStmt::Declarations {
+            groups,
+            actors,
+            aggregates,
+            policies,
+        });
     }
     p.expect_kw("RULE")?;
     let name = p.name("a rule name")?;
@@ -458,6 +473,86 @@ impl Parser {
         }
     }
 
+    /// `nome OP [campo] [BY campo] OVER GROUP g(chiave) | g(*)`, dopo
+    /// `DEFINE AGGREGATE`. OP è COUNT, SUM, MIN, MAX o AVG.
+    fn aggregate(&mut self) -> Result<AggregateDecl> {
+        let name = self.name("an aggregate name")?;
+        let op = self.name("COUNT, SUM, MIN, MAX or AVG")?.to_ascii_lowercase();
+        if !matches!(op.as_str(), "count" | "sum" | "min" | "max" | "avg") {
+            return Err(self.err("expected COUNT, SUM, MIN, MAX or AVG"));
+        }
+        let field = if self.at_kw("BY") || self.at_kw("OVER") {
+            None
+        } else {
+            Some(self.name("a field name")?)
+        };
+        let by = if self.eat_kw("BY") {
+            Some(self.name("a field name")?)
+        } else {
+            None
+        };
+        self.expect_kw("OVER")?;
+        self.expect_kw("GROUP")?;
+        let family = self.name("a group name")?;
+        self.expect(Tok::LParen)?;
+        let over = if *self.peek() == Tok::Star {
+            self.next();
+            AggregateOver::Family(family)
+        } else {
+            AggregateOver::Group(crate::value::Group::new(family.as_str(), self.literal_key()?))
+        };
+        self.expect(Tok::RParen)?;
+        Ok(AggregateDecl {
+            name,
+            over,
+            op,
+            field,
+            by,
+        })
+    }
+
+    /// `nome [OWNS GROUP f] [STATE tipi] [MEMBERS GROUP f] [MAILBOX policy] END`.
+    fn actor(&mut self) -> Result<ActorDecl> {
+        let name = self.name("an actor name")?;
+        let mut family = None;
+        let mut mailbox = None;
+        let mut state = Vec::new();
+        let mut members = None;
+        loop {
+            if self.at_kw("OWNS") && family.is_none() {
+                self.next();
+                self.expect_kw("GROUP")?;
+                family = Some(self.name("a keyed group name")?);
+            } else if self.at_kw("STATE") && state.is_empty() {
+                self.next();
+                state.push(self.name("an object type")?);
+                while *self.peek() == Tok::Comma {
+                    self.next();
+                    state.push(self.name("an object type")?);
+                }
+            } else if self.at_kw("MEMBERS") && members.is_none() {
+                self.next();
+                self.expect_kw("GROUP")?;
+                members = Some(self.name("a keyed group name")?);
+            } else if self.at_kw("MAILBOX") && mailbox.is_none() {
+                self.next();
+                mailbox = Some(self.policy_value()?);
+            } else {
+                break;
+            }
+        }
+        if !self.eat_kw("END") {
+            return Err(self.err("expected OWNS GROUP, STATE, MEMBERS GROUP, MAILBOX or END"));
+        }
+        Ok(ActorDecl {
+            name,
+            family,
+            state,
+            members,
+            mailbox: mailbox.unwrap_or(crate::db::catalog::Policy::Durable),
+        })
+    }
+
     /// `TYPE nome PERSIST …`, `GROUP nome PERSIST …` oppure
     /// `GROUP nome BY campo FOR tipo, … [PERSIST …]`.
     fn declaration(&mut self, groups: &mut Vec<KeyedDecl>, policies: &mut Vec<PolicyDecl>) -> Result<()> {
@@ -487,10 +582,10 @@ impl Parser {
         Ok(())
     }
 
-    fn policy(&mut self, name: String, group: bool) -> Result<PolicyDecl> {
-        use crate::db::catalog::{GroupMode, Policy};
-        self.expect_kw("PERSIST")?;
-        let policy = if self.eat_kw("DURABLE") {
+    /// `DURABLE`, `MEMORY` oppure `BUFFERED <n> MS`.
+    fn policy_value(&mut self) -> Result<crate::db::catalog::Policy> {
+        use crate::db::catalog::Policy;
+        Ok(if self.eat_kw("DURABLE") {
             Policy::Durable
         } else if self.eat_kw("MEMORY") {
             Policy::Memory
@@ -504,7 +599,13 @@ impl Parser {
             Policy::Buffered(ms)
         } else {
             return Err(self.err("expected DURABLE, MEMORY or BUFFERED <n> MS"));
-        };
+        })
+    }
+
+    fn policy(&mut self, name: String, group: bool) -> Result<PolicyDecl> {
+        use crate::db::catalog::{GroupMode, Policy};
+        self.expect_kw("PERSIST")?;
+        let policy = self.policy_value()?;
         let group = if !group {
             None
         } else if self.eat_kw("OVERRIDE") {
@@ -637,6 +738,34 @@ impl Parser {
                     to: self.group()?,
                 }
             }
+            "FOR" => {
+                self.expect_kw("EACH")?;
+                let ty = match self.peek() {
+                    Tok::Ident(_) => Some(self.name("an object type")?),
+                    _ => None,
+                };
+                let var = match self.next() {
+                    Tok::Param(name) => name,
+                    _ => {
+                        self.i -= 1;
+                        return Err(self.err("expected a `$variable`"));
+                    }
+                };
+                self.expect_kw("IN")?;
+                let group = self.group()?;
+                self.expect_kw("DO")?;
+                let mut body = Vec::new();
+                self.skip_semis();
+                while !self.at_kw("END") {
+                    if self.peek() == &Tok::Eof {
+                        return Err(self.err("expected `END` to close `FOR EACH`"));
+                    }
+                    body.push(self.stmt()?);
+                    self.skip_semis();
+                }
+                self.expect_kw("END")?;
+                StmtKind::ForEach { ty, var, group, body }
+            }
             "SEND" => {
                 let name = match self.next() {
                     Tok::Str(s) | Tok::Ident(s) => s,
@@ -747,6 +876,22 @@ impl Parser {
             Tok::Param(name) => {
                 self.next();
                 Ok(Target::Param(name))
+            }
+            // `ACTOR nome(chiave)`: un'istanza di attore, destinataria di SEND.
+            Tok::Ident(kw)
+                if kw.eq_ignore_ascii_case("ACTOR")
+                    && matches!(self.peek_at(1), Tok::Ident(_))
+                    && *self.peek_at(2) == Tok::LParen =>
+            {
+                self.next();
+                let name = self.name("an actor name")?;
+                self.expect(Tok::LParen)?;
+                let id = self.expr()?;
+                self.expect(Tok::RParen)?;
+                Ok(Target::Literal {
+                    ty: format!("{}{name}", crate::db::ACTOR),
+                    id: Box::new(id),
+                })
             }
             Tok::Ident(ty) if *self.peek_at(1) == Tok::LParen => {
                 self.next();
@@ -977,6 +1122,36 @@ impl Parser {
             Tok::Ident(w) if w.eq_ignore_ascii_case("NULL") => {
                 self.next();
                 Ok(Expr::Lit(Value::Null))
+            }
+            Tok::Ident(w)
+                if ["SUM", "COUNT", "MIN", "MAX", "AVG"].contains(&w.to_ascii_uppercase().as_str())
+                    && !matches!(self.peek_at(1), Tok::LParen | Tok::Dot) =>
+            {
+                self.next();
+                let op = w.to_ascii_lowercase();
+                let (ty, field) = if self.at_kw("IN") {
+                    (None, None)
+                } else {
+                    let first = self.name("a field or an object type")?;
+                    if op == "count" {
+                        (Some(first), None)
+                    } else if *self.peek() == Tok::Dot {
+                        self.next();
+                        (Some(first), Some(self.name("a field name")?))
+                    } else {
+                        (None, Some(first))
+                    }
+                };
+                if op != "count" && field.is_none() {
+                    return Err(self.err(format!("{} needs a field", op.to_ascii_uppercase())));
+                }
+                self.expect_kw("IN")?;
+                Ok(Expr::Reduce {
+                    op,
+                    ty,
+                    field,
+                    group: Box::new(self.group()?),
+                })
             }
             Tok::Ident(w) if w.eq_ignore_ascii_case("EXISTS") => {
                 self.next();
