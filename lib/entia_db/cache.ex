@@ -29,7 +29,9 @@ defmodule EntiaDB.Cache do
   @spec fetch(EntiaDB.db(), term()) :: {:ok, Subscription.t()} | :error
   def fetch(db, name) do
     case Registry.lookup(EntiaDB.Processes, {:cache, db, {:named, name}}) do
-      [{_, %Subscription{} = view}] -> {:ok, view}
+      # Registry drops a stopped cache asynchronously: right after close/1
+      # the entry can still be there for a dead process.
+      [{pid, %Subscription{} = view}] -> if Process.alive?(pid), do: {:ok, view}, else: :error
       _ -> :error
     end
   end

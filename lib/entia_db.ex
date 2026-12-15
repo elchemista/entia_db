@@ -108,8 +108,7 @@ defmodule EntiaDB do
   Include il catalogo e le scritture `:buffered` ancora in attesa, che vengono
   rese durevoli anche nell'originale. Con `compression: :gzip` comprime il file.
   Include lo storico persistente, i servizi durevoli e la coda AFTER COMMIT.
-  Include gli oggetti `:memory` solo se l'ultima scrittura è stata salvata
-  da un commit con policy più forte. Esclude lo storico solo in RAM,
+  Esclude gli oggetti `:memory`, lo storico solo in RAM,
   le sottoscrizioni e i lease.
   Se il file esiste, restituisce l'errore `:already_exists`.
   """
@@ -244,7 +243,8 @@ defmodule EntiaDB do
   ha modificato nulla. Con `VALIDATE` e `SIMULATE` non avviene alcun commit.
 
   `ATOMIC` equivale a `ATOMIC STRONGEST`. La policy più durevole si applica
-  a tutte le modifiche, anche agli oggetti `MEMORY`. Con `ATOMIC RELAXED`
+  a tutte le modifiche persistenti; gli oggetti `MEMORY` restano sempre e
+  solo in RAM. Con `ATOMIC RELAXED`
   ogni oggetto mantiene la propria policy e dopo un arresto può rimanere
   solo una parte delle modifiche su disco.
 
@@ -572,8 +572,8 @@ defmodule EntiaDB do
 
   Un controllo fallito restituisce `:revision_conflict` senza scrivere nulla.
   Indici unici, regole e sottoscrizioni si comportano come per `execute/3`.
-  Di norma l'intero commit usa la policy più forte, anche per gli oggetti
-  `:memory`. Con `atomic: false` (EAL `ATOMIC RELAXED`) ogni oggetto usa la
+  Di norma l'intero commit usa la policy più forte; gli oggetti `:memory`
+  non vanno mai su disco. Con `atomic: false` (EAL `ATOMIC RELAXED`) ogni oggetto usa la
   propria policy. In RAM il commit è unico. Un arresto improvviso può lasciare
   su disco solo una parte delle modifiche.
   """
