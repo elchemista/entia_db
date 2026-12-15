@@ -143,6 +143,10 @@ object `<type>(<key>)`, and its members inherit that object's keyed groups,
 over several levels. When the container changes group, the engine moves its
 members in the same commit; nothing is copied into the members. Inherited
 memberships cannot be changed with `JOIN`/`LEAVE` (`keyed_group`).
+Within an `ATOMIC` block, membership checks, loops and reductions already
+see earlier changes to ancestors. The catalog rejects cycles and ambiguous
+paths to the same family. A transfer uses the current descendants at commit,
+preserving concurrent edits to their fields.
 
 ```text
 DEFINE GROUP empire BY player_id FOR fleet

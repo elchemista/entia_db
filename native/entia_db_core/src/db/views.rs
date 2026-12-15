@@ -78,6 +78,7 @@ struct Rule {
 
 #[derive(Default)]
 pub(super) struct Views {
+    pub(super) hierarchy: hierarchy::Hierarchy,
     pub types: HashMap<String, BTreeSet<Identity>>,
     indexes: HashMap<String, BTreeMap<Vec<String>, Index>>,
     rules: HashMap<String, BTreeMap<String, Vec<Rule>>>,
@@ -100,6 +101,12 @@ pub(super) struct Views {
 impl crate::exec::Classify for Views {
     fn classify(&self, id: &Identity, before: Option<&Record>, record: &mut Record) {
         Views::classify(self, id, before, record);
+    }
+    fn parent(&self, ty: &str, family: &str) -> Option<(&str, &str)> {
+        self.hierarchy.parent(ty, family)
+    }
+    fn child_groups(&self, ty: &str) -> &[String] {
+        self.hierarchy.children(ty)
     }
 }
 
@@ -224,8 +231,8 @@ impl Views {
     pub fn check_keyed(&self, id: &Identity, before: Option<&Record>, after: &Record) -> Result<()> {
         let family =
             |name: &str, r: &Record| -> Vec<Group> { r.groups.iter().filter(|g| g.name == name).cloned().collect() };
-        for name in self.inherited_families(id.ty.as_str()) {
-            if family(&name, after) != before.map(|b| family(&name, b)).unwrap_or_default() {
+        for name in self.hierarchy.inherited(id.ty.as_str()) {
+            if family(name, after) != before.map(|b| family(name, b)).unwrap_or_default() {
                 return Err(fail(
                     "keyed_group",
                     format!(
@@ -251,47 +258,12 @@ impl Views {
         Ok(())
     }
 
-    /// Famiglie che un tipo eredita dai contenitori (`WITHIN`), anche su più
-    /// livelli: i gruppi a chiave dell'oggetto che contiene il suo gruppo.
-    pub fn inherited_families(&self, ty: &str) -> BTreeSet<String> {
-        let mut out = BTreeSet::new();
-        if self.within.is_empty() {
-            return out;
-        }
-        let own: BTreeSet<&str> = self
-            .keyed_by_type
-            .get(ty)
-            .into_iter()
-            .flatten()
-            .map(|(name, _)| name.as_str())
-            .collect();
-        let mut stack = vec![ty.to_string()];
-        let mut seen = BTreeSet::new();
-        while let Some(t) = stack.pop() {
-            if !seen.insert(t.clone()) {
-                continue;
-            }
-            for (family, parent) in &self.within {
-                if !self.keyed.get(family).is_some_and(|(_, types)| types.contains(&t)) {
-                    continue;
-                }
-                for (name, _) in self.keyed_by_type.get(parent.as_str()).into_iter().flatten() {
-                    if !own.contains(name.as_str()) {
-                        out.insert(name.clone());
-                    }
-                }
-                stack.push(parent.clone());
-            }
-        }
-        out
-    }
-
     /// Il tipo appartiene alla famiglia, direttamente o per eredità.
     pub fn in_family(&self, ty: &str, family: &str) -> bool {
         self.keyed
             .get(family)
             .is_some_and(|(_, types)| types.iter().any(|t| t == ty))
-            || self.inherited_families(ty).contains(family)
+            || self.hierarchy.parent(ty, family).is_some()
     }
 
     /// Ricalcola le appartenenze a chiave di un record.
@@ -487,43 +459,41 @@ impl Database {
                 }
             }
         }
-        // Una ridefinizione non può dare a un tipo un secondo proprietario.
-        if !self.views.actors.is_empty() {
-            let mut keyed = self.views.keyed.clone();
-            for d in decls {
-                keyed.insert(d.name.clone(), (d.field.clone(), d.types.clone()));
-            }
-            super::ownership::check_single_owner(&self.views.actors, &keyed)?;
-        }
         Ok(())
     }
 
-    /// Installa o ridefinisce i gruppi a chiave. Gli oggetti esistenti
-    /// entrano, cambiano o lasciano i loro gruppi nello stesso commit, come
-    /// per una scrittura qualsiasi. Una dichiarazione identica non fa nulla.
-    pub(super) fn define_keyed(&mut self, decls: Vec<crate::ast::KeyedDecl>) -> Result<Outcome> {
-        self.validate_keyed(&decls)?;
+    /// Compila il nuovo albero a parte. Appartenenze dirette, ereditate e
+    /// vincoli di proprietà devono entrare nella stessa revisione.
+    pub(super) fn stage_groups(
+        &self,
+        groups: Vec<crate::ast::KeyedDecl>,
+        actors: &[crate::ast::ActorDecl],
+    ) -> Result<(Vec<Change>, Edits, hierarchy::Hierarchy)> {
+        self.validate_keyed(&groups)?;
+        let mut next = Views {
+            keyed: self.views.keyed.clone(),
+            within: self.views.within.clone(),
+            actors: self.views.actors.clone(),
+            ..Default::default()
+        };
         let mut edits = Edits::new();
-        let mut rows: BTreeMap<Identity, Record> = BTreeMap::new();
-        for d in decls {
-            if self.views.within.get(&d.name) != d.within.as_ref() {
-                edits.insert(Slot::Within(d.name.clone()), d.within.clone().map(Definition::Within));
-            }
-            let old = match self.views.keyed.get(&d.name) {
-                Some((field, types)) if *field == d.field && *types == d.types => continue,
-                Some((_, types)) => types.clone(),
-                None => Vec::new(),
-            };
-            for ty in old.iter().chain(&d.types) {
-                let keyed = d.types.contains(ty);
-                for id in self.views.types.get(ty).into_iter().flatten() {
-                    let r = rows.entry(id.clone()).or_insert_with(|| self.objects[id].clone());
-                    r.groups.retain(|g| g.name != d.name.as_str());
-                    if let Some(g) = keyed.then(|| Views::keyed_group(&d.name, &d.field, r)).flatten() {
-                        r.groups.insert(g);
-                    }
+        for d in groups {
+            if next.within.get(&d.name) != d.within.as_ref() {
+                if let Some(parent) = &d.within {
+                    next.within.insert(d.name.clone(), parent.clone());
+                } else {
+                    next.within.remove(&d.name);
                 }
+                edits.insert(Slot::Within(d.name.clone()), d.within.map(Definition::Within));
             }
+            if next
+                .keyed
+                .get(&d.name)
+                .is_some_and(|(field, types)| *field == d.field && *types == d.types)
+            {
+                continue;
+            }
+            next.keyed.insert(d.name.clone(), (d.field.clone(), d.types.clone()));
             edits.insert(
                 Slot::Keyed(d.name),
                 Some(Definition::Keyed {
@@ -532,39 +502,58 @@ impl Database {
                 }),
             );
         }
+        next.hierarchy = hierarchy::Hierarchy::build(&next.keyed, &next.within)?;
+        self.stage_actors(actors, &mut next, &mut edits)?;
+        let mut changes = Vec::new();
         if edits.is_empty() {
-            return Ok(Outcome {
-                output: Output::None,
-                revision: self.revision,
-                committed: false,
-                notifications: Vec::new(),
-            });
+            return Ok((changes, edits, next.hierarchy));
         }
-        // Versione già assegnata: il commit non ricontrolla queste
-        // appartenenze con la definizione precedente.
-        let new_rev = self
+        for (name, (field, types)) in &next.keyed {
+            for ty in types {
+                next.keyed_by_type
+                    .entry(ty.clone())
+                    .or_default()
+                    .push((name.clone(), field.clone()));
+            }
+        }
+        let rev = self
             .revision
             .checked_add(1)
             .ok_or_else(|| fail("overflow", "revision exhausted"))?;
-        let changes = rows
-            .into_iter()
-            .filter(|(id, r)| self.objects[id].groups != r.groups)
-            .map(|(id, mut after)| {
-                after.version = new_rev;
-                Change {
-                    before: self.objects.get(&id).cloned(),
-                    identity: id,
+        for (ty, ids) in &self.views.types {
+            if !self.views.keyed_by_type.contains_key(ty) && !next.keyed_by_type.contains_key(ty) {
+                continue;
+            }
+            for id in ids {
+                let current = &self.objects[id];
+                let mut after = current.clone();
+                after
+                    .groups
+                    .retain(|group| !self.views.in_family(ty, &group.name) || next.in_family(ty, &group.name));
+                next.assign_keyed(id, &mut after);
+                after.version = rev;
+                changes.push(Change {
+                    identity: id.clone(),
+                    before: Some(current.clone()),
                     after: Some(after),
+                });
+            }
+        }
+        next.hierarchy.propagate(self, &mut changes, rev);
+        for change in &changes {
+            let before = change.before.as_ref().unwrap();
+            let after = change.after.as_ref().unwrap();
+            let old = self.views.owners(&change.identity, before)?;
+            let new = next.owners(&change.identity, after)?;
+            if old != new || after.groups != before.groups {
+                self.actors.guard(&change.identity, None)?;
+                for owner in old.iter().chain(&new) {
+                    self.actors.guard(owner, None)?;
                 }
-            })
-            .collect();
-        self.commit(
-            changes,
-            Vec::new(),
-            edits,
-            Output::None,
-            persistence::CommitKind::Strongest,
-        )
+            }
+        }
+        changes.retain(|ch| ch.before.as_ref().map(|r| &r.groups) != ch.after.as_ref().map(|r| &r.groups));
+        Ok((changes, edits, next.hierarchy))
     }
 
     pub(super) fn install_view(&mut self, slot: Slot, def: Definition) {
@@ -613,29 +602,6 @@ impl Database {
                         .entry(ty.clone())
                         .or_default()
                         .push((name.clone(), field.clone()));
-                }
-                // Le appartenenze sono già nei record salvati o nelle
-                // modifiche dello stesso commit: qui si allinea solo la RAM.
-                for ty in &types {
-                    let ids: Vec<Identity> = self.views.types.get(ty).into_iter().flatten().cloned().collect();
-                    for id in ids {
-                        let r = self.objects.get_mut(&id).unwrap();
-                        let old = r.groups.clone();
-                        self.views.assign_keyed(&id, r);
-                        if r.groups != old {
-                            for g in old.iter() {
-                                if let Some(set) = self.groups.get_mut(g) {
-                                    set.remove(&id);
-                                    if set.is_empty() {
-                                        self.groups.remove(g);
-                                    }
-                                }
-                            }
-                            for g in r.groups.iter() {
-                                self.groups.entry(g.clone()).or_default().insert(id.clone());
-                            }
-                        }
-                    }
                 }
                 self.views.keyed.insert(name, (field, types));
             }

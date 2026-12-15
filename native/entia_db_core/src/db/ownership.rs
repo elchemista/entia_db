@@ -33,44 +33,38 @@ pub(super) fn describe(id: &Identity) -> String {
 
 /// Ogni tipo ha al più un proprietario di scrittura: un solo attore, e una
 /// sola via (`OWNS GROUP` oppure `STATE`).
-pub(super) fn check_single_owner(
-    actors: &BTreeMap<String, views::ActorDef>,
-    keyed: &BTreeMap<String, (String, Vec<String>)>,
-) -> Result<()> {
-    let mut owner_of: BTreeMap<&str, &str> = BTreeMap::new();
-    for (actor, def) in actors {
-        let owned = def
-            .family
-            .as_ref()
-            .and_then(|f| keyed.get(f))
-            .map(|(_, types)| types)
-            .into_iter()
-            .flatten()
-            .chain(&def.state);
-        for ty in owned {
-            if let Some(other) = owner_of.insert(ty, actor) {
-                return Err(fail(
-                    "already_exists",
-                    format!("type `{ty}` would have two write owners (`{other}` and `{actor}`)"),
-                ));
+impl views::Views {
+    pub(super) fn check_single_owner(&self) -> Result<()> {
+        let mut owners = BTreeMap::new();
+        let types: BTreeSet<_> = self.keyed.values().flat_map(|(_, types)| types.iter()).collect();
+        for (actor, def) in &self.actors {
+            let owned = types
+                .iter()
+                .copied()
+                .filter(|ty| def.family.as_ref().is_some_and(|family| self.in_family(ty, family)));
+            for ty in owned.chain(&def.state) {
+                if let Some(other) = owners.insert(ty, actor) {
+                    return Err(fail(
+                        "already_exists",
+                        format!("type `{ty}` would have two write owners (`{other}` and `{actor}`)"),
+                    ));
+                }
             }
         }
+        Ok(())
     }
-    Ok(())
-}
 
-impl Database {
     /// Istanze di attori proprietarie del record, una per attore che ne copre
     /// il tipo. Fallisce se il tipo è posseduto e manca una chiave valida.
-    fn owners(&self, id: &Identity, r: &Record) -> Result<Vec<Identity>> {
+    pub(super) fn owners(&self, id: &Identity, r: &Record) -> Result<Vec<Identity>> {
         let mut out = Vec::new();
-        for (actor, def) in &self.views.actors {
+        for (actor, def) in &self.actors {
             // Lo stato proprio: `tipo(chiave)` appartiene a `attore(chiave)`.
             if def.state.iter().any(|t| t == id.ty.as_str()) {
                 out.push(actor_identity(actor, id.id.clone()));
             }
             let Some(family) = &def.family else { continue };
-            if !self.views.in_family(id.ty.as_str(), family) {
+            if !self.in_family(id.ty.as_str(), family) {
                 continue;
             }
             // Il gruppo della famiglia, proprio o ereditato dal contenitore.
@@ -86,11 +80,13 @@ impl Database {
         }
         Ok(out)
     }
+}
 
+impl Database {
     /// Il proprietario dell'oggetto, se un attore lo possiede.
     pub fn owner_of(&self, id: &Identity) -> Result<Option<Identity>> {
         let r = self.existing(id)?;
-        Ok(self.owners(id, r)?.into_iter().next())
+        Ok(self.views.owners(id, r)?.into_iter().next())
     }
 
     /// Ogni modifica rispetta il lease dell'oggetto e quelli dei proprietari
@@ -108,10 +104,10 @@ impl Database {
         let mut owners = BTreeSet::new();
         if let Some(before) = &ch.before {
             // Un oggetto precedente all'attore può non avere ancora la chiave.
-            owners.extend(self.owners(&ch.identity, before).unwrap_or_default());
+            owners.extend(self.views.owners(&ch.identity, before).unwrap_or_default());
         }
         if let Some(after) = &ch.after {
-            owners.extend(self.owners(&ch.identity, after)?);
+            owners.extend(self.views.owners(&ch.identity, after)?);
         }
         for owner in &owners {
             self.actors.guard(owner, grants.token(owner))?;
@@ -122,7 +118,7 @@ impl Database {
     /// Rifiuta nomi ripetuti, famiglie senza gruppo a chiave e famiglie già
     /// possedute da un altro attore. `groups` sono i gruppi a chiave dichiarati
     /// nello stesso blocco.
-    pub(super) fn validate_actors(&self, decls: &[ActorDecl], groups: &[crate::ast::KeyedDecl]) -> Result<()> {
+    pub(super) fn stage_actors(&self, decls: &[ActorDecl], next: &mut views::Views, edits: &mut Edits) -> Result<()> {
         let mut names = BTreeSet::new();
         for d in decls {
             check_name_len(&d.name, "actor")?;
@@ -136,7 +132,7 @@ impl Database {
                 return Err(fail("invalid_param", "invalid mailbox policy"));
             }
             for family in d.members.iter().chain(&d.family) {
-                if !self.views.keyed.contains_key(family) && !groups.iter().any(|g| &g.name == family) {
+                if !next.keyed.contains_key(family) {
                     return Err(fail(
                         "invalid_param",
                         format!(
@@ -177,35 +173,11 @@ impl Database {
                 ));
             }
         }
-        let mut actors = self.views.actors.clone();
-        for d in decls {
-            actors.insert(
-                d.name.clone(),
-                views::ActorDef {
-                    family: d.family.clone(),
-                    state: d.state.clone(),
-                    members: d.members.clone(),
-                    mailbox: d.mailbox,
-                },
-            );
-        }
-        let mut keyed = self.views.keyed.clone();
-        for g in groups {
-            keyed.insert(g.name.clone(), (g.field.clone(), g.types.clone()));
-        }
-        check_single_owner(&actors, &keyed)
-    }
-
-    /// Installa o ridefinisce gli attori. Ogni oggetto dei tipi posseduti deve
-    /// già avere una chiave valida; un attore con lease attivi non cambia.
-    pub(super) fn define_actors(&mut self, decls: Vec<ActorDecl>) -> Result<Outcome> {
-        self.validate_actors(&decls, &[])?;
-        let mut edits = Edits::new();
         for d in decls {
             let def = views::ActorDef {
-                family: d.family,
-                state: d.state,
-                members: d.members,
+                family: d.family.clone(),
+                state: d.state.clone(),
+                members: d.members.clone(),
                 mailbox: d.mailbox,
             };
             if self.views.actors.get(&d.name) == Some(&def) {
@@ -220,30 +192,9 @@ impl Database {
             {
                 return Err(fail("lease_busy", format!("actor `{}` has active leases", d.name)));
             }
-            if let Some(family) = &def.family {
-                let types: Vec<String> = self
-                    .views
-                    .types
-                    .keys()
-                    .filter(|t| self.views.in_family(t, family))
-                    .cloned()
-                    .collect();
-                for ty in &types {
-                    for id in self.views.types.get(ty).into_iter().flatten() {
-                        if !self.objects[id].groups.iter().any(|g| g.name == family.as_str()) {
-                            return Err(fail(
-                                "owner_required",
-                                format!(
-                                    "{id} belongs to no `{family}` group: every {ty} needs an owner for actor `{}`",
-                                    d.name
-                                ),
-                            ));
-                        }
-                    }
-                }
-            }
+            next.actors.insert(d.name.clone(), def.clone());
             edits.insert(
-                Slot::Actor(d.name),
+                Slot::Actor(d.name.clone()),
                 Some(Definition::Actor {
                     family: def.family,
                     state: def.state,
@@ -252,15 +203,7 @@ impl Database {
                 }),
             );
         }
-        if edits.is_empty() {
-            return Ok(Outcome {
-                output: Output::None,
-                revision: self.revision,
-                committed: false,
-                notifications: Vec::new(),
-            });
-        }
-        self.commit(Vec::new(), Vec::new(), edits, Output::None, CommitKind::Strongest)
+        next.check_single_owner()
     }
 
     /// Lease su un oggetto o su un'istanza di attore, riservando sul disco un

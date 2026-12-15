@@ -25,6 +25,7 @@ use crate::term::Term;
 use crate::value::{check_name_len, check_value, Group, Identity, Record, Value};
 
 mod actors;
+mod hierarchy;
 mod ownership;
 pub use ownership::{actor_identity, ACTOR};
 mod cache;
@@ -329,6 +330,8 @@ impl Database {
                 db.install(slot, definition);
             }
         }
+        db.views.hierarchy = hierarchy::Hierarchy::build(&db.views.keyed, &db.views.within)?;
+        db.views.check_single_owner()?;
         // Le epoche riservate prima dell'arresto possono essere state usate:
         // i nuovi lease partono dopo il blocco intero.
         db.actors.epoch = db.actors.epoch_reserved;
@@ -549,9 +552,9 @@ impl Database {
             }
         }
 
-        // I gruppi calcolati (a chiave, dinamici, ereditati) decidono i
-        // proprietari: si assegnano prima dei controlli sui lease.
-        if !changes.is_empty() {
+        // Una proposta conserva soltanto le scritture esplicite: i figli
+        // possono essere cambiati da altre transazioni prima di finish().
+        if mode == Mode::Simulate && !changes.is_empty() {
             let rev = self
                 .revision
                 .checked_add(1)
@@ -715,7 +718,7 @@ impl Database {
                 notifications: Vec::new(),
             });
         }
-        let result = self.commit(changes, events, edits, output, CommitKind::transaction(relaxed))?;
+        let result = self.commit_assigned(changes, events, edits, output, CommitKind::transaction(relaxed))?;
         self.persistence.wake |= has_mail;
         for id in deleted {
             self.actors.release(&id);
@@ -794,161 +797,8 @@ impl Database {
                 after.version = new_rev;
             }
         }
-        self.propagate_within(changes, new_rev);
+        self.views.hierarchy.propagate(self, changes, new_rev);
         Ok(())
-    }
-
-    /// Gruppi ereditati dal contenitore: un membro di `famiglia(k)` dichiarata
-    /// `WITHIN tipo` sta anche nei gruppi a chiave dell'oggetto `tipo(k)`.
-    /// `pending` sono gli oggetti scritti dallo stesso commit.
-    fn inherit(&self, id: &Identity, r: &mut Record, pending: &HashMap<Identity, Option<Record>>) {
-        let families = self.views.inherited_families(id.ty.as_str());
-        if families.is_empty() {
-            return;
-        }
-        r.groups.retain(|g| !families.contains(g.name.as_str()));
-        let containers: Vec<Identity> = r
-            .groups
-            .iter()
-            .filter_map(|g| {
-                self.views
-                    .within
-                    .get(g.name.as_str())
-                    .map(|ty| Identity::new(ty.as_str(), g.key.clone()))
-            })
-            .collect();
-        for container in containers {
-            let parent = match pending.get(&container) {
-                Some(slot) => slot.as_ref(),
-                None => self.objects.get(&container),
-            };
-            for g in parent.into_iter().flat_map(|p| p.groups.iter()) {
-                if families.contains(g.name.as_str()) {
-                    r.groups.insert(g.clone());
-                }
-            }
-        }
-    }
-
-    /// Porta i gruppi ereditati ai membri nello stesso commit: quando un
-    /// contenitore cambia gruppo, i suoi membri lo seguono, su più livelli.
-    fn propagate_within(&self, changes: &mut Vec<Change>, new_rev: u64) {
-        if self.views.within.is_empty() {
-            return;
-        }
-        for _ in 0..8 {
-            let pending: HashMap<Identity, Option<Record>> =
-                changes.iter().map(|c| (c.identity.clone(), c.after.clone())).collect();
-            let mut moved = false;
-            for ch in changes.iter_mut() {
-                if let Some(after) = &mut ch.after {
-                    let old = after.groups.clone();
-                    self.inherit(&ch.identity, after, &pending);
-                    moved |= after.groups != old;
-                }
-            }
-            let pending: HashMap<Identity, Option<Record>> =
-                changes.iter().map(|c| (c.identity.clone(), c.after.clone())).collect();
-            let mut added = Vec::new();
-            for ch in changes.iter() {
-                let regrouped = ch.before.as_ref().map(|r| &r.groups) != ch.after.as_ref().map(|r| &r.groups);
-                if !regrouped {
-                    continue;
-                }
-                for (family, ty) in &self.views.within {
-                    if ch.identity.ty != ty.as_str() {
-                        continue;
-                    }
-                    let group = Group::new(family.as_str(), ch.identity.id.clone());
-                    for member in self.groups.get(&group).into_iter().flatten() {
-                        if pending.contains_key(member) || added.iter().any(|c: &Change| &c.identity == member) {
-                            continue;
-                        }
-                        let current = &self.objects[member];
-                        let mut after = current.clone();
-                        self.inherit(member, &mut after, &pending);
-                        if after.groups != current.groups {
-                            after.version = new_rev;
-                            added.push(Change {
-                                identity: member.clone(),
-                                before: Some(current.clone()),
-                                after: Some(after),
-                            });
-                        }
-                    }
-                }
-            }
-            if added.is_empty() && !moved {
-                break;
-            }
-            changes.extend(added);
-        }
-    }
-
-    /// Ricalcola i gruppi ereditati di tutti gli oggetti, dopo una
-    /// dichiarazione `WITHIN` o una ridefinizione: un solo commit.
-    pub(super) fn rebalance_within(&mut self) -> Result<Outcome> {
-        let mut changes = Vec::new();
-        let types: Vec<String> = self.views.types.keys().cloned().collect();
-        for ty in types {
-            let families = self.views.inherited_families(&ty);
-            for id in self.views.types.get(&ty).into_iter().flatten() {
-                let current = &self.objects[id];
-                if families.is_empty()
-                    && !current
-                        .groups
-                        .iter()
-                        .any(|g| self.views.keyed.contains_key(g.name.as_str()) && !self.views.in_family(&ty, &g.name))
-                {
-                    continue;
-                }
-                let mut after = current.clone();
-                // Gruppi di famiglie a chiave che il tipo non ha più.
-                after
-                    .groups
-                    .retain(|g| !self.views.keyed.contains_key(g.name.as_str()) || self.views.in_family(&ty, &g.name));
-                changes.push(Change {
-                    identity: id.clone(),
-                    before: Some(current.clone()),
-                    after: Some(after),
-                });
-            }
-        }
-        // Più passaggi per le catene di contenitori.
-        for _ in 0..8 {
-            let pending: HashMap<Identity, Option<Record>> =
-                changes.iter().map(|c| (c.identity.clone(), c.after.clone())).collect();
-            let mut moved = false;
-            for ch in changes.iter_mut() {
-                if let Some(after) = &mut ch.after {
-                    let old = after.groups.clone();
-                    self.inherit(&ch.identity, after, &pending);
-                    moved |= after.groups != old;
-                }
-            }
-            if !moved {
-                break;
-            }
-        }
-        changes.retain(|c| c.before.as_ref().map(|r| &r.groups) != c.after.as_ref().map(|r| &r.groups));
-        if changes.is_empty() {
-            return Ok(Outcome {
-                output: Output::None,
-                revision: self.revision,
-                committed: false,
-                notifications: Vec::new(),
-            });
-        }
-        let new_rev = self
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| fail("overflow", "revision exhausted"))?;
-        for ch in &mut changes {
-            if let Some(after) = &mut ch.after {
-                after.version = new_rev;
-            }
-        }
-        self.commit(changes, Vec::new(), Edits::new(), Output::None, CommitKind::Strongest)
     }
 
     fn install(&mut self, slot: Slot, definition: Definition) {
@@ -1039,12 +889,38 @@ impl Database {
         output: Output,
         kind: CommitKind,
     ) -> Result<Outcome> {
-        let started = std::time::Instant::now();
         let new_rev = self
             .revision
             .checked_add(1)
             .ok_or_else(|| fail("overflow", "revision exhausted"))?;
         self.assign_groups(&mut changes, new_rev)?;
+        // Migrazioni e impostazione di un campo temporale sono scritture
+        // esplicite. Un tick o TTL già autorizzato deve poter avanzare anche
+        // se nel frattempo è stata acquisita una lease.
+        if edits
+            .iter()
+            .any(|(slot, entry)| entry.is_some() && matches!(slot, Slot::Schema(_) | Slot::Temporal(..)))
+        {
+            for change in &changes {
+                self.guard_change(change, &Grants::default())?;
+            }
+        }
+        self.commit_assigned(changes, events, edits, output, kind)
+    }
+
+    fn commit_assigned(
+        &mut self,
+        changes: Vec<Change>,
+        events: Vec<Event>,
+        edits: Edits,
+        output: Output,
+        kind: CommitKind,
+    ) -> Result<Outcome> {
+        let started = std::time::Instant::now();
+        let new_rev = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| fail("overflow", "revision exhausted"))?;
         if !matches!(kind, CommitKind::Sample) {
             // migrate ha già verificato lo schema sostitutivo su tutti i record.
             if !edits.keys().any(|s| matches!(s, Slot::Schema(_))) {

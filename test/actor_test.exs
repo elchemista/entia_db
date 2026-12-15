@@ -54,6 +54,15 @@ defmodule EntiaDB.ActorTest do
     assert {:ok, {:actor, "account", 8}} = DB.owner(db, order(1))
   end
 
+  test "an existing clock keeps advancing during an owner lease", %{db: db} do
+    {:ok, _} = DB.write(db, [{:put, order(1), %{"owner_id" => 7}}])
+    {:ok, :ok, _} = DB.ttl(db, order(1), 50)
+    {:ok, lease} = DB.claim(db, {:actor, :account, 7})
+    Process.sleep(70)
+    assert {:error, %Error{code: :not_found}} = DB.get(db, order(1))
+    :ok = DB.release(lease)
+  end
+
   test "an undefined actor cannot be claimed", %{db: db} do
     assert {:error, %Error{code: :not_found}} = DB.claim(db, {:actor, :nobody, 1})
   end

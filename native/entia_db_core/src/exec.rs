@@ -64,6 +64,12 @@ pub trait ReadState {
     /// Ricalcola i gruppi a chiave e dinamici di un record scritto dalla
     /// transazione, come farà il commit.
     fn regroup(&self, _id: &Identity, _record: &mut Record) {}
+    fn parent(&self, _ty: &str, _family: &str) -> Option<(&str, &str)> {
+        None
+    }
+    fn child_groups(&self, _ty: &str) -> &[String] {
+        &[]
+    }
 }
 
 impl ReadState for HashMap<Identity, Record> {
@@ -82,6 +88,8 @@ pub struct Committed<'a> {
 /// Calcolo dei gruppi a chiave e dinamici, fornito dal database.
 pub(crate) trait Classify {
     fn classify(&self, id: &Identity, before: Option<&Record>, record: &mut Record);
+    fn parent(&self, ty: &str, family: &str) -> Option<(&str, &str)>;
+    fn child_groups(&self, ty: &str) -> &[String];
 }
 
 impl ReadState for Committed<'_> {
@@ -98,6 +106,12 @@ impl ReadState for Committed<'_> {
 
     fn regroup(&self, id: &Identity, record: &mut Record) {
         self.views.classify(id, self.objects.get(id), record);
+    }
+    fn parent(&self, ty: &str, family: &str) -> Option<(&str, &str)> {
+        self.views.parent(ty, family)
+    }
+    fn child_groups(&self, ty: &str) -> &[String] {
+        self.views.child_groups(ty)
     }
 }
 
@@ -167,17 +181,22 @@ impl<'a, S: ReadState> Tx<'a, S> {
     /// sue scritture, con i gruppi a chiave e dinamici già ricalcolati. I
     /// membri confermati restano nell'insieme di lettura della proposta.
     fn members(&self, group: &Group, ty: Option<&str>) -> Result<Vec<Identity>> {
-        let committed = self.base.members(group);
-        self.group_reads
-            .borrow_mut()
-            .entry(group.clone())
-            .or_insert_with(|| committed.clone());
-        let mut ids: BTreeSet<Identity> = committed.into_iter().collect();
-        for id in self.writes.keys() {
-            if self.in_group(id, group) {
-                ids.insert(id.clone());
+        let mut ids: BTreeSet<Identity> = self.committed_members(group).into_iter().collect();
+        // Un contenitore scritto può muovere anche figli non scritti.
+        let mut pending: Vec<_> = self.writes.keys().cloned().collect();
+        let mut seen = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            for name in self.base.child_groups(id.ty.as_str()) {
+                let children = Group::new(name.as_str(), id.id.clone());
+                pending.extend(self.committed_members(&children));
+            }
+            if self.in_group(&id, group) {
+                ids.insert(id);
             } else {
-                ids.remove(id);
+                ids.remove(&id);
             }
         }
         if let Some(ty) = ty {
@@ -253,17 +272,36 @@ impl<'a, S: ReadState> Tx<'a, S> {
         std::mem::take(self.group_reads.get_mut()).into_iter().collect()
     }
 
-    /// Appartenenza come la vede la transazione: per le sue scritture
-    /// ricalcola i gruppi a chiave e dinamici.
+    fn committed_members(&self, group: &Group) -> Vec<Identity> {
+        self.group_reads
+            .borrow_mut()
+            .entry(group.clone())
+            .or_insert_with(|| self.base.members(group))
+            .clone()
+    }
+
+    /// Segue le chiavi nella vista transazionale. Anche le letture degli
+    /// antenati entrano nel controllo di versione della proposta.
     fn in_group(&self, id: &Identity, group: &Group) -> bool {
-        match self.writes.get(id) {
+        let mut current = id.clone();
+        while let Some((field, parent)) = self.base.parent(current.ty.as_str(), group.name.as_str()) {
+            let Some(key) = self
+                .read(&current)
+                .and_then(|r| r.fields.get(field))
+                .and_then(|v| Key::from_value(v).ok())
+            else {
+                return false;
+            };
+            current = Identity::new(parent, key);
+        }
+        match self.writes.get(&current) {
             Some(Some(r)) => {
                 let mut r = r.clone();
-                self.base.regroup(id, &mut r);
+                self.base.regroup(&current, &mut r);
                 r.groups.contains(group)
             }
             Some(None) => false,
-            None => self.read(id).is_some_and(|r| r.groups.contains(group)),
+            None => self.read(&current).is_some_and(|r| r.groups.contains(group)),
         }
     }
 

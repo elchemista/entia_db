@@ -277,18 +277,30 @@ impl Database {
                 aggregates,
                 policies,
             } => {
-                self.validate_keyed(&groups)?;
-                self.validate_actors(&actors, &groups)?;
+                let (mut changes, edits, tree) = self.stage_groups(groups, &actors)?;
                 let mut outcomes = Vec::new();
                 if !policies.is_empty() {
                     outcomes.push(self.define_policies(policies)?);
                 }
-                let regroup = !groups.is_empty();
-                outcomes.push(self.define_keyed(groups)?);
-                if regroup {
-                    outcomes.push(self.rebalance_within()?);
+                if !edits.is_empty() {
+                    let rev = self
+                        .revision
+                        .checked_add(1)
+                        .ok_or_else(|| fail("overflow", "revision exhausted"))?;
+                    for change in &mut changes {
+                        if let Some(after) = &mut change.after {
+                            after.version = rev;
+                        }
+                    }
+                    outcomes.push(self.commit_assigned(
+                        changes,
+                        Vec::new(),
+                        edits,
+                        Output::None,
+                        CommitKind::Strongest,
+                    )?);
+                    self.views.hierarchy = tree;
                 }
-                outcomes.push(self.define_actors(actors)?);
                 if !aggregates.is_empty() {
                     let mut edits = Edits::new();
                     for decl in aggregates {
