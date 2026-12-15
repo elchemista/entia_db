@@ -195,10 +195,38 @@ pub struct LogEntry {
     pub events: Vec<Event>,
 }
 
+/// Campi immutabili della revisione. La prima consegna li proietta e li
+/// comprime fuori dal lock. Le altre corsie condividono lo stesso ETF.
+#[derive(Debug)]
+pub struct BinaryProjection {
+    fields: Arc<Fields>,
+    projection: Option<Vec<String>>,
+    encoded: std::sync::OnceLock<Arc<Vec<u8>>>,
+}
+
+impl BinaryProjection {
+    pub fn bytes(&self) -> &Arc<Vec<u8>> {
+        self.encoded
+            .get_or_init(|| Arc::new(crate::binary::encode(&self.fields, self.projection.as_deref())))
+    }
+}
+
+impl std::ops::Deref for BinaryProjection {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Self::Target {
+        self.bytes()
+    }
+}
+impl PartialEq for BinaryProjection {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes() == other.bytes()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Payload {
     Fields(Fields),
-    Binary(Arc<Vec<u8>>),
+    Binary(Arc<BinaryProjection>),
     Ref(Arc<ObjectSnapshot>),
 }
 
@@ -232,7 +260,7 @@ pub enum Message {
     ResyncRequired,
 }
 
-fn value_bytes(v: &Value) -> u64 {
+pub(crate) fn value_bytes(v: &Value) -> u64 {
     match v {
         Value::Str(s) => 16 + s.len() as u64,
         Value::Bytes(b) => 16 + b.len() as u64,
@@ -240,16 +268,16 @@ fn value_bytes(v: &Value) -> u64 {
     }
 }
 
-fn fields_bytes(fields: &Fields) -> u64 {
+pub(crate) fn fields_bytes(fields: &Fields) -> u64 {
     fields.iter().map(|(k, v)| 8 + k.len() as u64 + value_bytes(v)).sum()
 }
 
 fn payload_bytes(p: &Payload) -> u64 {
     match p {
         Payload::Fields(f) => fields_bytes(f),
-        Payload::Binary(b) => b.len() as u64,
-        // Un riferimento condivide lo snapshot: costa solo la risorsa.
-        Payload::Ref(_) => 64,
+        // Il budget copre i dati trattenuti dalla coda prima della compressione.
+        Payload::Binary(b) => 64 + fields_bytes(&b.fields),
+        Payload::Ref(r) => 64 + fields_bytes(r.fields()),
     }
 }
 
@@ -258,17 +286,37 @@ impl Message {
     /// delle sottoscrizioni e la metrica delle code di consegna.
     pub fn approx_bytes(&self) -> u64 {
         const ROW: u64 = 48;
+        let row = |id: &Identity| {
+            ROW + id.ty.len() as u64
+                + match &id.id {
+                    crate::Key::Int(_) => 8,
+                    crate::Key::Str(s) => s.len() as u64,
+                }
+        };
         match self {
-            Message::Snapshot { rows, .. } => 32 + rows.iter().map(|(_, p)| ROW + payload_bytes(p)).sum::<u64>(),
+            Message::Snapshot { rows, .. } => 32 + rows.iter().map(|(id, p)| row(id) + payload_bytes(p)).sum::<u64>(),
             Message::Delta { changes, .. } => {
                 32 + changes
                     .iter()
                     .map(|c| match c {
-                        RowChange::Enter { payload, .. } => ROW + payload_bytes(payload),
-                        RowChange::Change { payload, removed, .. } => {
-                            ROW + payload_bytes(payload) + removed.iter().map(|r| 8 + r.len() as u64).sum::<u64>()
+                        RowChange::Enter { identity, payload } => row(identity) + payload_bytes(payload),
+                        RowChange::Change {
+                            identity,
+                            payload,
+                            removed,
+                        } => {
+                            row(identity)
+                                + payload_bytes(payload)
+                                + removed.iter().map(|r| 8 + r.len() as u64).sum::<u64>()
                         }
-                        RowChange::Exit { .. } | RowChange::Event(_) => ROW,
+                        RowChange::Exit { identity } => row(identity),
+                        RowChange::Event(e) => {
+                            ROW + e.name.len() as u64
+                                + e.fields
+                                    .iter()
+                                    .map(|(k, v)| k.len() as u64 + value_bytes(v))
+                                    .sum::<u64>()
+                        }
                     })
                     .sum::<u64>()
             }
@@ -352,7 +400,11 @@ impl Subscription {
     pub fn payload(&self, instance: u64, revision: u64, identity: &Identity, record: &Record) -> Payload {
         match self.delivery {
             Delivery::Delta | Delivery::Materialized => Payload::Fields(project(&record.fields, self.projection())),
-            Delivery::Binary => Payload::Binary(Arc::new(crate::binary::encode(&record.fields, self.projection()))),
+            Delivery::Binary => Payload::Binary(Arc::new(BinaryProjection {
+                fields: Arc::clone(&record.fields),
+                projection: self.spec.fields.clone(),
+                encoded: std::sync::OnceLock::new(),
+            })),
             Delivery::Reference => Payload::Ref(Arc::new(ObjectSnapshot::new(
                 instance,
                 identity.clone(),

@@ -292,6 +292,12 @@ impl RedbStorage {
                     .map_err(storage_err)?;
             }
         }
-        txn.commit().map_err(storage_err)
+        txn.commit().map_err(|e| {
+            Error::new(
+                "storage_uncertain",
+                crate::Phase::Storage,
+                format!("redb commit outcome unknown, reopen the database: {e}"),
+            )
+        })
     }
 }

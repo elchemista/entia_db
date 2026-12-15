@@ -2,25 +2,28 @@
 
 ## Unreleased
 
-- **Group commit.** Concurrent commits share one redb transaction and one
-  fsync, written outside the database lock: reads and proposals no longer
-  wait for the disk. A batch is published, notified and acknowledged only
-  after it is on disk, and discarded whole if the write fails. Callers that
-  find a batch in progress return to the scheduler and receive the result as
-  a message, so batches are not capped by the dirty schedulers. Dependent
-  requests (same objects or groups, messages, schedules) wait for the next
-  batch. 64 durable writers: from 510 to about 7,800 commits per second.
-- **Delivery lanes and byte windows.** One lane per subscription, sent in
-  parallel; `max_pending_bytes` on `subscribe/3` and `open/2` (default
-  64 MiB with `max_pending`).
-- **Lease fast path.** `claim`, `release` and partition resets do not advance
-  timers and do not wait for a batch in flight.
-- **Metrics.** `physical_writes`, `batches`, `batched_commits`, `max_batch`,
-  `publish_us`, `commit_queue`, `delivery_backlog`, `delivery_bytes`,
-  `delivery_lanes`, `resyncs`.
-- **Tests and benchmarks.** `mix test --only crash` (kill -9 of a writing
-  BEAM, DURABLE, BUFFERED, MEMORY, mixed, STRONGEST and RELAXED) and
-  `bench/commit.exs`.
+- **Transactional overlay.** Dependent EAL actions and native writes,
+  including append, can share one redb transaction. Each keeps its own
+  revision, results, side effects and replay entries. Aggregate rows follow
+  each staged revision, including reversals. Failed changes roll back only
+  touched contributions. Persistent aggregate history supports detached I/O.
+- **Recovery and leases.** Uncertain storage outcomes require reopening.
+  Lease transfers and partition resets wait for affected in-flight owners.
+- **Backpressure.** Configurable commit queue and batch limits reject excess
+  work with `:overloaded`. A bounded delivery pool preserves per-subscription
+  order, shares binary compression and requests resync on overflow.
+- **Concurrent reads.** Snapshot, aggregate, membership, index and history
+  reads use the published revision during durable batch writes.
+- **Rust core API.** `WriteOp::Append` assigns its key at staging time.
+  `Staging::Deferred` is removed. `Database::reset_partition` returns a
+  result so callers can handle `lease_busy`. `Payload::Binary` holds a
+  shared lazy projection. Use `.bytes()` for its encoded ETF.
+- **Diagnostics.** Queue sizes, high-water marks, overloads, delivery workers
+  and waits for publication are available via `metrics/1`.
+- **Verification.** Added deterministic storage failures before and after the
+  physical commit, lease and aggregate regressions, and `bench/overlay.exs`.
+  `mix test --include load --include crash` also exercises forced BEAM
+  termination and actor load.
 - **Delivery outside the database lock.** Notifications are queued in
   revision order during the commit and sent afterwards without holding the
   database lock: a slow delivery no longer blocks the next commit.

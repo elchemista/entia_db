@@ -556,10 +556,8 @@ membership cannot be changed with `JOIN`/`LEAVE`.
 ## Subscriptions and replay
 
 A live subscription captures the initial snapshot and registers for later
-commits under the same database lock. Notifications are encoded and sent after
-that lock is released, under a separate delivery lock, so a large fan-out does
-not block the next commit or concurrent reads, and every subscriber still
-receives revisions in order. Subscriptions with the same selector, projection,
+commits under the same database lock. Delivery workers encode and send
+messages in revision order for each subscription. Subscriptions with the same selector, projection,
 filter, and delivery mode share one computed payload per commit, and distinct
 views are computed in parallel. See [Concurrency](#concurrency). The tables below show the raw messages before the
 quick-start helper removes the subscription ID.
@@ -1183,12 +1181,12 @@ is lost.
 | Parsing and validation (`prepare`, EAL text) | Yes |
 | Executing actions and rules, read-only queries, `SIMULATE`, `VALIDATE` | Yes |
 | Computing deltas for many distinct views, projecting large snapshots | Yes, on a Rayon thread pool |
-| Identical subscriptions | Computed once per commit and shared |
-| Encoding and sending notifications | After the commit lock is released; in revision order per subscription, subscriptions in parallel |
+| Identical subscriptions | Computed once per revision and shared |
+| Encoding and sending notifications | In a worker pool, in order within each subscription |
 | Durable commit | Grouped: concurrent commits share one transaction and one fsync, written outside the lock |
 
 Measured on 18 cores with Elixir callers (best of five runs, noisy machine):
-EAL reads reach about 369,000 operations per second with 16 processes,
+EAL reads reached about 369,000 operations per second with 16 processes,
 compared with about 175,000 when every action ran under the exclusive lock.
 A commit watched by 2,000 identical `:binary` subscriptions on a 64 KiB field
 dropped from 5.3 s to 7 ms because the payload is compressed once. Separate
@@ -1196,26 +1194,93 @@ database files are fully independent.
 
 ### Group commit
 
-Commits that arrive while another one is being written form the next batch.
-The leader stages the batch under the lock, in arrival order: each request
-gets its revision, passes every check (versions, unique keys across the
-batch, leases, schemas) and is written into one redb transaction. The lock is
-then released for the fsync, so reads and action proposals continue on the
-published state. Once the transaction is on disk the batch is published in
-revision order, notifications are queued and every caller gets its result.
-Nothing in a batch is visible, notified or acknowledged before it is on disk;
-if the write fails, the whole batch is discarded and its revisions are reused.
+When a write is already in progress, concurrent callers join a FIFO queue.
+A queued caller releases its scheduler while waiting. The leader takes
+the next batch without an artificial delay. A lone request starts immediately.
 
-There is no artificial delay: alone, a commit forms a batch of one. A caller
-that finds a batch in progress does not hold a scheduler while waiting: the
-native call returns at once and the result arrives as a message, so batches
-grow with the number of writers and are not limited by the dirty schedulers.
-A request that read or wrote an object already written by the batch, or that
-sends messages, acknowledges them or schedules work, waits for the next batch.
-Concurrent commits on the same object therefore still take one fsync each:
-give a hot object an owning actor, or a `BUFFERED` policy.
+Each successful request adds its changes to a private overlay. The leader
+checks the objects, group members and catalog version read by each prepared
+action. It reuses valid proposals and reruns stale actions against the
+successful prefix. Three concurrent increments can return 1, 2 and 3 at
+three successive revisions with one redb transaction. A failed requirement
+or unique constraint rejects just that request. Each revision keeps its
+own result, events, jobs, messages, aggregate changes and history entry.
+`write/3` also joins the batch, including `:append` with a revision key.
 
-`bench/commit.exs`, 18 cores, NVMe, `DURABLE` writes on distinct objects:
+For durable batches redb writes outside the database lock, including
+aggregates with persistent history. Point reads, snapshots, aggregate values, group and index lookups, history
+queries and proposals see the last published revision during that write. The leader publishes the
+successful revisions in order under one exclusive lock, then releases the
+results. Buffered and memory data retain their [durability policies](#mixed-transactions).
+
+A **definite abort** discards the batch. If redb cannot confirm whether a
+commit reached disk, the instance returns `:storage_uncertain` on subsequent
+data operations. Close and reopen the database to recover the committed state.
+Check the recovered state before retrying an operation such as an increment.
+
+A lease transfer for a modified object, its previous or new owner, or an
+affected mailbox waits for publication or rollback, even if the old lease
+expires during the write. A reset waits for affected leases in its partition.
+Renewal keeps the same token. Independent owners can proceed while reserved
+lease epochs remain available.
+
+The default admission and delivery settings are configurable per instance.
+
+```elixir
+{:ok, db} = EntiaDB.open(path,
+  commit: [
+    max_batch_size: 128, max_batch_bytes: 8_388_608,
+    max_queue_size: 8192, max_queue_bytes: 67_108_864
+  ],
+  delivery: [
+    workers: 4, max_queue_bytes: 67_108_864,
+    max_lane_batch: 256, max_lane_bytes: 4_194_304
+  ]
+)
+```
+
+All limits must be positive integers. The delivery pool accepts 1–64 workers.
+Commit queue limits cover waiting requests. The in-flight batch has its own
+limits. A full queue or a single request larger than either byte budget
+returns `{:error, %EntiaDB.Error{code: :overloaded}}` before admission.
+The byte budgets estimate retained data. Allow separate memory for proposal
+execution, history, transient projections and BEAM mailboxes.
+
+Catalog changes, explicit flushes, forks, backup setup and runtime work
+such as TTL expiry, scheduled execution and temporal sampling still serialize
+with publication. A read that must advance a due timer can wait too.
+A durable writer may wait for a previous buffered flush during staging.
+The core still selects subscribers and computes row changes under the
+publication lock. The [delivery pool](#delivery-and-back-pressure) handles
+binary encoding, compression and sending.
+
+`MIX_ENV=test mix run bench/overlay.exs 16 40` compares batch limits 1 and
+128 on one contended object with a keyed group, persistent history, an
+aggregate, a synchronous rule, durable mail and a binary subscription.
+It checks each result and delta, the final aggregate and the mailbox count.
+A concurrent reader checks the aggregate against its snapshot revision
+and reports the p99 read latency in microseconds.
+
+Local results for the scenario above, with 16 writers and 640 logical
+commits per run. Each column reports the median of three runs of the same
+build with different batch limits. The reader samples approximately every
+2 ms and checks that every aggregate equals its snapshot revision minus the
+starting revision.
+
+| Measurement | Batch limit 1 | Batch limit 128 |
+| --- | ---: | ---: |
+| Physical commit writes | 640 | 80 |
+| Logical commits per second | 439 | 1,842 |
+| Caller latency p99 | 61.916 ms | 15.987 ms |
+| Aggregate read latency p99 | 0.312 ms | 0.458 ms |
+
+The larger batches improved write throughput by 4.2× in this workload.
+The read p99 increased by 0.146 ms. These short runs include 144–187
+aggregate samples per run at the higher throughput. Rerun on the target
+storage and workload before choosing production limits.
+
+Historical baseline from `14e5800` before the overlay, measured with
+`bench/commit.exs` on 18 cores and NVMe using distinct `DURABLE` objects.
 
 | Writers | Before (ops/s, p99) | Group commit (ops/s, p99) | fsync per commit |
 | --- | --- | --- | --- |
@@ -1226,9 +1291,7 @@ give a hot object an owning actor, or a `BUFFERED` policy.
 
 Point reads during 16 durable writers went from 56 per second with a 3 s
 maximum (they waited for the fsync) to about 1,040,000 per second, p99 1 µs,
-maximum 0.9 ms. `BUFFERED` writes are unchanged (about 105,000 per second
-with one writer). Sixteen writers on the same counter stay at about 500
-commits per second.
+maximum 0.9 ms in that run.
 
 ## Persistence and memory
 
@@ -1292,14 +1355,12 @@ above buffers the new fleet immediately. Deletes use the previous membership.
 | `BUFFERED 50 MS` | `{:buffered, 50}` | Return after updating RAM and schedule a flush. A shorter interval wins. |
 | `MEMORY` | `:memory` | Keep the current row in RAM only. It never reaches the disk. |
 
-The flush of buffered writes runs in the background worker (`EntiaDB.Runtime`):
-it takes the pending rows under the lock and writes them after releasing it,
-so reads and buffered commits never wait for the disk. A durable commit
-waits for a flush already in progress, so the file always holds a prefix of
-the commit order. A failed flush puts its rows back in the queue and retries.
-Each flush also reserves a wide range of revision numbers on disk:
-buffered commits then never touch the disk, and after a crash the numbering
-resumes past any revision that was published and lost.
+The runtime takes pending rows under the lock and writes them in a
+background flush after releasing it. A durable commit waits for a flush
+already in progress to preserve commit order. A definite flush failure
+returns its rows to the queue for retry. A flush also reserves revision
+numbers for future buffered commits. After a crash the numbering resumes
+past the reserved range so lost revisions cannot be reused.
 
 #### Mixed transactions
 
@@ -1483,13 +1544,12 @@ after that measurement. `p50_commit_us`, `p95_commit_us` and `p99_commit_us`
 are approximate upper bounds from power-of-two histogram buckets, capped at
 `max_commit_us`.
 
-Group commit and delivery add `physical_writes` (transactions written to
-disk), `batches`, `batched_commits`, `max_batch`, `publish_us` (time spent
-making revisions visible), `commit_queue` (requests waiting for a batch),
-`delivery_backlog`, `delivery_bytes` and `delivery_lanes` (messages, estimated
-bytes and subscriptions waiting to be sent) and `resyncs` (subscriptions
-closed with `resync_required`). `physical_writes / commits` is the share of
-commits that paid an fsync.
+| Metrics | Meaning |
+| --- | --- |
+| `physical_writes`, `batches`, `batched_commits`, `max_batch`, `max_batch_bytes` | Physical commit writes, batch count, logical commits in batches, largest batch count and estimated bytes |
+| `commit_queue`, `commit_queue_bytes`, `commit_queue_peak_bytes`, `commit_overloaded` | Waiting requests, current and peak estimated bytes, admission rejections |
+| `publish_us`, `pipeline_waits`, `pipeline_wait_us`, `due_advances` | Publication time, waits and time on the batch condition variable, requests that detected due timers |
+| `delivery_workers`, `delivery_lanes`, `delivery_backlog`, `delivery_bytes`, `delivery_peak_bytes`, `resyncs` | Workers started, lanes with work, messages and estimated bytes including active sends, peak bytes, subscriptions closed for resync |
 
 `DB.diagnostics(db)` combines `info`, `metrics` and `jobs`. It includes counts
 of indexes, groups, schemas, rules, leases, queued messages, buffered objects
@@ -1525,21 +1585,26 @@ pages redb has allocated.
 
 ### Delivery and back-pressure
 
-Notifications of a commit are queued in revision order while the database lock
-is still held. Encoding and sending happen afterwards, outside any database
-lock, so a slow delivery never blocks the next commit. `open(path,
-max_pending: n)` gives direct subscriptions without their own `max_pending` a
-window of `n` unconfirmed messages (`demand/2`); past it the subscription
-receives `{:resync_required, id}`. `max_pending: :infinity` opts a
-subscription out. Caches and watches set their own window.
+Notifications enter one ordered lane per subscription. The pool starts
+on the first subscription. A worker yields a busy lane after `max_lane_batch`
+messages or `max_lane_bytes` estimated bytes. One larger message can run
+alone. Only one worker sends from a lane at a time. Identical binary
+projections share the first worker's encoded ETF. A cache page marker follows
+the deltas already queued for the subscription.
 
-A window also has a size in bytes, estimated from the encoded message:
-`max_pending_bytes` on `subscribe/3` or as an `open/2` default, 64 MiB when
-not given. It applies only to subscriptions with `max_pending`, and a message
-always passes when nothing is unconfirmed. Each subscription has its own
-delivery lane: messages keep revision order within it, and different
-subscriptions are sent in parallel. A cache page is sent only after every
-delta already queued for that subscription.
+The instance-wide `delivery.max_queue_bytes` budget covers queued messages
+and active sends. A small reservation per subscription allows the final
+`{:resync_required, id}` signal even at capacity. Overflow ends that
+subscription and preserves the commit. If no reservation is available,
+a new subscription fails with `:overloaded`.
+
+Separately, `open(path, max_pending: n)` sets a default window of
+unconfirmed messages. Call `demand/2` to acknowledge them. With a window,
+`max_pending_bytes` defaults to 64 MiB per subscription. The first pending
+message may exceed this individual byte window. `max_pending: :infinity`
+disables the individual window. The global budget always applies. Byte
+estimates account for retained fields before compression. Caches and watches
+set their own individual windows.
 
 ### The runtime: timers, schedules and deliveries
 
@@ -1601,6 +1666,7 @@ Run these commands from the repository root.
 | --- | --- |
 | `mix test` | Run the Elixir API and Rustler integration tests. |
 | `MIX_ENV=test mix run bench/reads.exs` | Compare point reads, batches, JSON, ETF and ETS loading with in-memory synthetic data. |
+| `MIX_ENV=test mix run bench/overlay.exs` | Compare one-request and adaptive batches on a shared counter with rules, groups, history, delivery and mail. |
 | `MIX_ENV=test mix run bench/commit.exs` | Measure concurrent durable and buffered writes, contention, reads during fsync and delivery (files under `tmp/`, not tmpfs). |
 | `mix test --only crash` | Kill a separate BEAM with `kill -9` while it writes and check durability and atomicity on reopen. |
 | `mix test --only load` | Deliver messages among 100,000 idle leases. |

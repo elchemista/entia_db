@@ -58,7 +58,7 @@ pub(super) struct Actors {
     mail_ready: HashMap<u32, BTreeSet<(i64, Identity)>>,
     mail_key: HashMap<Identity, (u32, i64)>,
     pub clocks: HashMap<Identity, BTreeMap<String, Clock>>,
-    expires: HashMap<Identity, i64>,
+    pub(super) expires: HashMap<Identity, i64>,
     expiry: BTreeSet<(i64, Identity)>,
     ticks: BTreeSet<(i64, Identity, String)>,
     next: HashMap<(Identity, String), i64>,
@@ -415,8 +415,28 @@ impl Database {
         self.actors.take_ready(partition, limit, now())
     }
 
-    pub fn reset_partition(&mut self, partition: u32) {
+    pub(super) fn partition_waits(&mut self, partition: u32) -> bool {
+        if self.staged.is_empty() {
+            return false;
+        }
+        self.prepare_owners();
+        self.inflight_owners.as_ref().is_some_and(|ids| {
+            ids.iter().any(|id| {
+                self.actors
+                    .leases
+                    .get(id)
+                    .is_some_and(|lease| lease.partition == partition)
+            })
+        })
+    }
+
+    pub fn reset_partition(&mut self, partition: u32) -> Result<()> {
+        self.check_storage()?;
+        if self.partition_waits(partition) {
+            return Err(fail("lease_busy", "pending batch owns this partition"));
+        }
         self.actors.reset_partition(partition);
+        Ok(())
     }
 
     // Solo le scadenze e le viste osservate richiedono un risveglio.
@@ -449,6 +469,7 @@ impl Database {
     }
 
     pub fn advance(&mut self) -> Result<Vec<Notification>> {
+        self.check_storage()?;
         let t = now();
         if self.actors.expiry.first().is_none_or(|(due, _)| *due > t)
             && self.actors.ticks.first().is_none_or(|(due, _, _)| *due > t)

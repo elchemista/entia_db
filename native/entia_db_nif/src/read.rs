@@ -106,7 +106,7 @@ pub(super) fn short_read<'a>(
     };
     let guard = db.db.try_read().ok()?;
     let database = guard.as_ref()?;
-    if database.needs_advance() {
+    if database.check_storage().is_err() || database.needs_advance() {
         return None;
     }
     let Some(record) = database.lookup_object(ty, id) else {

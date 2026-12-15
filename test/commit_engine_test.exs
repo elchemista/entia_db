@@ -67,6 +67,9 @@ defmodule EntiaDB.CommitEngineTest do
     end)
 
     assert {:ok, %{"n" => 800}} = DB.get(db, DB.object(:counter, 1))
+    assert {:ok, stats} = DB.metrics(db)
+    assert stats.max_batch > 1
+    assert stats.physical_writes < 800
 
     concurrently(32, fn i ->
       for k <- 1..10,
@@ -75,6 +78,125 @@ defmodule EntiaDB.CommitEngineTest do
     end)
 
     assert {:ok, %{"n" => 800, "last" => _}} = DB.get(db, DB.object(:counter, 1))
+  end
+
+  test "i limiti in byte rifiutano una richiesta senza lasciare revisioni o dati", %{tmp_dir: dir} do
+    db = open(dir, commit: [max_queue_bytes: 4096, max_batch_bytes: 8192])
+    {:ok, %{revision: start}} = DB.info(db)
+    large = String.duplicate("x", 5000)
+
+    assert {:error, %Error{code: :overloaded}} =
+             DB.write(db, [{:put, item(1), %{"body" => large}}])
+
+    assert {:error, %Error{code: :overloaded}} =
+             DB.execute(db, "CREATE item(2) WITH body = $data", data: large)
+
+    assert {:ok, %{revision: ^start, objects: 0}} = DB.info(db)
+    assert {:ok, rev} = DB.write(db, [{:put, item(3), %{"v" => 1}}])
+    assert rev == start + 1
+    assert {:ok, %{commit_queue_bytes: 0, commit_overloaded: 2}} = DB.metrics(db)
+  end
+
+  test "una sola posizione in coda applica backpressure ai writer concorrenti", %{tmp_dir: dir} do
+    db = open(dir, commit: [max_queue_size: 1])
+    {:ok, %{revision: start}} = DB.info(db)
+    parent = self()
+
+    writers =
+      for i <- 1..64 do
+        Task.async(fn ->
+          send(parent, :ready)
+
+          receive do
+            :go -> DB.write(db, [{:append, :entry, %{"value" => i}}])
+          end
+        end)
+      end
+
+    for _ <- writers, do: assert_receive(:ready, 2000)
+    for task <- writers, do: send(task.pid, :go)
+    results = Task.await_many(writers, 30_000)
+    revisions = for {:ok, rev} <- results, do: rev
+    rejected = Enum.count(results, &match?({:error, %Error{code: :overloaded}}, &1))
+    assert rejected > 0
+    assert length(revisions) + rejected == length(writers)
+    assert Enum.sort(revisions) == Enum.to_list((start + 1)..(start + length(revisions)))
+    {:ok, stats} = DB.metrics(db)
+    assert stats.commit_overloaded == rejected
+    assert stats.commit_queue == 0
+    assert stats.max_batch == 1
+  end
+
+  test "il budget di ciascun lotto limita i writer senza bloccare la coda", %{tmp_dir: dir} do
+    db = open(dir, commit: [max_batch_size: 3, max_batch_bytes: 4096, max_queue_size: 128])
+
+    assert {:error, %Error{code: :overloaded}} =
+             DB.write(db, [{:put, item(0), %{"data" => String.duplicate("x", 5000)}}])
+
+    revisions =
+      concurrently(48, fn i ->
+        {:ok, rev} = DB.write(db, [{:put, item(i), %{"v" => i}}])
+        rev
+      end)
+
+    assert length(Enum.uniq(revisions)) == 48
+    {:ok, stats} = DB.metrics(db)
+    assert stats.max_batch in 1..3
+    assert stats.max_batch_bytes in 1..4096
+    assert stats.commit_queue == 0
+    assert stats.commit_queue_bytes == 0
+    assert stats.commit_overloaded == 1
+  end
+
+  test "il budget di delivery è globale e il resync non annulla il commit", %{tmp_dir: dir} do
+    db = open(dir, delivery: [workers: 1, max_queue_bytes: 256, max_lane_batch: 1])
+    {:ok, sub} = DB.subscribe(db, "WATCH item")
+    assert_receive {:snapshot, id, _, []} when id == sub.id
+    data = String.duplicate("large", 500)
+    {:ok, _} = DB.write(db, [{:put, item(1), %{"data" => data}}])
+    assert_receive {:resync_required, ^id}, 1000
+    assert {:ok, %{"data" => ^data}} = DB.get(db, item(1))
+    {:ok, metrics} = DB.metrics(db)
+    assert metrics.delivery_workers == 1
+    assert metrics.delivery_peak_bytes <= 256
+    assert metrics.resyncs == 1
+    assert {:ok, %{subscriptions: 0}} = DB.info(db)
+  end
+
+  test "un worker alterna le corsie e mantiene in ordine i delta di ciascuna", %{tmp_dir: dir} do
+    db = open(dir, delivery: [workers: 1, max_lane_batch: 1, max_lane_bytes: 64])
+
+    ids =
+      for _ <- 1..8 do
+        {:ok, sub} = DB.subscribe(db, "WATCH item")
+        assert_receive {:snapshot, id, _, []} when id == sub.id
+        id
+      end
+
+    revs =
+      concurrently(32, fn n ->
+        {:ok, rev} = DB.write(db, [{:put, item(n), %{"v" => n}}])
+        rev
+      end)
+      |> Enum.sort()
+
+    for id <- ids do
+      assert Enum.map(revs, fn _ ->
+               assert_receive {:delta, ^id, rev, _}, 2000
+               rev
+             end) == revs
+    end
+  end
+
+  test "opzioni non valide vengono rifiutate prima di aprire il file", %{tmp_dir: dir} do
+    for opts <- [
+          [commit: [max_queue_size: 0]],
+          [delivery: [workers: 65]],
+          [delivery: [max_lane_batch: -1]],
+          [commit: [bad_option: 1]]
+        ] do
+      assert {:error, %Error{code: :invalid_param}} = DB.open(Path.join(dir, "bad.redb"), opts)
+    end
   end
 
   test "una chiave univoca ripetuta nello stesso lotto ammette un solo scrittore", %{tmp_dir: dir} do

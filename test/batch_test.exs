@@ -38,6 +38,7 @@ defmodule EntiaDB.BatchTest do
 
     assert {:ok, rows, _} = EntiaDB.scan(db, :jobs, 30)
     assert Enum.map(rows, &elem(&1, 0)) == revisions |> Enum.sort() |> Enum.take(30)
+    assert {:ok, %{batched_commits: 100}} = EntiaDB.metrics(db)
   end
 
   test "write commits every operation or none", %{db: db} do

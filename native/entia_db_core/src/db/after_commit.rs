@@ -21,7 +21,7 @@ impl Database {
             return Ok(());
         }
         let revision = self
-            .revision
+            .working_revision()
             .checked_add(1)
             .ok_or_else(|| fail("overflow", "revision exhausted"))?;
         let parent = edits.keys().find_map(|s| match s {

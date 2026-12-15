@@ -109,7 +109,7 @@ impl Hierarchy {
                     let container = Identity::new(parent.as_str(), key);
                     let source = match pending.get(&container) {
                         Some(&index) => changes[index].after.as_ref(),
-                        None => db.objects.get(&container),
+                        None => db.working_object(&container),
                     };
                     if let Some(group) = source.and_then(|r| r.groups.iter().find(|g| g.name == family.as_str())) {
                         groups.insert(group.clone());
@@ -124,11 +124,11 @@ impl Hierarchy {
             let id = ch.identity.clone();
             for family in self.children(id.ty.as_str()) {
                 let group = Group::new(family.as_str(), id.id.clone());
-                for member in db.groups.get(&group).into_iter().flatten() {
+                for member in &db.working_members(&group) {
                     if pending.contains_key(member) || !self.paths.contains_key(member.ty.as_str()) {
                         continue;
                     }
-                    let before = &db.objects[member];
+                    let before = db.working_object(member).expect("group member");
                     let mut after = before.clone();
                     after.version = revision;
                     pending.insert(member.clone(), changes.len());

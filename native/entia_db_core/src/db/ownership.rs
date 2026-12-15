@@ -92,7 +92,9 @@ impl Database {
     /// Ogni modifica rispetta il lease dell'oggetto e quelli dei proprietari
     /// prima e dopo: un trasferimento richiede entrambi.
     pub(super) fn guard_change(&self, ch: &Change, grants: &Grants) -> Result<()> {
-        self.actors.guard(&ch.identity, grants.token(&ch.identity))?;
+        if !self.overlay().is_some_and(|o| o.released.contains(&ch.identity)) {
+            self.actors.guard(&ch.identity, grants.token(&ch.identity))?;
+        }
         if !self
             .views
             .actors
@@ -215,6 +217,12 @@ impl Database {
 
     /// Come `claim`, assegnando la lease a una partizione del runtime.
     pub fn claim_in(&mut self, id: Identity, ms: u64, renew: Option<&str>, partition: u32) -> Result<String> {
+        self.check_storage()?;
+        if renew.is_none()
+            && (self.claim_waits(&id) || self.persistence.grouping() && self.actors.epoch >= self.actors.epoch_reserved)
+        {
+            return Err(fail("lease_busy", "pending batch owns this identity"));
+        }
         match actor_name(&id) {
             Some(name) if !self.views.actors.contains_key(name) => {
                 return Err(fail("not_found", format!("actor `{name}` is not defined")));
@@ -271,31 +279,39 @@ impl Database {
             .token(id)
             .ok_or_else(|| fail("lease_expired", format!("ack needs the lease of {}", describe(id))))?;
         self.actors.authorize(id, token)?;
-        let Some((
-            _,
-            Definition::Message {
-                name, payload, every, ..
-            },
-        )) = self
-            .actors
-            .queues
-            .get(id)
-            .and_then(|q| q.iter().find(|((_, n), _)| *n == seq))
+        let slot = Slot::Message(id.clone(), seq);
+        let message = match edits
+            .get(&slot)
+            .or_else(|| self.overlay().and_then(|o| o.catalog.get(&slot)))
+        {
+            Some(value) => value.as_ref(),
+            None => self
+                .actors
+                .queues
+                .get(id)
+                .and_then(|q| q.iter().find(|((_, n), _)| *n == seq))
+                .map(|(_, v)| v),
+        };
+        let Some(Definition::Message {
+            name, payload, every, ..
+        }) = message
         else {
             return Err(fail(
                 "not_found",
                 format!("message {seq} of {} is not pending", describe(id)),
             ));
         };
-        edits.insert(Slot::Message(id.clone(), seq), None);
         if let Some(ms) = every {
             let due = actors::now()
                 .checked_add(*ms)
                 .ok_or_else(|| fail("overflow", "repeat delay"))?;
-            let next = self
-                .actors
-                .sequence
-                .max(self.revision)
+            let next = edits
+                .keys()
+                .filter_map(|s| match s {
+                    Slot::Message(_, n) => Some(*n),
+                    _ => None,
+                })
+                .fold(self.message_sequence(), u64::max)
                 .checked_add(1)
                 .ok_or_else(|| fail("overflow", "message sequence"))?;
             edits.insert(
@@ -308,6 +324,7 @@ impl Database {
                 }),
             );
         }
+        edits.insert(slot, None);
         Ok(())
     }
 }

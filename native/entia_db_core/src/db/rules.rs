@@ -469,7 +469,7 @@ impl Database {
         for id in ids {
             let prev = match run.seen.get(&id) {
                 Some(p) => p.clone(),
-                None => self.objects.get(&id).cloned(),
+                None => self.working_object(&id).cloned(),
             };
             // I gruppi dinamici si calcolano al commit: qui si anticipano per
             // poter reagire a `ENTER damaged`.

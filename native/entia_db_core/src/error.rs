@@ -69,6 +69,8 @@ pub const CODES: &[&str] = &[
     "invalid_selector",
     "closed",
     "storage_error",
+    "storage_uncertain",
+    "overloaded",
     "unsupported_format",
 ];
 

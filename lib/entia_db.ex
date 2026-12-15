@@ -57,6 +57,15 @@ defmodule EntiaDB do
     * `:history` — numero massimo di commit conservati nell'anello in RAM
       dell'istanza (predefinito 256). Con `0` rimangono attive le notifiche
       in diretta. `:log_retention` è un alias per compatibilità.
+    * `:commit` configura i limiti di ammissione per istanza. Valori
+      predefiniti `[max_batch_size: 128, max_batch_bytes: 8_388_608,
+      max_queue_size: 8192, max_queue_bytes: 67_108_864]`. Una richiesta
+      troppo grande o senza posto in coda fallisce con `:overloaded`.
+    * `:delivery` configura la consegna asincrona. Valori predefiniti
+      `[workers: 4, max_queue_bytes: 67_108_864, max_lane_batch: 256,
+      max_lane_bytes: 4_194_304]`. Con budget esaurito le sottoscrizioni
+      interessate ricevono `{:resync_required, id}`. I byte sono stimati
+      prima della compressione e comprendono gli invii in corso.
     * `:temporal_interval` — intervallo minimo in millisecondi fra due
       campionamenti in background dei campi temporali osservati (predefinito
       100). Le operazioni esplicite leggono sempre il valore all'istante esatto.
@@ -641,12 +650,12 @@ defmodule EntiaDB do
   @spec fetch(db(), [identity()]) :: {:ok, [row() | nil], revision()} | {:error, Error.t()}
   def fetch(db, [{:object, type, id}] = ids) when is_binary(type) or is_atom(type) do
     case Native.try_read(db, :fetch, to_string(type), id) do
-      :retry -> read_rows(db, {:fetch, ids})
+      :retry -> read_revision(db, {:fetch, ids})
       result -> result
     end
   end
 
-  def fetch(db, identities) when is_list(identities), do: read_rows(db, {:fetch, identities})
+  def fetch(db, identities) when is_list(identities), do: read_revision(db, {:fetch, identities})
 
   @doc """
   Legge in blocco le chiavi dello stesso tipo, con ordine, duplicati e
@@ -657,12 +666,12 @@ defmodule EntiaDB do
   def fetch(db, type, [id]) when is_binary(type) or is_atom(type),
     do: fetch(db, [object(type, id)])
 
-  def fetch(db, type, ids) when is_list(ids), do: read_rows(db, {:fetch, type, ids})
+  def fetch(db, type, ids) when is_list(ids), do: read_revision(db, {:fetch, type, ids})
 
   @doc "Legge gli oggetti trovati da un indice, come `lookup/4` seguito da `fetch/2`."
   @spec find(db(), String.t() | atom(), atom() | String.t() | list(), term()) ::
           {:ok, [row()], revision()} | {:error, Error.t()}
-  def find(db, type, field, value), do: read_rows(db, {:find, type, field, value})
+  def find(db, type, field, value), do: read_revision(db, {:find, type, field, value})
 
   @doc """
   Legge più chiavi di uno stesso indice sotto un unico lock. Le righe seguono
@@ -671,17 +680,17 @@ defmodule EntiaDB do
   @spec find_many(db(), String.t() | atom(), atom() | String.t() | list(), list()) ::
           {:ok, [row()], revision()} | {:error, Error.t()}
   def find_many(db, type, fields, values) when is_list(values),
-    do: read_rows(db, {:find_many, type, fields, values})
+    do: read_revision(db, {:find_many, type, fields, values})
 
   @doc "Legge tutti gli oggetti di un tipo."
   @spec scan(db(), String.t() | atom()) :: {:ok, [row()], revision()} | {:error, Error.t()}
-  def scan(db, type), do: read_rows(db, {:scan, type})
+  def scan(db, type), do: read_revision(db, {:scan, type})
 
   @doc "Legge al massimo limit oggetti in ordine di chiave, senza materializzare il resto."
   @spec scan(db(), String.t() | atom(), non_neg_integer()) ::
           {:ok, [row()], revision()} | {:error, Error.t()}
   def scan(db, type, limit) when is_integer(limit) and limit >= 0,
-    do: read_rows(db, {:scan, type, limit})
+    do: read_revision(db, {:scan, type, limit})
 
   @doc """
   Applica operazioni su più oggetti in un unico commit e restituisce la revisione.
@@ -790,7 +799,7 @@ defmodule EntiaDB do
     with {:ok, owners} <- read(db, {:owner, object}), do: {:ok, List.first(owners)}
   end
 
-  defp read_rows(db, cmd) do
+  defp read_revision(db, cmd) do
     case Native.execute(db, :read, cmd) do
       {:ok, rows, revision} -> {:ok, rows, revision}
       other -> wrap(other)
@@ -975,7 +984,7 @@ defmodule EntiaDB do
              {delivery, opts} = Keyword.pop(opts, :delivery, :materialized)
              {:snapshot, selector(target), Map.new(opts), delivery}
            end) do
-      command(db, cmd)
+      read_revision(db, cmd)
     end
   end
 
@@ -1147,7 +1156,7 @@ defmodule EntiaDB do
   end
 
   defp read(db, cmd) do
-    with {:ok, result, _} <- command(db, cmd), do: {:ok, result}
+    with {:ok, result, _} <- read_revision(db, cmd), do: {:ok, result}
   end
 
   defp timed(db, cmd) do

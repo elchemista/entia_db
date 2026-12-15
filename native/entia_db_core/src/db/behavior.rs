@@ -120,7 +120,7 @@ impl Database {
                 for (name, rule) in rules {
                     let Some(v) = r.fields.get(&rule.field) else { continue };
                     if !tx.deleted.contains(id)
-                        && self.objects.get(id).and_then(|b| b.fields.get(&rule.field)) == Some(v)
+                        && self.working_object(id).and_then(|b| b.fields.get(&rule.field)) == Some(v)
                     {
                         continue;
                     }

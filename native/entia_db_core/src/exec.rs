@@ -81,6 +81,7 @@ impl ReadState for HashMap<Identity, Record> {
 /// Stato confermato con l'indice dei gruppi.
 pub struct Committed<'a> {
     pub objects: &'a HashMap<Identity, Record>,
+    pub(crate) overlay: Option<&'a crate::db::overlay::BatchOverlay>,
     pub groups: &'a HashMap<Group, BTreeSet<Identity>>,
     pub(crate) views: &'a dyn Classify,
 }
@@ -94,10 +95,32 @@ pub(crate) trait Classify {
 
 impl ReadState for Committed<'_> {
     fn object(&self, identity: &Identity) -> Option<&Record> {
-        self.objects.get(identity)
+        match self.overlay.and_then(|o| o.objects.get(identity)) {
+            Some(row) => row.as_ref(),
+            None => self.objects.get(identity),
+        }
     }
 
     fn members(&self, group: &Group) -> Vec<Identity> {
+        if let Some(delta) = self.overlay.and_then(|o| o.groups.get(group)) {
+            // Fusione ordinata: materializza solo il risultato della query.
+            let base = self.groups.get(group);
+            let mut ids = Vec::with_capacity(base.map_or(0, BTreeSet::len) + delta.len());
+            let mut edits = delta.iter().peekable();
+            for id in base.into_iter().flatten() {
+                while edits.peek().is_some_and(|(key, _)| *key <= id) {
+                    let (key, add) = edits.next().unwrap();
+                    if *add {
+                        ids.push(key.clone());
+                    }
+                }
+                if !delta.contains_key(id) {
+                    ids.push(id.clone());
+                }
+            }
+            ids.extend(edits.filter(|(_, add)| **add).map(|(key, _)| key.clone()));
+            return ids;
+        }
         self.groups
             .get(group)
             .map(|m| m.iter().cloned().collect())
@@ -105,7 +128,7 @@ impl ReadState for Committed<'_> {
     }
 
     fn regroup(&self, id: &Identity, record: &mut Record) {
-        self.views.classify(id, self.objects.get(id), record);
+        self.views.classify(id, self.object(id), record);
     }
     fn parent(&self, ty: &str, family: &str) -> Option<(&str, &str)> {
         self.views.parent(ty, family)
@@ -322,14 +345,30 @@ impl<'a, S: ReadState> Tx<'a, S> {
     }
 
     /// Allow one atomic native batch while keeping EAL actions and rule cascades bounded.
-    pub(crate) fn apply_batch(&mut self, ops: &[crate::db::WriteOp]) -> Result<()> {
+    pub(crate) fn apply_batch(&mut self, ops: &[crate::db::WriteOp], revision: u64) -> Result<()> {
         use crate::db::WriteOp;
-        for op in ops.iter().filter(|op| matches!(op, WriteOp::Expect(..))) {
-            self.apply(op)?;
+        let mut appended = BTreeSet::new();
+        for op in ops {
+            match op {
+                WriteOp::Expect(..) => self.apply(op, revision)?,
+                WriteOp::Append(ty, _) => {
+                    let id = Self::append_id(ty, revision)?;
+                    if self.read(&id).is_some() || !appended.insert(id) {
+                        return Err(exec_err("revision_conflict", "append key already exists"));
+                    }
+                }
+                _ => {}
+            }
         }
         self.touch_budget = limits::MAX_BATCH_OBJECTS;
         for op in ops.iter().filter(|op| !matches!(op, WriteOp::Expect(..))) {
-            self.apply(op)?;
+            if matches!(op, WriteOp::Put(id,_)|WriteOp::Patch(id,_)|WriteOp::Delete(id) if appended.contains(id)) {
+                return Err(exec_err(
+                    "invalid_param",
+                    "append key cannot be modified in the same commit",
+                ));
+            }
+            self.apply(op, revision)?;
         }
         self.touch_budget = self.writes.len() + limits::MAX_TOUCHED_OBJECTS;
         Ok(())
@@ -372,8 +411,35 @@ impl<'a, S: ReadState> Tx<'a, S> {
         Ok(())
     }
 
-    /// Applica un'operazione di una scrittura in blocco ([`crate::db::WriteOp`]).
-    pub(crate) fn apply(&mut self, op: &crate::db::WriteOp) -> Result<()> {
+    fn put(&mut self, identity: &Identity, fields: &Fields) -> Result<()> {
+        check_field_count(fields)?;
+        match self.read(identity) {
+            Some(_) => {
+                let record = self.write(identity)?;
+                record.fields = Arc::new(fields.clone());
+            }
+            None => {
+                self.touch_limit(identity)?;
+                let record = Record {
+                    fields: Arc::new(fields.clone()),
+                    groups: Default::default(),
+                    version: 0,
+                };
+                self.writes.insert(identity.clone(), Some(record));
+            }
+        }
+        Ok(())
+    }
+
+    fn append_id(ty: &str, revision: u64) -> Result<Identity> {
+        let seq = i64::try_from(revision)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| exec_err("overflow", "sequence exhausted"))?;
+        Ok(Identity::new(ty, Key::Int(seq)))
+    }
+
+    fn apply(&mut self, op: &crate::db::WriteOp, revision: u64) -> Result<()> {
         use crate::db::WriteOp;
         match op {
             WriteOp::Expect(identity, version) => {
@@ -386,25 +452,8 @@ impl<'a, S: ReadState> Tx<'a, S> {
                 }
                 Ok(())
             }
-            WriteOp::Put(identity, fields) => {
-                check_field_count(fields)?;
-                match self.read(identity) {
-                    Some(_) => {
-                        let record = self.write(identity)?;
-                        record.fields = Arc::new(fields.clone());
-                    }
-                    None => {
-                        self.touch_limit(identity)?;
-                        let record = Record {
-                            fields: Arc::new(fields.clone()),
-                            groups: Default::default(),
-                            version: 0,
-                        };
-                        self.writes.insert(identity.clone(), Some(record));
-                    }
-                }
-                Ok(())
-            }
+            WriteOp::Append(ty, fields) => self.put(&Self::append_id(ty, revision)?, fields),
+            WriteOp::Put(identity, fields) => self.put(identity, fields),
             WriteOp::Patch(identity, fields) => {
                 let record = self.write(identity)?;
                 let map = Arc::make_mut(&mut record.fields);

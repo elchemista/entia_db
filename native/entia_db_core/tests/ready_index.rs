@@ -62,7 +62,7 @@ fn a_reset_partition_releases_its_leases_and_requeues_messages() {
     send(&mut db, 1, "job", 0);
     assert_eq!(db.take_ready(2, 10).0.len(), 1);
 
-    db.reset_partition(2);
+    db.reset_partition(2).unwrap();
     assert_eq!(db.due_work().leases, 1, "partition 3 keeps its lease");
     // Senza lease il messaggio aspetta il prossimo proprietario.
     assert!(db.due_work().partitions.is_empty());

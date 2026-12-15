@@ -117,6 +117,9 @@ struct GroupWrite {
     rows: BTreeMap<Identity, Option<Record>>,
     edits: Edits,
     restore: Option<Box<Snapshot>>,
+    confirmed: Arc<std::sync::atomic::AtomicBool>,
+    submitted: bool,
+    sealed: bool,
     /// Modifiche ai buffer fatte dal lotto, da annullare in ordine inverso se
     /// la scrittura fallisce: costano quanto le modifiche, non quanto i buffer.
     undo: Vec<Undo>,
@@ -148,6 +151,7 @@ pub struct GroupFlush {
     gate: Arc<Gate>,
     writes: Arc<std::sync::atomic::AtomicU64>,
     done: bool,
+    confirmed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl GroupFlush {
@@ -155,9 +159,11 @@ impl GroupFlush {
     pub fn write(mut self) -> Result<()> {
         let storage = self.storage.as_mut().expect("detached storage");
         let result = storage.commit_reserved(self.revision, self.reserved, &self.changes, &self.edits);
+        self.gate.observe(&result);
         self.done = true;
         match result {
             Ok(()) => {
+                self.confirmed.store(true, std::sync::atomic::Ordering::Release);
                 self.writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.gate.finish(Some(self.reserved), None);
                 Ok(())
@@ -180,6 +186,10 @@ impl Drop for GroupFlush {
 }
 
 impl Persistence {
+    pub(super) fn accepting(&self) -> bool {
+        self.group.as_ref().is_some_and(|group| !group.sealed)
+    }
+
     pub(super) fn grouping(&self) -> bool {
         self.group.is_some()
     }
@@ -231,11 +241,28 @@ struct GateState {
 /// delle revisioni sul file resta quello dei commit.
 #[derive(Default)]
 pub struct Gate {
+    uncertain: std::sync::atomic::AtomicBool,
     state: std::sync::Mutex<GateState>,
     idle: std::sync::Condvar,
 }
 
 impl Gate {
+    fn observe(&self, result: &Result<()>) {
+        if result.as_ref().is_err_and(|e| e.code == "storage_uncertain") {
+            self.uncertain.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+    fn check(&self) -> Result<()> {
+        if self.uncertain.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::new(
+                "storage_uncertain",
+                Phase::Storage,
+                "commit outcome unknown, close and reopen the database",
+            ));
+        }
+        Ok(())
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -273,7 +300,9 @@ impl Gate {
     }
     fn take(&self) -> (u64, Option<Orphan>) {
         let mut st = self.lock();
-        (st.confirmed, st.orphan.take())
+        // Una scrittura durevole successiva può abbassare esplicitamente
+        // la riserva. Non riapplicare un limite vecchio al prossimo lotto.
+        (std::mem::take(&mut st.confirmed), st.orphan.take())
     }
 }
 
@@ -297,6 +326,7 @@ impl PendingFlush {
         let result = self
             .storage
             .commit_reserved(self.revision, self.reserved, &self.changes, &self.edits);
+        self.gate.observe(&result);
         self.done = true;
         match result {
             Ok(()) => {
@@ -340,7 +370,31 @@ impl Database {
     }
 
     fn check_downgrade(&self, id: &Identity, policy: Policy) -> Result<()> {
-        if policy != Policy::Durable && self.actors.has_persistent_state(id) {
+        if policy == Policy::Durable {
+            return Ok(());
+        }
+        let has_state = match self.overlay().filter(|o| !o.catalog.is_empty()) {
+            None => self.actors.has_persistent_state(id),
+            Some(o) => {
+                let remains = |slot: Slot| o.catalog.get(&slot).is_none_or(Option::is_some);
+                o.catalog.iter().any(|(slot, def)| {
+                    def.is_some()
+                        && matches!(slot,
+                    Slot::Message(owner,_) | Slot::Temporal(owner,_) | Slot::Expires(owner) if owner==id)
+                }) || self
+                    .actors
+                    .queues
+                    .get(id)
+                    .is_some_and(|q| q.keys().any(|(_, seq)| remains(Slot::Message(id.clone(), *seq))))
+                    || self
+                        .actors
+                        .clocks
+                        .get(id)
+                        .is_some_and(|c| c.keys().any(|f| remains(Slot::Temporal(id.clone(), f.clone()))))
+                    || (self.actors.expires.contains_key(id) && remains(Slot::Expires(id.clone())))
+            }
+        };
+        if has_state {
             return Err(fail(
                 "mixed_persistence",
                 format!("{id} has persistent mail or timers and requires DURABLE"),
@@ -373,7 +427,7 @@ impl Database {
                 let row = changes
                     .iter()
                     .find(|c| &c.identity == id)
-                    .map_or_else(|| self.objects.get(id), |c| c.after.as_ref());
+                    .map_or_else(|| self.working_object(id), |c| c.after.as_ref());
                 if !row.is_some_and(|r| self.persistence.policies.effective(id, r) == Policy::Durable) {
                     return Err(fail(
                         "mixed_persistence",
@@ -603,6 +657,7 @@ impl Database {
         } else {
             self.storage.commit_all(revision, changes, edits)
         };
+        self.persistence.gate.observe(&result);
         if result.is_ok() {
             self.persistence
                 .writes
@@ -611,9 +666,16 @@ impl Database {
         result
     }
 
-    /// Apre un lotto di group commit: le scritture immediate si accumulano e
-    /// le revisioni restano da pubblicare fino a `end_group`.
+    /// Un esito incerto del commit fisico richiede il ripristino da disco.
+    pub fn check_storage(&self) -> Result<()> {
+        self.persistence.gate.check()
+    }
+
+    /// Apre un lotto e trattiene le revisioni fino alla pubblicazione.
     pub fn begin_group(&mut self) {
+        if self.persistence.grouping() {
+            return;
+        }
         self.reclaim();
         let snapshot = Snapshot {
             replay_len: self.persistence.replay_len,
@@ -625,22 +687,25 @@ impl Database {
             restore: Some(Box::new(snapshot)),
             ..Default::default()
         });
-        self.staged_writes.clear();
-        self.staged_groups.clear();
-        self.staged_indexed = 0;
+        self.overlay = BatchOverlay::default();
     }
 
     /// Chiude l'accumulo e restituisce la scrittura del lotto da eseguire
     /// fuori dal lock (`None` se nulla va su disco). Senza un secondo
     /// accesso allo storage la scrive subito.
     pub fn take_group(&mut self) -> Result<Option<GroupFlush>> {
+        self.check_storage()?;
+        self.overlay = BatchOverlay::default();
         let Some(group) = self.persistence.group.as_mut() else {
             return Ok(None);
         };
+        group.sealed = true;
         if !group.dirty {
             return Ok(None);
         }
         group.dirty = false;
+        group.submitted = true;
+        let confirmed = Arc::clone(&group.confirmed);
         let changes: Vec<Change> = std::mem::take(&mut group.rows)
             .into_iter()
             .map(|(identity, after)| Change {
@@ -652,19 +717,20 @@ impl Database {
         let edits = std::mem::take(&mut group.edits);
         let (revision, reserved) = (group.revision, group.reserved);
         self.settle();
+        self.check_storage()?;
         let detached = self.storage.detach();
-        // Gli aggregati del replay persistente si aggiornano già nella
-        // preparazione: il lotto si scrive sotto il lock, senza finestra in
-        // cui un lettore li vedrebbe prima della pubblicazione.
-        let derived = self.staged.iter().any(|s| s.derived);
-        if detached.is_none() || derived || !self.persistence.gate.begin() {
-            self.storage.commit_reserved(revision, reserved, &changes, &edits)?;
+        if detached.is_none() || !self.persistence.gate.begin() {
+            let result = self.storage.commit_reserved(revision, reserved, &changes, &edits);
+            self.persistence.gate.observe(&result);
+            result?;
+            confirmed.store(true, std::sync::atomic::Ordering::Release);
             self.persistence
                 .writes
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(None);
         }
         Ok(Some(GroupFlush {
+            confirmed,
             storage: detached,
             revision,
             reserved,
@@ -681,10 +747,24 @@ impl Database {
     /// lotto diventa visibile e nessuna notifica parte.
     pub fn end_group(&mut self, written: bool) -> Vec<Outcome> {
         let group = self.persistence.group.take();
+        let confirmed = group
+            .as_ref()
+            .is_some_and(|g| g.confirmed.load(std::sync::atomic::Ordering::Acquire));
+        let outstanding = group
+            .as_ref()
+            .is_some_and(|g| g.submitted && Arc::strong_count(&g.confirmed) > 1);
+        if (!written && confirmed) || (outstanding && !confirmed) {
+            // Le revisioni esistono già sul disco. Non riutilizzarle neppure
+            // se il chiamante ha perso la conferma prima della pubblicazione.
+            self.persistence
+                .gate
+                .uncertain
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        let written = written && group.as_ref().is_some_and(|g| !g.dirty && (!g.submitted || confirmed));
         let staged = std::mem::take(&mut self.staged);
-        self.staged_writes.clear();
-        self.staged_groups.clear();
-        self.staged_indexed = 0;
+        self.inflight_owners = None;
+        self.overlay = BatchOverlay::default();
         if !written {
             if let Some(mut group) = group {
                 let p = &mut self.persistence;
@@ -723,9 +803,8 @@ impl Database {
                     self.reserved = snapshot.reserved;
                 }
             }
-            if staged.iter().any(|s| s.derived) {
-                self.views.rebuild_totals(&self.objects, &self.groups);
-            }
+            self.views.rollback(0);
+            self.views.clear_staged();
             return Vec::new();
         }
         self.metrics.record_batch(staged.len());
@@ -753,11 +832,15 @@ impl Database {
     /// alla riapertura numerazione e replay persistente proseguono senza
     /// salti. Lo usano close, backup e il comando esplicito.
     pub fn flush(&mut self) -> Result<()> {
+        if self.persistence.grouping() {
+            return Err(fail("invalid_param", "cannot flush an unpublished batch"));
+        }
         self.flush_with(true)
     }
 
     fn flush_with(&mut self, exact: bool) -> Result<()> {
         self.settle();
+        self.check_storage()?;
         let reserved = if exact {
             self.revision
         } else {
@@ -770,8 +853,11 @@ impl Database {
             return Ok(());
         }
         let batch = self.pending_changes();
-        self.storage
-            .commit_reserved(self.revision, reserved, &batch, &self.persistence.buffered_history)?;
+        let result = self
+            .storage
+            .commit_reserved(self.revision, reserved, &batch, &self.persistence.buffered_history);
+        self.persistence.gate.observe(&result);
+        result?;
         self.persistence.buffered_history.clear();
         self.persistence.pending.clear();
         self.persistence.due = None;
@@ -785,6 +871,10 @@ impl Database {
     /// proseguono intanto senza attendere; quelli durevoli attendono la fine.
     /// Senza un backend separabile il flush avviene qui, in modo sincrono.
     pub fn take_flush(&mut self) -> Result<Option<PendingFlush>> {
+        self.check_storage()?;
+        if self.persistence.grouping() {
+            return Ok(None);
+        }
         self.reclaim();
         if self.persistence.delay() != Some(0) {
             return Ok(None);
@@ -846,8 +936,12 @@ impl Database {
     pub(super) fn reserve_epochs(&mut self, limit: u64) -> Result<()> {
         self.settle();
         let edits = Edits::from([(Slot::LeaseEpoch, Some(Definition::Version(limit)))]);
-        self.storage
-            .commit_reserved(self.persistence.written, self.reserved, &[], &edits)?;
+        self.check_storage()?;
+        let result = self
+            .storage
+            .commit_reserved(self.persistence.written, self.reserved, &[], &edits);
+        self.persistence.gate.observe(&result);
+        result?;
         self.actors.epoch_reserved = limit;
         Ok(())
     }
@@ -864,6 +958,7 @@ impl Database {
         edits: &Edits,
         kind: CommitKind,
     ) -> Result<()> {
+        self.check_storage()?;
         self.reclaim();
         let changes = &entry.changes[..object_count];
         self.validate_persistence(changes, edits)?;
@@ -890,7 +985,7 @@ impl Database {
         };
         // Senza replay persistente un commit di soli eventi non ha nulla da
         // salvare se la sua revisione è già riservata su disco.
-        let immediate = !batch.durable.is_empty()
+        let mut immediate = !batch.durable.is_empty()
             || !edits.is_empty()
             || (changes.is_empty() && (logging || revision > self.reserved));
         if !immediate && !mail.is_empty() {
@@ -906,7 +1001,13 @@ impl Database {
             && !self.persistence.buffered_history.is_empty()
             && self.persistence.buffered_history.len() as u64 >= capacity.saturating_mul(2)
         {
-            self.flush_with(false)?;
+            if self.persistence.grouping() {
+                // Il buffer precedente entra nella transazione detached.
+                // La parte buffered della richiesta corrente resta differita.
+                immediate = true;
+            } else {
+                self.flush_with(false)?;
+            }
         }
 
         // I cambiamenti ai buffer diventano visibili solo dopo il successo
@@ -955,6 +1056,7 @@ impl Database {
         }
         if immediate {
             self.settle();
+            self.check_storage()?;
             // Con replay persistente e nulla che resti in attesa il disco è
             // completo fino a questa revisione: la riserva si chiude, così la
             // riapertura prosegue il replay senza salti.
@@ -996,10 +1098,18 @@ impl Database {
         } else if revision > self.reserved {
             // Raro: un flush riserva già una finestra ampia di revisioni.
             self.settle();
+            self.check_storage()?;
             if revision > self.reserved {
                 let ceiling = revision.saturating_add(RESERVE_WINDOW);
-                self.storage
-                    .commit_reserved(self.persistence.written, ceiling, &[], &Edits::new())?;
+                if self.persistence.grouping() {
+                    self.write_at(self.persistence.written, ceiling, &[], &Edits::new())?;
+                } else {
+                    let result = self
+                        .storage
+                        .commit_reserved(self.persistence.written, ceiling, &[], &Edits::new());
+                    self.persistence.gate.observe(&result);
+                    result?;
+                }
                 self.reserved = ceiling;
             }
         }

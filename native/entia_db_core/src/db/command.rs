@@ -131,7 +131,7 @@ fn fields(t: &Term) -> Result<Fields> {
     Ok(m)
 }
 
-fn write_op(t: &Term, db: &Database, appended: &mut BTreeSet<Identity>) -> Result<super::WriteOp> {
+fn write_op(t: &Term) -> Result<super::WriteOp> {
     use super::WriteOp;
     let Term::Tuple(items) = t else {
         return Err(invalid("expected a write operation tuple"));
@@ -140,15 +140,7 @@ fn write_op(t: &Term, db: &Database, appended: &mut BTreeSet<Identity>) -> Resul
         return Err(invalid("empty write operation"));
     };
     match (kind.as_name(), args) {
-        (Some("append"), [ty, map]) => {
-            let seq = i64::try_from(db.revision).ok().and_then(|n| n.checked_add(1))
-                .ok_or_else(|| fail("overflow", "sequence exhausted"))?;
-            let id = Identity::new(name(ty)?, crate::value::Key::Int(seq));
-            if db.objects.contains_key(&id) || !appended.insert(id.clone()) {
-                return Err(fail("revision_conflict", "append key already exists"));
-            }
-            Ok(WriteOp::Put(id, fields(map)?))
-        }
+        (Some("append"), [ty, map]) => Ok(WriteOp::Append(name(ty)?, fields(map)?)),
         (Some("expect"), [id, Term::Nil]) => Ok(WriteOp::Expect(decode::identity(id)?, None)),
         (Some("expect"), [id, version]) => {
             let v = u64::try_from(integer(version)?).map_err(|_| invalid("negative version"))?;
@@ -202,8 +194,7 @@ fn write_op(t: &Term, db: &Database, appended: &mut BTreeSet<Identity>) -> Resul
 
 impl Database {
     /// Un `{:write, ops, atomic, leases}` per il group commit: operazioni,
-    /// RELAXED e lease. `None` per altri comandi e per le scritture con
-    /// `append`, la cui chiave dipende dalla revisione: seguono la via ordinaria.
+    /// RELAXED e lease. La chiave degli append si assegna allo staging.
     pub fn decode_write(&self, cmd: &Term) -> Result<Option<(Vec<super::WriteOp>, bool, Grants)>> {
         let Term::Tuple(items) = cmd else { return Ok(None) };
         let Some((tag, args)) = items.split_first() else {
@@ -213,12 +204,7 @@ impl Database {
             return Ok(None);
         };
         // Forme non valide seguono la via ordinaria, che le rifiuta.
-        if args.len() > 3
-            || args.get(1).is_some_and(|a| !matches!(a, Term::Bool(_)))
-            || ops
-                .iter()
-                .any(|t| matches!(t, Term::Tuple(p) if p.first().and_then(Term::as_name) == Some("append")))
-        {
+        if args.len() > 3 || args.get(1).is_some_and(|a| !matches!(a, Term::Bool(_))) {
             return Ok(None);
         }
         let relaxed = matches!(args.get(1), Some(Term::Bool(false)));
@@ -226,12 +212,33 @@ impl Database {
             Some(t) => decode::grants(t)?,
             None => Grants::default(),
         };
-        let mut appended = BTreeSet::new();
-        let ops = ops
-            .iter()
-            .map(|t| write_op(t, self, &mut appended))
-            .collect::<Result<Vec<_>>>()?;
+        let ops = ops.iter().map(write_op).collect::<Result<Vec<_>>>()?;
         Ok(Some((ops, relaxed, grants)))
+    }
+
+    /// Trasferimenti e reset aspettano solo i titolari coinvolti. Il rinnovo
+    /// mantiene la stessa epoca. Riservare nuove epoche invece tocca il disco.
+    pub fn command_waits(&mut self, cmd: &Term) -> bool {
+        if self.staged.is_empty() {
+            return false;
+        }
+        let Term::Tuple(items) = cmd else { return false };
+        match items.as_slice() {
+            [tag, target, _, Term::Nil, ..] if tag.as_name() == Some("claim") => {
+                self.actors.epoch >= self.actors.epoch_reserved
+                    || decode::identity(target).is_ok_and(|id| self.claim_waits(&id))
+            }
+            [tag, target, _] if tag.as_name() == Some("release") => {
+                decode::identity(target).is_ok_and(|id| self.claim_waits(&id))
+            }
+            [tag, part] if tag.as_name() == Some("reset_partition") => {
+                let Ok(part) = integer(part).and_then(|i| u32::try_from(i).map_err(|_| invalid("partition"))) else {
+                    return false;
+                };
+                self.partition_waits(part)
+            }
+            _ => false,
+        }
     }
 
     fn record_row(&self, id: Identity) -> Option<(Identity, u64, Arc<Fields>)> {
@@ -247,6 +254,7 @@ impl Database {
     /// * `{:find, type, fields, values}` legge gli oggetti trovati da un indice;
     /// * `{:scan, type}` legge tutti gli oggetti di un tipo.
     pub fn read_command(&self, cmd: &Term) -> Result<Reply> {
+        self.check_storage()?;
         let Term::Tuple(items) = cmd else {
             return Err(invalid("expected command tuple"));
         };
@@ -312,6 +320,85 @@ impl Database {
                     .cloned();
                 Ok(Reply::Records(ids.map(|id| self.record_row(id)).collect()))
             }
+            (Some("actor_members"), [target]) => Ok(Reply::Identities(self.actor_members(&decode::identity(target)?)?)),
+            (Some("owner"), [target]) => {
+                let owner = self.owner_of(&decode::identity(target)?)?;
+                Ok(Reply::Identities(owner.into_iter().collect()))
+            }
+            (Some("persistence"), [target]) => Ok(Reply::Policy(self.object_policy(&decode::identity(target)?)?)),
+            (Some("schema"), [ty]) => {
+                let ty = name(ty)?;
+                let schema = self
+                    .behavior
+                    .schemas
+                    .get(&ty)
+                    .ok_or_else(|| fail("not_found", "no schema"))?;
+                Ok(Reply::Schema(self.schema_versions[&ty], schema.clone()))
+            }
+            (Some("services"), []) => Ok(Reply::Services(
+                self.services
+                    .iter()
+                    .map(|(name, (v, data))| (name.clone(), *v, data.clone()))
+                    .collect(),
+            )),
+            (Some("jobs"), []) => Ok(Reply::Jobs(self.job_info())),
+            (Some("actions"), []) => Ok(Reply::Actions(self.actions.keys().cloned().collect())),
+            (Some("rules"), []) => Ok(Reply::Actions(self.rules())),
+            (Some("snapshot"), [selector, opts, mode]) => {
+                let delivery = match mode.as_name() {
+                    Some("binary") => Delivery::Binary,
+                    Some("reference") => Delivery::Reference,
+                    Some("materialized") => Delivery::Materialized,
+                    _ => return Err(invalid("invalid snapshot delivery")),
+                };
+                Ok(Reply::Rows(self.snapshot(decode::watch(selector, opts)?, delivery)?))
+            }
+            (Some("members"), [group]) => {
+                let group = decode::group_key(group)?;
+                self.view_revision(&Selector::Group {
+                    group: group.clone(),
+                    ty: None,
+                })?;
+                Ok(Reply::Identities(self.members(&group)))
+            }
+            (Some("at"), [target, revision]) => {
+                let id = decode::identity(target)?;
+                let rev = u64::try_from(integer(revision)?).map_err(|_| invalid("negative revision"))?;
+                if rev > self.revision || rev < self.revision - self.history_count() {
+                    return Err(fail("not_found", "revision outside the history ring"));
+                }
+                let mut record = self.objects.get(&id);
+                for entry in self.history.iter().rev().take_while(|e| e.revision > rev) {
+                    if let Some(ch) = entry.changes.iter().find(|c| c.identity == id) {
+                        record = ch.before.as_ref();
+                    }
+                }
+                Ok(Reply::Fields(
+                    (*record
+                        .ok_or_else(|| fail("not_found", "object missing at revision"))?
+                        .fields)
+                        .clone(),
+                ))
+            }
+            (Some("lookup"), [ty, field, value]) => {
+                let fields = index_fields(field)?;
+                let ids = self
+                    .views
+                    .lookup(&name(ty)?, &fields, &index_values(value, fields.len())?)
+                    .ok_or_else(|| fail("not_found", "index does not exist"))?;
+                Ok(Reply::Identities(ids))
+            }
+            (Some("range"), [ty, field, lo, hi, Term::Bool(left), Term::Bool(right)]) => {
+                let fields = index_fields(field)?;
+                let ids = self.views.range(
+                    &name(ty)?,
+                    &fields,
+                    index_values(lo, fields.len())?,
+                    index_values(hi, fields.len())?,
+                    (*left, *right),
+                )?;
+                Ok(Reply::Identities(ids))
+            }
             _ => Err(invalid("invalid read command")),
         }
     }
@@ -341,6 +428,10 @@ impl Database {
     }
 
     pub fn command(&mut self, cmd: &Term) -> Result<(Reply, Vec<Notification>)> {
+        self.check_storage()?;
+        if self.command_waits(cmd) {
+            return Err(fail("lease_busy", "pending batch owns this identity"));
+        }
         let Term::Tuple(items) = cmd else {
             return Err(invalid("expected command tuple"));
         };
@@ -367,16 +458,6 @@ impl Database {
                     .collect::<Result<Vec<_>>>()?;
                 let outcome = self.define_policies(declarations)?;
                 return Ok((Reply::Done, outcome.notifications));
-            }
-            (Some("actor_members"), [target]) => {
-                return read(Reply::Identities(self.actor_members(&decode::identity(target)?)?));
-            }
-            (Some("owner"), [target]) => {
-                let owner = self.owner_of(&decode::identity(target)?)?;
-                return read(Reply::Identities(owner.into_iter().collect()));
-            }
-            (Some("persistence"), [target]) => {
-                return read(Reply::Policy(self.object_policy(&decode::identity(target)?)?));
             }
             (Some("persistence"), [target, p, mode, Term::Bool(force)]) => {
                 let (name, group) = match target {
@@ -428,15 +509,6 @@ impl Database {
                     }),
                 );
             }
-            (Some("schema"), [ty]) => {
-                let ty = name(ty)?;
-                let schema = self
-                    .behavior
-                    .schemas
-                    .get(&ty)
-                    .ok_or_else(|| fail("not_found", "no schema"))?;
-                return read(Reply::Schema(self.schema_versions[&ty], schema.clone()));
-            }
             (Some("migrate"), [ty, version, spec, rename, values, Term::List(drop), Term::List(convert)]) => {
                 let ty = name(ty)?;
                 let current = self.schema_versions.get(&ty).copied().unwrap_or(0);
@@ -467,14 +539,6 @@ impl Database {
                 }
                 self.schema_edit(ty, schema, &mut edits)?;
             }
-            (Some("services"), []) => {
-                return read(Reply::Services(
-                    self.services
-                        .iter()
-                        .map(|(name, (v, data))| (name.clone(), *v, data.clone()))
-                        .collect(),
-                ))
-            }
             (Some("service"), [n, version, Term::Str(data)]) => {
                 let n = name(n)?;
                 let version = positive(version)? as u64;
@@ -486,96 +550,16 @@ impl Database {
             (Some("after_commit"), []) => return self.process_job(),
             // Il worker di persistenza: il flush avviene nella NIF, fuori dal lock.
             (Some("persist"), []) => return read(Reply::Pending(self.persistence.delay())),
-            (Some("jobs"), []) => return read(Reply::Jobs(self.job_info())),
-            (Some("actions"), []) => return read(Reply::Actions(self.actions.keys().cloned().collect())),
-            (
-                Some("write"),
-                [Term::List(ops)] | [Term::List(ops), Term::Bool(_)] | [Term::List(ops), Term::Bool(_), _],
-            ) => {
-                let relaxed = matches!(args.get(1), Some(Term::Bool(false)));
-                let grants = match args.get(2) {
-                    Some(t) => decode::grants(t)?,
-                    None => Grants::default(),
-                };
-                let mut appended = BTreeSet::new();
-                let ops = ops
-                    .iter()
-                    .map(|t| write_op(t, self, &mut appended))
-                    .collect::<Result<Vec<_>>>()?;
-                if !appended.is_empty() {
-                    let mut writes = BTreeSet::new();
-                    for op in &ops {
-                        use super::WriteOp::*;
-                        match op {
-                            Put(id, _) | Patch(id, _) | Delete(id) if appended.contains(id) && !writes.insert(id) => {
-                                return Err(invalid("append key cannot be modified in the same commit"));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+            (Some("write"), _) => {
+                let (ops, relaxed, grants) = self
+                    .decode_write(cmd)?
+                    .ok_or_else(|| invalid("invalid write command"))?;
                 let outcome = self.write_with(&ops, relaxed, &grants)?;
                 return Ok((Reply::Number(outcome.revision), outcome.notifications));
             }
-            (Some("rules"), []) => return read(Reply::Actions(self.rules())),
             (Some("tick"), []) => {
                 self.actors.sweep();
                 return read(Reply::Pending(self.delay()));
-            }
-            (Some("snapshot"), [selector, opts, mode]) => {
-                let delivery = match mode.as_name() {
-                    Some("binary") => Delivery::Binary,
-                    Some("reference") => Delivery::Reference,
-                    Some("materialized") => Delivery::Materialized,
-                    _ => return Err(invalid("invalid snapshot delivery")),
-                };
-                return read(Reply::Rows(self.snapshot(decode::watch(selector, opts)?, delivery)?));
-            }
-            (Some("members"), [group]) => {
-                let group = decode::group_key(group)?;
-                self.view_revision(&Selector::Group {
-                    group: group.clone(),
-                    ty: None,
-                })?;
-                return read(Reply::Identities(self.members(&group)));
-            }
-            (Some("at"), [target, revision]) => {
-                let id = decode::identity(target)?;
-                let rev = u64::try_from(integer(revision)?).map_err(|_| invalid("negative revision"))?;
-                if rev > self.revision || rev < self.revision - self.history_count() {
-                    return Err(fail("not_found", "revision outside the history ring"));
-                }
-                let mut record = self.objects.get(&id);
-                for entry in self.history.iter().rev().take_while(|e| e.revision > rev) {
-                    if let Some(ch) = entry.changes.iter().find(|c| c.identity == id) {
-                        record = ch.before.as_ref();
-                    }
-                }
-                return read(Reply::Fields(
-                    (*record
-                        .ok_or_else(|| fail("not_found", "object missing at revision"))?
-                        .fields)
-                        .clone(),
-                ));
-            }
-            (Some("lookup"), [ty, field, value]) => {
-                let fields = index_fields(field)?;
-                let ids = self
-                    .views
-                    .lookup(&name(ty)?, &fields, &index_values(value, fields.len())?)
-                    .ok_or_else(|| fail("not_found", "index does not exist"))?;
-                return read(Reply::Identities(ids));
-            }
-            (Some("range"), [ty, field, lo, hi, Term::Bool(left), Term::Bool(right)]) => {
-                let fields = index_fields(field)?;
-                let ids = self.views.range(
-                    &name(ty)?,
-                    &fields,
-                    index_values(lo, fields.len())?,
-                    index_values(hi, fields.len())?,
-                    (*left, *right),
-                )?;
-                return read(Reply::Identities(ids));
             }
             (Some(action @ ("index" | "ensure_index")), [ty, field, Term::Bool(unique)]) => {
                 let (ty, field) = (name(ty)?, index_fields(field)?);
@@ -775,7 +759,7 @@ impl Database {
                 )?));
             }
             (Some("reset_partition"), [partition]) => {
-                self.reset_partition(u32::try_from(integer(partition)?).map_err(|_| invalid("partition"))?);
+                self.reset_partition(u32::try_from(integer(partition)?).map_err(|_| invalid("partition"))?)?;
                 return read(Reply::Done);
             }
             (Some("release"), [target, Term::Str(token)]) => {
@@ -810,7 +794,7 @@ impl Database {
                 let out = self.handle_mail(decode::identity(target)?, token, integer(seq)? as u64, update, *repeat)?;
                 return Ok((Reply::Result(out.output), out.notifications));
             }
-            _ => return Err(invalid("invalid command or arguments")),
+            _ => return read(self.read_command(cmd)?),
         }
         for (slot, definition) in &edits {
             if let Some(def @ (Definition::Action(_) | Definition::Reaction { .. })) = definition {

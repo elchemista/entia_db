@@ -98,6 +98,12 @@ pub(super) struct Views {
     /// Gruppi a chiave per tipo: `(nome, campo)`.
     keyed_by_type: HashMap<String, Vec<(String, String)>>,
     pub rows: HashMap<Identity, Record>,
+    /// Righe degli aggregati calcolate per revisioni preparate ma non ancora
+    /// pubblicate: la revisione successiva del lotto parte da queste, non da
+    /// quelle visibili ai lettori.
+    staged_rows: HashMap<Identity, Option<Record>>,
+    // Il journal conserva i soli contributi modificati, anche per min/max.
+    undo: Vec<AggregateUndo>,
 }
 
 impl crate::exec::Classify for Views {
@@ -174,6 +180,37 @@ impl Views {
     }
 
     pub fn check(&self, changes: &[Change]) -> Result<()> {
+        self.check_overlay(changes, None)
+    }
+
+    pub fn overlay_keys(&self, changes: &[Change], keys: &mut super::overlay::UniqueKeys) {
+        // Prima libera le vecchie chiavi, anche nel caso di scambio fra due record.
+        for add in [false, true] {
+            for ch in changes {
+                let Some(row) = (if add { &ch.after } else { &ch.before }) else {
+                    continue;
+                };
+                let Some(indexes) = self.indexes.get(ch.identity.ty.as_str()) else {
+                    continue;
+                };
+                for (field, index) in indexes {
+                    if !index.unique {
+                        continue;
+                    }
+                    if let Some(value) = Self::index_key(field, row) {
+                        let key = (ch.identity.ty.to_string(), field.clone(), value);
+                        if add {
+                            keys.insert(key, ch.identity.clone());
+                        } else {
+                            keys.remove(&key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn check_overlay(&self, changes: &[Change], overlay: Option<&BatchOverlay>) -> Result<()> {
         // Verifica lo stato finale del batch, permettendo lo scambio di due chiavi.
         let mut touched = BTreeSet::new();
         let mut inserted = BTreeSet::new();
@@ -190,10 +227,12 @@ impl Views {
                     continue;
                 }
                 if let Some(k) = Self::index_key(field, after) {
-                    if index
-                        .rows
-                        .get(&k)
-                        .is_some_and(|ids| ids.iter().any(|i| !touched.contains(i)))
+                    if index.rows.get(&k).is_some_and(|ids| {
+                        ids.iter()
+                            .any(|i| !touched.contains(i) && !overlay.is_some_and(|o| o.objects.contains_key(i)))
+                    }) || overlay
+                        .and_then(|o| o.unique.get(&(ch.identity.ty.to_string(), field.clone(), k.clone())))
+                        .is_some_and(|id| !touched.contains(id))
                         || !inserted.insert((&ch.identity.ty, field, k))
                     {
                         return Err(fail(
@@ -375,23 +414,48 @@ impl Views {
         !self.totals.is_empty() || !self.family_totals.is_empty()
     }
 
-    // Solo in caso di commit fallito: ripristina le statistiche dai dati
-    // confermati. Le righe visibili e le appartenenze non sono ancora cambiate.
-    pub fn rebuild_totals(&mut self, objects: &HashMap<Identity, Record>, groups: &HashMap<Group, BTreeSet<Identity>>) {
-        for (group, defs) in &mut self.totals {
-            for def in defs {
-                def.reset();
-                for id in groups.get(group).into_iter().flatten() {
-                    def.apply(&objects[id], true, None);
+    pub fn savepoint(&self) -> usize {
+        self.undo.len()
+    }
+
+    /// Evita sia la scansione del database sia l'arrotondamento che una
+    /// sottrazione inversa introdurrebbe nelle somme in virgola mobile.
+    pub fn rollback(&mut self, mark: usize) {
+        while self.undo.len() > mark {
+            match self.undo.pop().unwrap() {
+                AggregateUndo::Row(id, Some(old)) => {
+                    self.staged_rows.insert(id, old);
                 }
-            }
-        }
-        for (family, defs) in &mut self.family_totals {
-            for def in defs {
-                def.reset();
-                for (group, ids) in groups.iter().filter(|(g, _)| g.name == family.as_str()) {
-                    for id in ids {
-                        def.apply(&objects[id], true, Some(&group.key));
+                AggregateUndo::Row(id, None) => {
+                    self.staged_rows.remove(&id);
+                }
+                AggregateUndo::Contribution {
+                    group,
+                    index,
+                    bucket,
+                    previous,
+                } => {
+                    let def = if group.name == FAMILY {
+                        let Key::Str(name) = group.key else { unreachable!() };
+                        &mut self.family_totals.get_mut(&*name).unwrap()[index]
+                    } else {
+                        &mut self.totals.get_mut(&group).unwrap()[index]
+                    };
+                    if let Some((count, integers, floats, sum, extreme)) = previous {
+                        let stats = def.states.entry(bucket).or_default();
+                        stats.count = count;
+                        stats.integers = integers;
+                        stats.floats = floats;
+                        stats.sum = sum;
+                        if let Some((key, n)) = extreme {
+                            if n == 0 {
+                                stats.extrema.remove(&key);
+                            } else {
+                                stats.extrema.insert(key, n);
+                            }
+                        }
+                    } else {
+                        def.states.remove(&bucket);
                     }
                 }
             }
@@ -416,11 +480,13 @@ impl Views {
         }
     }
 
-    pub fn reduce_changes(&mut self, entry: &mut LogEntry) {
+    /// Aggiorna gli accumulatori con le modifiche agli oggetti e restituisce
+    /// i bucket toccati.
+    fn accumulate(&mut self, changes: &[Change], staging: bool) -> BTreeSet<(Group, usize, Bucket)> {
         // Chiave del gruppo nel set dei toccati: per una famiglia il nome.
         let family_mark = |name: &str| Group::new(FAMILY, Key::Str(name.into()));
         let mut touched = BTreeSet::new();
-        for ch in &entry.changes {
+        for ch in changes {
             for (r, add) in [(ch.before.as_ref(), false), (ch.after.as_ref(), true)] {
                 let Some(r) = r else { continue };
                 for group in &r.groups {
@@ -443,12 +509,13 @@ impl Views {
                                     continue;
                                 }
                             }
-                            if let Some(k) = def.apply(r, add, key) {
-                                let owner = if key.is_some() {
-                                    family_mark(group.name.as_str())
-                                } else {
-                                    group.clone()
-                                };
+                            let owner = if key.is_some() {
+                                family_mark(group.name.as_str())
+                            } else {
+                                group.clone()
+                            };
+                            let journal = staging.then_some((&mut self.undo, &owner, i));
+                            if let Some(k) = def.apply(r, add, key, journal) {
                                 touched.insert((owner, i, k));
                             }
                         }
@@ -456,6 +523,19 @@ impl Views {
                 }
             }
         }
+        touched
+    }
+
+    pub fn clear_staged(&mut self) {
+        self.staged_rows.clear();
+        self.undo.clear();
+    }
+
+    /// Aggiunge al registro le righe degli aggregati cambiate. Con `staging`
+    /// la revisione non è ancora pubblicata: le sue righe restano nell'overlay
+    /// del lotto, da cui parte la revisione successiva.
+    pub fn reduce_changes(&mut self, entry: &mut LogEntry, staging: bool) {
+        let touched = self.accumulate(&entry.changes, staging);
         for (group, i, bucket) in touched {
             let def = if group.name == FAMILY {
                 let Key::Str(name) = &group.key else { unreachable!() };
@@ -464,12 +544,19 @@ impl Views {
                 &self.totals[&group][i]
             };
             let id = def.id(&bucket);
-            let before = self.rows.get(&id).cloned();
+            let before = match self.staged_rows.get(&id) {
+                Some(row) => row.clone(),
+                None => self.rows.get(&id).cloned(),
+            };
             let after = def.row(&bucket, entry.revision);
             if matches!((&before, &after), (None, None))
                 || matches!((&before,&after),(Some(a),Some(b)) if a.same_content(b))
             {
                 continue;
+            }
+            if staging {
+                let old = self.staged_rows.insert(id.clone(), after.clone());
+                self.undo.push(AggregateUndo::Row(id.clone(), old));
             }
             entry.changes.push(Change {
                 identity: id,
@@ -726,7 +813,7 @@ impl Database {
             (Slot::Aggregate(name), Definition::Aggregate { group, op, field, by }) => {
                 let mut def = Aggregate::new(name, op, field, by, false);
                 for id in self.groups.get(&group).into_iter().flatten() {
-                    def.apply(&self.objects[id], true, None);
+                    def.apply(&self.objects[id], true, None, None);
                 }
                 self.publish_aggregate(&def);
                 self.views.totals.entry(group).or_default().push(def);
@@ -735,7 +822,7 @@ impl Database {
                 let mut def = Aggregate::new(name, op, field, by, true);
                 for (group, ids) in self.groups.iter().filter(|(g, _)| g.name == family.as_str()) {
                     for id in ids {
-                        def.apply(&self.objects[id], true, Some(&group.key));
+                        def.apply(&self.objects[id], true, Some(&group.key), None);
                     }
                 }
                 self.publish_aggregate(&def);
@@ -749,6 +836,17 @@ impl Database {
 /// Bucket di un aggregato: chiave del gruppo (solo per una famiglia) e
 /// chiave di `BY`.
 type Bucket = (Option<Key>, Option<Key>);
+
+type PriorStats = (i64, i128, i64, f64, Option<(Scalar, usize)>);
+enum AggregateUndo {
+    Row(Identity, Option<Option<Record>>),
+    Contribution {
+        group: Group,
+        index: usize,
+        bucket: Bucket,
+        previous: Option<PriorStats>,
+    },
+}
 
 struct Aggregate {
     name: String,
@@ -855,7 +953,13 @@ impl Aggregate {
         }
     }
 
-    fn apply(&mut self, r: &Record, add: bool, group: Option<&Key>) -> Option<Bucket> {
+    fn apply(
+        &mut self,
+        r: &Record,
+        add: bool,
+        group: Option<&Key>,
+        journal: Option<(&mut Vec<AggregateUndo>, &Group, usize)>,
+    ) -> Option<Bucket> {
         let by = match &self.by {
             Some(by) => Some(Key::from_value(r.fields.get(by)?).ok()?),
             None => None,
@@ -870,6 +974,22 @@ impl Aggregate {
         } else {
             Value::Int(1)
         };
+        if let Some((undo, group, index)) = journal {
+            let previous = self.states.get(&bucket).map(|s| {
+                let extreme = matches!(self.op.as_str(), "min" | "max").then(|| {
+                    let key = Scalar(v.clone());
+                    let count = s.extrema.get(&key).copied().unwrap_or_default();
+                    (key, count)
+                });
+                (s.count, s.integers, s.floats, s.sum, extreme)
+            });
+            undo.push(AggregateUndo::Contribution {
+                group: group.clone(),
+                index,
+                bucket: bucket.clone(),
+                previous,
+            });
+        }
         let s = self.states.entry(bucket.clone()).or_default();
         let sign = if add { 1 } else { -1 };
         s.count += sign;

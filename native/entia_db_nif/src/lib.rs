@@ -14,6 +14,8 @@ use entia_db_core as core;
 use rustler::types::tuple::{get_tuple, make_tuple};
 use rustler::{Atom, Encoder, Env, LocalPid, MapIterator, Monitor, Resource, ResourceArc, Term, TermType};
 
+mod delivery;
+mod limits;
 mod raw;
 mod read;
 use read::{short_read, BatchMaps};
@@ -52,13 +54,19 @@ struct SubState {
     subscribers: HashMap<u64, Subscriber>,
     /// Messaggi pronti, in ordine di revisione, da inviare dopo il rilascio
     /// del lock del database.
-    outbox: Vec<Outgoing>,
+    outbox: Vec<(Outgoing, u64)>,
+    outbox_bytes: u64,
+}
+
+enum DeliveryJob {
+    Notification(core::Message),
+    Marker(rustler::OwnedEnv, rustler::env::SavedTerm),
 }
 
 struct Outgoing {
     pid: LocalPid,
     id: u64,
-    message: core::Message,
+    message: DeliveryJob,
 }
 
 /// Messaggi di una sottoscrizione in attesa di invio.
@@ -75,6 +83,9 @@ struct Lanes {
     /// Corsie con messaggi e nessun mittente, ciascuna una volta sola.
     ready: std::collections::VecDeque<u64>,
     /// Messaggi e byte stimati in coda, per le metriche.
+    workers: usize,
+    stopping: bool,
+    peak: u64,
     backlog: u64,
     bytes: u64,
     /// Thread in attesa che una corsia attiva si liberi.
@@ -90,17 +101,16 @@ type DbSlot = Option<core::Database>;
 /// lock del database è ancora acquisito, quindi nell'ordine delle revisioni.
 /// L'invio avviene dopo, senza alcun lock del database: un commit non attende
 /// mai la codifica o l'invio di quelli precedenti.
-struct Session<'e, 'r> {
-    env: Env<'e>,
+struct Session<'r> {
     resource: &'r DbResource,
     db: Option<RwLockWriteGuard<'r, DbSlot>>,
     subs: Option<MutexGuard<'r, SubState>>,
 }
 
-impl<'e, 'r> Session<'e, 'r> {
+impl<'r> Session<'r> {
     /// Scrittura ordinaria: attende che il lotto di group commit in volo sia
     /// pubblicato, così nessun commit si inserisce fra le sue revisioni.
-    fn new(env: Env<'e>, resource: &'r DbResource) -> Self {
+    fn new(env: Env, resource: &'r DbResource) -> Self {
         loop {
             resource.wait_pipeline();
             let session = Self::lead(env, resource);
@@ -112,12 +122,11 @@ impl<'e, 'r> Session<'e, 'r> {
     }
 
     /// Il leader del group commit: nessuna attesa del lotto, che è il suo.
-    fn lead(env: Env<'e>, resource: &'r DbResource) -> Self {
+    fn lead(_env: Env, resource: &'r DbResource) -> Self {
         let mut db = resource.db.write().unwrap_or_else(|e| e.into_inner());
         let mut subs = resource.subs();
         resource.apply_pending_down(&mut db, &mut subs);
         Session {
-            env,
             resource,
             db: Some(db),
             subs: Some(subs),
@@ -132,18 +141,20 @@ impl<'e, 'r> Session<'e, 'r> {
     }
 }
 
-impl Drop for Session<'_, '_> {
+impl Drop for Session<'_> {
     fn drop(&mut self) {
         let outbox = match self.subs.as_mut() {
-            Some(subs) => std::mem::take(&mut subs.outbox),
+            Some(subs) => {
+                subs.outbox_bytes = 0;
+                std::mem::take(&mut subs.outbox)
+            }
             None => return,
         };
         if !outbox.is_empty() {
-            self.resource.enqueue(outbox);
+            self.resource.delivery.enqueue(outbox);
         }
         self.subs.take();
         self.db.take();
-        self.resource.flush_deliveries(self.env);
     }
 }
 
@@ -162,9 +173,9 @@ pub struct DbResource {
     subs: Mutex<SubState>,
     /// Corsie di consegna, una per sottoscrizione: l'ordine delle revisioni
     /// vale dentro la corsia, corsie diverse si inviano in parallelo.
-    lanes: Mutex<Lanes>,
-    lanes_cv: std::sync::Condvar,
+    delivery: Arc<delivery::Pool>,
     /// Group commit: richieste in coda, leader e lotto in volo.
+    limits: limits::Commit,
     pipeline: Mutex<Pipeline>,
     pipeline_cv: std::sync::Condvar,
     /// `open(…, max_pending: n)`: finestra predefinita delle sottoscrizioni
@@ -206,7 +217,14 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct Pipeline {
-    queue: std::collections::VecDeque<(core::Request, Waiter)>,
+    queue: std::collections::VecDeque<(core::Request, Waiter, u64)>,
+    bytes: u64,
+    rejected: u64,
+    high_water: u64,
+    max_batch_bytes: u64,
+    waits: u64,
+    wait_us: u64,
+    due_advances: u64,
     /// Qualcuno guida il group commit: il chiamante o il thread che continua.
     leader: bool,
     /// Un lotto è preparato o in scrittura: le altre scritture attendono.
@@ -227,8 +245,9 @@ impl Pipeline {
 /// Finestra in byte predefinita di una sottoscrizione con `max_pending`.
 const DEFAULT_PENDING_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Lotto massimo di revisioni in una transazione fisica.
-const MAX_BATCH: usize = 128;
+fn overloaded(message: &str) -> core::Error {
+    core::Error::new("overloaded", core::Phase::Execute, message)
+}
 
 impl DbResource {
     fn pipeline(&self) -> MutexGuard<'_, Pipeline> {
@@ -237,11 +256,17 @@ impl DbResource {
 
     fn wait_pipeline(&self) {
         let mut p = self.pipeline();
+        if !p.inflight {
+            return;
+        }
+        let started = std::time::Instant::now();
         while p.inflight {
             p.sleepers += 1;
             p = self.pipeline_cv.wait(p).unwrap_or_else(|e| e.into_inner());
             p.sleepers -= 1;
         }
+        p.waits += 1;
+        p.wait_us += started.elapsed().as_micros() as u64;
     }
 }
 
@@ -258,7 +283,17 @@ fn group_commit<'a>(
     request: core::Request,
     kind: ReplyKind,
 ) -> Res<Term<'a>> {
+    let bytes = request.approx_bytes();
     let mut p = db.pipeline();
+    if p.queue.len() >= db.limits.max_queue_size
+        || bytes > db.limits.max_batch_bytes
+        || bytes > db.limits.max_queue_bytes.saturating_sub(p.bytes)
+    {
+        p.rejected += 1;
+        return Err(overloaded("commit queue or batch capacity exceeded"));
+    }
+    p.bytes += bytes;
+    p.high_water = p.high_water.max(p.bytes);
     if p.leader {
         let n = QUEUED.fetch_add(1, Ordering::Relaxed);
         p.queue.push_back((
@@ -268,12 +303,13 @@ fn group_commit<'a>(
                 n,
                 kind,
             },
+            bytes,
         ));
         return Ok((atoms::queued(), n).encode(env));
     }
     p.leader = true;
     let slot: ResultSlot = Arc::new(Mutex::new(None));
-    p.queue.push_back((request, Waiter::Leader(Arc::clone(&slot))));
+    p.queue.push_back((request, Waiter::Leader(Arc::clone(&slot)), bytes));
     drop(p);
     loop {
         // La richiesta resta in coda finché un lotto non la conclude.
@@ -316,7 +352,7 @@ fn hand_over(env: Env, db: &ResourceArc<DbResource>) {
 
 /// Un lotto. `false` se la coda era vuota: la guida è rilasciata.
 fn lead_once(env: Env, db: &ResourceArc<DbResource>) -> bool {
-    let batch: Vec<(core::Request, Waiter)> = {
+    let batch: Vec<_> = {
         let mut p = db.pipeline();
         if p.queue.is_empty() {
             p.leader = false;
@@ -324,55 +360,75 @@ fn lead_once(env: Env, db: &ResourceArc<DbResource>) -> bool {
             return false;
         }
         p.inflight = true;
-        let n = p.queue.len().min(MAX_BATCH);
+        let mut bytes = 0;
+        let n = p
+            .queue
+            .iter()
+            .take(db.limits.max_batch_size)
+            .take_while(|(_, _, size)| {
+                if *size > db.limits.max_batch_bytes - bytes {
+                    return false;
+                }
+                bytes += *size;
+                true
+            })
+            .count();
+        p.bytes -= bytes;
+        p.max_batch_bytes = p.max_batch_bytes.max(bytes);
         p.queue.drain(..n).collect()
     };
-    let mut staged = Vec::new();
-    let mut deferred = Vec::new();
+    let mut waiters = Vec::with_capacity(batch.len());
+    let mut published = (Vec::new(), false);
+    let mut status = Ok(());
     let mut flush = None;
     {
         let mut state = Session::lead(env, db);
         let (slot, subs) = state.parts();
-        match slot.as_mut() {
-            None => {
-                for (_, out) in batch {
-                    fill(env, out, Err(closed()));
+        if let Some(database) = slot.as_mut() {
+            database.begin_group();
+            for (request, out, _) in batch {
+                waiters.push((out, database.stage_request(request)));
+            }
+            // Senza scrittura detached si pubblica nella stessa sessione.
+            match database.take_group() {
+                Ok(Some(f)) => flush = Some(f),
+                result => {
+                    status = result.map(|_| ());
+                    published = publish_group(env, db, slot, subs, status.is_ok());
                 }
             }
-            Some(database) => {
-                database.begin_group();
-                for (request, out) in batch {
-                    match database.stage_request(request) {
-                        core::Staging::Done(result) => fill(env, out, result.map(|o| (o, false))),
-                        core::Staging::Staged(i) => staged.push((i, out)),
-                        core::Staging::Deferred(request) => deferred.push((request, out)),
-                    }
-                }
-                // Senza scrittura fuori dal lock il lotto si pubblica
-                // subito, nella stessa sessione.
-                match database.take_group() {
-                    Ok(Some(f)) => flush = Some(f),
-                    Ok(None) => publish_group(env, db, slot, subs, std::mem::take(&mut staged), Ok(())),
-                    Err(e) => publish_group(env, db, slot, subs, std::mem::take(&mut staged), Err(e)),
-                }
+        } else {
+            for (_, out, _) in batch {
+                waiters.push((out, core::Staging::Done(Err(closed()))));
             }
         }
     }
     if let Some(flush) = flush {
-        // La transazione fisica, fuori dal lock: letture e proposte
-        // proseguono sullo stato pubblicato.
-        let written = flush.write();
+        status = flush.write();
         let mut state = Session::lead(env, db);
         let (slot, subs) = state.parts();
-        publish_group(env, db, slot, subs, staged, written);
+        published = publish_group(env, db, slot, subs, status.is_ok());
     }
-    let mut p = db.pipeline();
-    p.inflight = false;
-    // Le richieste dipendenti aprono il lotto successivo, prima delle nuove.
-    for item in deferred.into_iter().rev() {
-        p.queue.push_front(item);
+    {
+        let mut p = db.pipeline();
+        p.inflight = false;
+        p.wake(&db.pipeline_cv);
     }
-    p.wake(&db.pipeline_cv);
+    // Anche un no-op o un errore può rivelare dati del prefisso non ancora
+    // confermato. Codifica e invio degli esiti avvengono fuori da tutti i lock.
+    let (outcomes, wake) = published;
+    let mut outcomes = outcomes.into_iter().enumerate();
+    for (out, stage) in waiters {
+        let result = status.clone().and_then(|_| match stage {
+            core::Staging::Done(result) => result.map(|o| (o, false)),
+            core::Staging::Staged(i) => {
+                let (index, outcome) = outcomes.next().ok_or_else(closed)?;
+                debug_assert_eq!(i, index);
+                Ok((outcome, wake))
+            }
+        });
+        fill(env, out, result);
+    }
     true
 }
 
@@ -402,137 +458,28 @@ fn fill(env: Env, waiter: Waiter, result: CommitResult) {
     }
 }
 
-/// Pubblica il lotto se la scrittura è riuscita, altrimenti lo scarta, e
-/// consegna esiti e notifiche nell'ordine delle revisioni.
+/// Pubblica e accoda gli effetti sotto lo stesso lock. Il leader conserva
+/// le risposte fino al rilascio del lock.
 fn publish_group(
     env: Env,
     db: &ResourceArc<DbResource>,
     slot: &mut DbSlot,
     subs: &mut SubState,
-    staged: Vec<(usize, Waiter)>,
-    written: core::Result<()>,
-) {
+    written: bool,
+) -> (Vec<core::Outcome>, bool) {
     let Some(database) = slot.as_mut() else {
-        for (_, out) in staged {
-            fill(env, out, Err(closed()));
-        }
-        return;
+        return (Vec::new(), false);
     };
-    let mut outcomes: Vec<Option<core::Outcome>> = database.end_group(written.is_ok()).into_iter().map(Some).collect();
+    let mut outcomes = database.end_group(written);
     let wake = database.take_wakeup();
-    for (i, out) in staged {
-        let result = match (&written, outcomes.get_mut(i).and_then(Option::take)) {
-            (Ok(()), Some(mut outcome)) => {
-                let notifications = std::mem::take(&mut outcome.notifications);
-                deliver(env, db, slot, subs, notifications);
-                Ok((outcome, wake))
-            }
-            (Err(e), _) => Err(e.clone()),
-            (Ok(()), None) => Err(closed()),
-        };
-        fill(env, out, result);
+    for outcome in &mut outcomes {
+        let notifications = std::mem::take(&mut outcome.notifications);
+        deliver(env, db, slot, subs, notifications);
     }
+    (outcomes, wake)
 }
 
 impl DbResource {
-    fn lanes(&self) -> MutexGuard<'_, Lanes> {
-        self.lanes.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Accoda i messaggi di una sessione nelle loro corsie. Si chiama con il
-    /// lock del database ancora acquisito: dentro ogni corsia l'ordine è
-    /// quello delle revisioni.
-    fn enqueue(&self, outbox: Vec<Outgoing>) {
-        let mut lanes = self.lanes();
-        for out in outbox {
-            let bytes = out.message.approx_bytes();
-            lanes.backlog += 1;
-            lanes.bytes += bytes;
-            let id = out.id;
-            let lane = lanes.lanes.entry(id).or_default();
-            let idle = lane.queue.is_empty() && !lane.active;
-            lane.queue.push_back((out, bytes));
-            if idle {
-                lanes.ready.push_back(id);
-            }
-        }
-    }
-
-    /// Invia le corsie pronte. Più thread possono svuotare corsie diverse
-    /// insieme; una corsia ha un solo mittente per volta e, rilasciata, torna
-    /// pronta se nel frattempo ha ricevuto altri messaggi: nessuno resta fermo.
-    fn flush_deliveries(&self, env: Env) {
-        loop {
-            let Some((id, batch)) = self.take_lane(None) else {
-                return;
-            };
-            self.send_lane(env, id, batch);
-        }
-    }
-
-    /// Prende una corsia pronta (o quella indicata, se pronta) e la marca attiva.
-    fn take_lane(&self, only: Option<u64>) -> Option<(u64, std::collections::VecDeque<(Outgoing, u64)>)> {
-        let mut lanes = self.lanes();
-        let id = match only {
-            None => lanes.ready.pop_front()?,
-            Some(id) => {
-                let pos = lanes.ready.iter().position(|r| *r == id)?;
-                lanes.ready.remove(pos)?
-            }
-        };
-        let lane = lanes.lanes.get_mut(&id)?;
-        lane.active = true;
-        let batch = std::mem::take(&mut lane.queue);
-        let bytes: u64 = batch.iter().map(|(_, b)| *b).sum();
-        lanes.backlog -= batch.len() as u64;
-        lanes.bytes -= bytes;
-        Some((id, batch))
-    }
-
-    fn send_lane(&self, env: Env, id: u64, batch: std::collections::VecDeque<(Outgoing, u64)>) {
-        for (out, _) in batch {
-            let _ = env.send(&out.pid, encode_message(env, out.id, &out.message));
-        }
-        let mut lanes = self.lanes();
-        let lanes = &mut *lanes;
-        if let Some(lane) = lanes.lanes.get_mut(&id) {
-            lane.active = false;
-            if lane.queue.is_empty() {
-                lanes.lanes.remove(&id);
-            } else {
-                lanes.ready.push_back(id);
-            }
-        }
-        if lanes.sleepers > 0 {
-            self.lanes_cv.notify_all();
-        }
-    }
-
-    /// Snapshot-to-live: invia tutto ciò che la sottoscrizione ha già in
-    /// corsia, attendendo un mittente in corso. Chi chiama tiene il lock di
-    /// lettura del database, quindi nessun nuovo messaggio entra intanto e il
-    /// marcatore inviato dopo segue ogni delta precedente.
-    fn drain_lane(&self, env: Env, id: u64) {
-        loop {
-            if let Some((id, batch)) = self.take_lane(Some(id)) {
-                self.send_lane(env, id, batch);
-                continue;
-            }
-            let mut lanes = self.lanes();
-            loop {
-                match lanes.lanes.get(&id) {
-                    None => return,
-                    Some(lane) if lane.active => {
-                        lanes.sleepers += 1;
-                        lanes = self.lanes_cv.wait(lanes).unwrap_or_else(|e| e.into_inner());
-                        lanes.sleepers -= 1;
-                    }
-                    Some(_) => break,
-                }
-            }
-        }
-    }
-
     fn read_db(&self) -> RwLockReadGuard<'_, DbSlot> {
         self.db.read().unwrap_or_else(|e| e.into_inner())
     }
@@ -564,6 +511,7 @@ impl Drop for DbResource {
     /// Una risorsa raccolta senza `close/1` salva comunque le scritture
     /// buffered ancora in attesa.
     fn drop(&mut self) {
+        self.delivery.stop();
         let slot = self.db.get_mut().unwrap_or_else(|e| e.into_inner());
         if let Some(database) = slot.as_mut() {
             let _ = database.flush();
@@ -858,7 +806,7 @@ fn encode_ref<'a>(env: Env<'a>, snapshot: &Arc<core::ObjectSnapshot>) -> Term<'a
 
 fn encode_payload<'a>(env: Env<'a>, p: &core::Payload) -> Term<'a> {
     match p {
-        core::Payload::Binary(bytes) => encode_binary(env, bytes.clone()),
+        core::Payload::Binary(bytes) => encode_binary(env, bytes.bytes().clone()),
         core::Payload::Fields(f) => encode_pairs(env, f.iter()),
         core::Payload::Ref(r) => encode_ref(env, r),
     }
@@ -1069,29 +1017,33 @@ fn deliver(
     subs: &mut SubState,
     notifications: Vec<core::Notification>,
 ) {
+    if notifications.is_empty() {
+        return;
+    }
+    let mut available = resource.delivery.available(subs);
     for n in notifications {
         let Some(sub) = subs.subscribers.get_mut(&n.subscription) else {
             continue;
         };
-        let bytes = if sub.byte_window.is_some() {
-            n.message.approx_bytes()
-        } else {
-            0
-        };
+        let bytes = n.message.approx_bytes();
         // Oltre la finestra, a conteggio o in byte (un messaggio passa sempre
         // se nulla è in attesa), la sottoscrizione deve risincronizzarsi.
         let over_count = sub.window.is_some_and(|max| sub.unacked >= max);
         let over_bytes = sub
             .byte_window
             .is_some_and(|max| sub.unacked > 0 && sub.unacked_bytes + bytes > max);
-        if over_count || over_bytes {
+        if over_count || over_bytes || bytes > available {
+            subs.outbox_bytes += delivery::TERMINAL;
             resource.resyncs.fetch_add(1, Ordering::Relaxed);
             let (pid, monitor) = (sub.pid, sub.monitor);
-            subs.outbox.push(Outgoing {
-                pid,
-                id: n.subscription,
-                message: core::Message::ResyncRequired,
-            });
+            subs.outbox.push((
+                Outgoing {
+                    pid,
+                    id: n.subscription,
+                    message: DeliveryJob::Notification(core::Message::ResyncRequired),
+                },
+                delivery::TERMINAL,
+            ));
             subs.subscribers.remove(&n.subscription);
             if let Some(m) = monitor {
                 // Dal thread del group commit l'ambiente non è di un processo.
@@ -1109,11 +1061,16 @@ fn deliver(
                 sub.sizes.push_back(bytes);
             }
             let pid = sub.pid;
-            subs.outbox.push(Outgoing {
-                pid,
-                id: n.subscription,
-                message: n.message,
-            });
+            available -= bytes;
+            subs.outbox_bytes += bytes;
+            subs.outbox.push((
+                Outgoing {
+                    pid,
+                    id: n.subscription,
+                    message: DeliveryJob::Notification(n.message),
+                },
+                bytes,
+            ));
         }
     }
 }
@@ -1127,8 +1084,14 @@ fn advance(env: Env, resource: &ResourceArc<DbResource>, session: &mut Session) 
 
 /// Esegue i timer dovuti, prendendo il lock di scrittura solo se serve.
 fn advance_if_due(env: Env, resource: &ResourceArc<DbResource>) -> Res<()> {
-    let due = resource.read_db().as_ref().ok_or_else(closed)?.needs_advance();
+    let due = {
+        let guard = resource.read_db();
+        let db = guard.as_ref().ok_or_else(closed)?;
+        db.check_storage()?;
+        db.needs_advance()
+    };
     if due {
+        resource.pipeline().due_advances += 1;
         let mut session = Session::new(env, resource);
         advance(env, resource, &mut session)?;
     }
@@ -1235,11 +1198,15 @@ fn open<'a>(env: Env<'a>, path: Term<'a>, opts: Term<'a>) -> Term<'a> {
         let mut options = core::Options::default();
         let mut default_window = None;
         let mut default_bytes = None;
+        let mut commit = limits::Commit::default();
+        let mut delivery = limits::Delivery::default();
         if opts.contains_key("history") && opts.contains_key("log_retention") {
             return Err(arg_error("use either history or log_retention, not both"));
         }
         for (k, v) in &opts {
             match k.as_str() {
+                "commit" => commit = limits::Commit::parse(*v)?,
+                "delivery" => delivery = limits::Delivery::parse(*v)?,
                 "persistent_history" => {
                     options.persistent_history = Some(
                         v.decode::<bool>()
@@ -1282,7 +1249,7 @@ fn open<'a>(env: Env<'a>, path: Term<'a>, opts: Term<'a>) -> Term<'a> {
             }
             _ => core::Database::open(file_path(path)?, options)?,
         };
-        let resource = new_resource(db, default_window, default_bytes);
+        let resource = new_resource(db, default_window, default_bytes, commit, delivery);
         Ok((atoms::ok(), resource).encode(env))
     })();
     reply(env, result)
@@ -1292,6 +1259,8 @@ fn new_resource(
     db: core::Database,
     default_window: Option<u64>,
     default_bytes: Option<u64>,
+    limits: limits::Commit,
+    delivery: limits::Delivery,
 ) -> ResourceArc<DbResource> {
     ResourceArc::new(DbResource {
         instance: db.instance(),
@@ -1302,8 +1271,8 @@ fn new_resource(
         execute_us: AtomicU64::default(),
         resyncs: AtomicU64::default(),
         pending_down: Mutex::new(Vec::new()),
-        lanes: Mutex::new(Lanes::default()),
-        lanes_cv: std::sync::Condvar::new(),
+        delivery: delivery::Pool::new(delivery),
+        limits,
         pipeline: Mutex::new(Pipeline::default()),
         pipeline_cv: std::sync::Condvar::new(),
         default_window,
@@ -1312,6 +1281,7 @@ fn new_resource(
         subs: Mutex::new(SubState {
             subscribers: HashMap::new(),
             outbox: Vec::new(),
+            outbox_bytes: 0,
         }),
     })
 }
@@ -1320,8 +1290,20 @@ fn new_resource(
 #[rustler::nif(schedule = "DirtyCpu")]
 fn fork(env: Env, db: ResourceArc<DbResource>) -> Term {
     let result = (|| {
-        let forked = db.read_db().as_ref().ok_or_else(closed)?.fork()?;
-        Ok((atoms::ok(), new_resource(forked, db.default_window, db.default_bytes)).encode(env))
+        // Il catalogo del fork viene letto da redb. Attendere anche la
+        // pubblicazione in RAM impedisce di mescolare revisioni diverse.
+        let forked = Session::new(env, &db).parts().0.as_ref().ok_or_else(closed)?.fork()?;
+        Ok((
+            atoms::ok(),
+            new_resource(
+                forked,
+                db.default_window,
+                db.default_bytes,
+                db.limits,
+                db.delivery.config,
+            ),
+        )
+            .encode(env))
     })();
     reply(env, result)
 }
@@ -1454,12 +1436,25 @@ fn execute_db<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, action: Term<'a>, 
     }
     if action.decode::<Atom>().is_ok_and(|a| a == atoms::metrics()) {
         let lanes = {
-            let l = db.lanes();
-            (l.backlog, l.bytes, l.lanes.len() as u64)
+            let l = db.delivery.lanes();
+            (l.backlog, l.bytes, l.lanes.len() as u64, l.peak, l.workers as u64)
         };
         let guard = db.read_db();
         let database = guard.as_ref().ok_or_else(closed)?;
         let m = database.metrics();
+        let queue = {
+            let p = db.pipeline();
+            (
+                p.queue.len() as u64,
+                p.bytes,
+                p.high_water,
+                p.rejected,
+                p.max_batch_bytes,
+                p.waits,
+                p.wait_us,
+                p.due_advances,
+            )
+        };
         let stats = [
             ("executions", db.executions.load(Ordering::Relaxed)),
             ("execution_errors", db.errors.load(Ordering::Relaxed)),
@@ -1478,10 +1473,19 @@ fn execute_db<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, action: Term<'a>, 
             ("batches", m.batches),
             ("batched_commits", m.batched),
             ("max_batch", m.max_batch),
-            ("commit_queue", db.pipeline().queue.len() as u64),
+            ("commit_queue", queue.0),
+            ("commit_queue_bytes", queue.1),
+            ("commit_queue_peak_bytes", queue.2),
+            ("commit_overloaded", queue.3),
+            ("max_batch_bytes", queue.4),
+            ("pipeline_waits", queue.5),
+            ("pipeline_wait_us", queue.6),
+            ("due_advances", queue.7),
             ("delivery_backlog", lanes.0),
             ("delivery_bytes", lanes.1),
             ("delivery_lanes", lanes.2),
+            ("delivery_peak_bytes", lanes.3),
+            ("delivery_workers", lanes.4),
             ("resyncs", db.resyncs.load(Ordering::Relaxed)),
         ];
         let mut map = Term::map_new(env);
@@ -1493,7 +1497,10 @@ fn execute_db<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, action: Term<'a>, 
     // Il coordinatore del runtime: cosa è dovuto e fra quanto il resto. Nessun
     // avanzamento dei timer, così un risveglio non produce commit.
     if action.decode::<Atom>().is_ok_and(|a| a == atoms::due()) {
-        let work = db.read_db().as_ref().ok_or_else(closed)?.due_work();
+        let guard = db.read_db();
+        let database = guard.as_ref().ok_or_else(closed)?;
+        database.check_storage()?;
+        let work = database.due_work();
         return Ok((
             atoms::ok(),
             (work.partitions, work.mail, work.actions, work.flush, work.leases),
@@ -1505,7 +1512,9 @@ fn execute_db<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, action: Term<'a>, 
         let (partition, limit): (u32, usize) = params.decode().map_err(|_| arg_error("expected {partition, limit}"))?;
         let mut state = Session::new(env, db);
         let (slot, _) = state.parts();
-        let (ready, next) = slot.as_mut().ok_or_else(closed)?.take_ready(partition, limit);
+        let database = slot.as_mut().ok_or_else(closed)?;
+        database.check_storage()?;
+        let (ready, next) = database.take_ready(partition, limit);
         drop(state);
         let messages: Vec<Term> = ready
             .iter()
@@ -1586,12 +1595,16 @@ fn execute_db<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, action: Term<'a>, 
             return group_commit(env, db, core::Request::Write { ops, relaxed, grants }, ReplyKind::Write);
         }
         // Lease fast path: claim, rinnovo, rilascio e reset di partizione
-        // vivono solo in RAM, senza revisione. Nessun avanzamento dei timer e
-        // nessuna attesa del lotto in volo, che è già stato autorizzato.
+        // restano indipendenti tranne quando trasferiscono l'autorità su
+        // un'identità interessata dal lotto in volo.
         if matches!(&cmd, core::Term::Tuple(parts)
             if parts.first().is_some_and(|tag| ["claim", "release", "reset_partition"].iter().any(|t| tag.is_atom(t))))
         {
             let mut state = Session::lead(env, db);
+            if state.parts().0.as_mut().ok_or_else(closed)?.command_waits(&cmd) {
+                drop(state);
+                state = Session::new(env, db);
+            }
             let (slot, _) = state.parts();
             let database = slot.as_mut().ok_or_else(closed)?;
             let (reply, _) = database.command(&cmd)?;
@@ -1811,6 +1824,7 @@ fn cache_read<'a>(env: Env<'a>, sub: &SubResource, op: Atom, params: Term<'a>) -
     let page = {
         let guard = sub.db.read_db();
         let db = guard.as_ref().ok_or_else(closed)?;
+        db.check_storage()?;
         let mut state = sub.db.subs();
         let owner = state.subscribers.get_mut(&sub.id).ok_or_else(closed)?;
         if owner.pid != env.pid() {
@@ -1833,8 +1847,13 @@ fn cache_read<'a>(env: Env<'a>, sub: &SubResource, op: Atom, params: Term<'a>) -
             drop(state);
             (None, (op, sub.id, db.revision(), params).encode(env))
         };
-        sub.db.drain_lane(env, sub.id);
-        env.send(&env.pid(), marker).map_err(|_| closed())?;
+        let subscribers = sub.db.subs();
+        if !sub.db.delivery.queue_marker(&subscribers, sub.id, env.pid(), marker) {
+            drop(subscribers);
+            // Corsia vuota o budget esaurito. Non accodare oltre il limite.
+            sub.db.delivery.drain_lane(sub.id);
+            env.send(&env.pid(), marker).map_err(|_| closed())?;
+        }
         page
     };
     let Some(page) = page else {
@@ -1963,6 +1982,10 @@ fn subscribe<'a>(env: Env<'a>, db: ResourceArc<DbResource>, selector: Term<'a>, 
         advance(env, &db, &mut state)?;
         let (slot, subs) = state.parts();
         let database = slot.as_mut().ok_or_else(closed)?;
+        if db.delivery.available(subs) < delivery::TERMINAL {
+            return Err(overloaded("delivery queue has no room for a subscription"));
+        }
+        db.delivery.start()?;
         let (id, messages, cursor) = if cache {
             if since.is_some() || delivery != core::Delivery::Delta {
                 return Err(arg_error("cache requires a complete delta stream"));
@@ -1997,11 +2020,15 @@ fn subscribe<'a>(env: Env<'a>, db: ResourceArc<DbResource>, selector: Term<'a>, 
             );
             deliver(env, &db, slot, subs, messages);
         } else {
-            subs.outbox.push(Outgoing {
-                pid,
-                id,
-                message: core::Message::ResyncRequired,
-            });
+            subs.outbox_bytes += delivery::TERMINAL;
+            subs.outbox.push((
+                Outgoing {
+                    pid,
+                    id,
+                    message: DeliveryJob::Notification(core::Message::ResyncRequired),
+                },
+                delivery::TERMINAL,
+            ));
         }
         let sub = ResourceArc::new(SubResource { db: db.clone(), id });
         Ok((atoms::ok(), (id, sub)).encode(env))
@@ -2029,12 +2056,15 @@ fn close<'a>(env: Env<'a>, db: ResourceArc<DbResource>) -> Term<'a> {
     let _exclusive = db.backups.write().unwrap_or_else(|e| e.into_inner());
     let mut state = Session::new(env, &db);
     let (slot, subs) = state.parts();
-    if let Some(database) = slot.as_mut() {
+    // Dopo un errore incerto già restituito si può solo rilasciare il file.
+    // Se l'incertezza nasce invece dal flush di close, segnalarla al chiamante.
+    if let Some(database) = slot.as_mut().filter(|db| db.check_storage().is_ok()) {
         if let Err(e) = database.flush() {
             return encode_error(env, &e);
         }
     }
     db.closed.store(true, Ordering::Release);
+    db.delivery.stop();
     for (_, s) in subs.subscribers.drain() {
         if let Some(m) = s.monitor {
             db.demonitor(Some(env), &m);
