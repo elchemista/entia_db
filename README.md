@@ -1490,8 +1490,31 @@ window of `n` unconfirmed messages (`demand/2`); past it the subscription
 receives `{:resync_required, id}`. `max_pending: :infinity` opts a
 subscription out. Caches and watches set their own window.
 
-The actor runtime wakes with a single call that returns only the owners with
-a due message, so idle leases cost nothing per wake-up.
+### The runtime: timers, schedules and deliveries
+
+Rust stores every deadline (scheduled actions, AFTER COMMIT jobs, TTLs,
+temporal fields, delayed messages) and keeps an index of the mailboxes with
+work: a lease, nothing in flight, and a message in the queue. Elixir runs a
+small process group per database, started on demand and stopped after a
+second without work or leases:
+
+| Process | Job |
+| --- | --- |
+| Coordinator | one BEAM timer on the nearest deadline; asks Rust what is due and signals the workers; coalesces wake-ups |
+| Partitions (N) | leases whose identity hashes there (`:erlang.phash2/2`): claim, renew, release, owner monitors, and delivery of a batch of due messages per call |
+| Executor | due scheduled actions, AFTER COMMIT jobs, TTLs and temporal fields, one commit each |
+| Persister | flushes buffered writes outside the database lock |
+
+```elixir
+{:ok, db} = DB.open("world.redb", runtime: [workers: 8, batch_size: 256])
+```
+
+Idle leases cost nothing: Rust takes due messages in proportion to how many
+are taken, not to how many leases exist (5 messages among 100,000 idle leases
+are delivered in about 16 ms). A partition that crashes restarts and releases
+its leases, since their owners are no longer monitored; their messages,
+including those in flight, wait for the next owner. Commits stay serialized by
+the database: the pool spreads delivery and work, not commits.
 
 ## Errors and limits
 

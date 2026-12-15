@@ -210,6 +210,11 @@ impl Database {
     /// nuovo blocco di epoche quando serve.
     /// `renew` rinnova un lease esistente con il suo token, mantenendone l'epoca.
     pub fn claim(&mut self, id: Identity, ms: u64, renew: Option<&str>) -> Result<String> {
+        self.claim_in(id, ms, renew, 0)
+    }
+
+    /// Come `claim`, assegnando la lease a una partizione del runtime.
+    pub fn claim_in(&mut self, id: Identity, ms: u64, renew: Option<&str>, partition: u32) -> Result<String> {
         match actor_name(&id) {
             Some(name) if !self.views.actors.contains_key(name) => {
                 return Err(fail("not_found", format!("actor `{name}` is not defined")));
@@ -219,7 +224,7 @@ impl Database {
                 self.existing(&id)?;
             }
         }
-        if let Some(token) = self.actors.claim(id.clone(), ms, renew)? {
+        if let Some(token) = self.actors.claim(id.clone(), ms, renew, partition)? {
             return Ok(token);
         }
         // Il limite va su disco senza una nuova revisione: una lease non è un
@@ -232,7 +237,7 @@ impl Database {
             .ok_or_else(|| fail("overflow", "lease epochs exhausted"))?;
         self.reserve_epochs(reserved)?;
         self.actors
-            .claim(id, ms, renew)?
+            .claim(id, ms, renew, partition)?
             .ok_or_else(|| fail("storage_error", "lease epoch not reserved"))
     }
 }

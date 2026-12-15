@@ -3,7 +3,6 @@ use super::*;
 use crate::Fields;
 use actors::now;
 use catalog::Clock;
-use std::time::Instant;
 
 pub enum Reply {
     Done,
@@ -452,6 +451,8 @@ impl Database {
                 edits.insert(Slot::Service(n), Some(Definition::Service(version, data.clone())));
             }
             (Some("after_commit"), []) => return self.process_job(),
+            // Il worker di persistenza: il flush avviene nella NIF, fuori dal lock.
+            (Some("persist"), []) => return read(Reply::Pending(self.persistence.delay())),
             (Some("jobs"), []) => return read(Reply::Jobs(self.job_info())),
             (Some("actions"), []) => return read(Reply::Actions(self.actions.keys().cloned().collect())),
             (
@@ -485,7 +486,7 @@ impl Database {
             }
             (Some("rules"), []) => return read(Reply::Actions(self.rules())),
             (Some("tick"), []) => {
-                self.actors.leases.retain(|_, l| l.deadline > Instant::now());
+                self.actors.sweep();
                 return read(Reply::Pending(self.delay()));
             }
             (Some("snapshot"), [selector, opts, mode]) => {
@@ -722,14 +723,27 @@ impl Database {
                 }
                 output = Reply::Number(if direct { seq } else { count as u64 });
             }
-            (Some("claim"), [target, duration, token]) => {
+            (Some("claim"), [target, duration, token] | [target, duration, token, _]) => {
                 let id = decode::identity(target)?;
                 let renew = match token {
                     Term::Nil => None,
                     Term::Str(t) => Some(t.as_str()),
                     _ => return Err(invalid("token")),
                 };
-                return read(Reply::Lease(self.claim(id, positive(duration)? as u64, renew)?));
+                let partition = match args.get(3) {
+                    Some(p) => u32::try_from(integer(p)?).map_err(|_| invalid("partition"))?,
+                    None => 0,
+                };
+                return read(Reply::Lease(self.claim_in(
+                    id,
+                    positive(duration)? as u64,
+                    renew,
+                    partition,
+                )?));
+            }
+            (Some("reset_partition"), [partition]) => {
+                self.reset_partition(u32::try_from(integer(partition)?).map_err(|_| invalid("partition"))?);
+                return read(Reply::Done);
             }
             (Some("release"), [target, Term::Str(token)]) => {
                 let id = decode::identity(target)?;
@@ -747,8 +761,10 @@ impl Database {
                     if delay > 0 {
                         return read(Reply::Pending(Some(delay as u64)));
                     }
+                    let reply = Reply::Mail(*n, name.clone(), payload.clone());
                     self.actors.leases.get_mut(&id).unwrap().inflight = Some((*due, *n));
-                    return read(Reply::Mail(*n, name.clone(), payload.clone()));
+                    self.actors.reindex(&id);
+                    return read(reply);
                 }
                 return read(Reply::Pending(None));
             }

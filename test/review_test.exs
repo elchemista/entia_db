@@ -35,7 +35,7 @@ defmodule EntiaDB.ReviewTest do
     end
 
     test "run in the engine at their deadline", %{db: db} do
-      {:ok, _} = DB.schedule(db, :arrive, ship(1), after: 50)
+      {:ok, _} = DB.schedule(db, :arrive, ship(1), after: 300)
       assert field(db, ship(1), "status") == "travelling"
       eventually(fn -> field(db, ship(1), "status") == "arrived" end)
     end

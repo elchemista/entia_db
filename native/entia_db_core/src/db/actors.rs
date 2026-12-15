@@ -14,6 +14,31 @@ pub(super) struct Lease {
     pub epoch: u64,
     pub deadline: Instant,
     pub inflight: Option<(i64, u64)>,
+    /// Partizione del runtime che consegna i messaggi di questa lease.
+    pub partition: u32,
+}
+
+/// Messaggio preso da `take_ready`, già marcato in volo.
+pub struct Ready {
+    pub token: String,
+    pub identity: Identity,
+    pub seq: u64,
+    pub name: String,
+    pub payload: crate::value::Fields,
+}
+
+/// Lavoro disponibile, per il coordinatore del runtime.
+pub struct DueWork {
+    /// Partizioni con almeno un messaggio già dovuto.
+    pub partitions: Vec<u32>,
+    /// Ritardo in ms del prossimo messaggio non ancora dovuto.
+    pub mail: Option<u64>,
+    /// Azioni pianificate, lavori AFTER COMMIT, TTL e campi temporali.
+    pub actions: Option<u64>,
+    /// Scritture buffered da portare su disco.
+    pub flush: Option<u64>,
+    /// Lease attive: finché ce n'è una, il runtime resta in vita.
+    pub leases: usize,
 }
 
 #[derive(Default)]
@@ -27,6 +52,11 @@ pub(super) struct Actors {
     pub epoch: u64,
     pub epoch_reserved: u64,
     pub queues: HashMap<Identity, BTreeMap<(i64, u64), Definition>>,
+    /// Indice delle mailbox consegnabili, per partizione: lease attiva, nessun
+    /// messaggio in volo e coda non vuota, ordinate per scadenza della testa.
+    /// Si aggiorna a ogni cambiamento: il runtime non scandisce mai le lease.
+    mail_ready: HashMap<u32, BTreeSet<(i64, Identity)>>,
+    mail_key: HashMap<Identity, (u32, i64)>,
     pub clocks: HashMap<Identity, BTreeMap<String, Clock>>,
     expires: HashMap<Identity, i64>,
     expiry: BTreeSet<(i64, Identity)>,
@@ -49,7 +79,118 @@ impl Actors {
 
     /// Il token porta l'epoca nei primi 16 caratteri esadecimali. Senza
     /// epoche riservate restituisce `None`: il chiamante ne riserva altre.
-    pub fn claim(&mut self, id: Identity, ms: u64, renew: Option<&str>) -> Result<Option<String>> {
+    /// Aggiorna la posizione di `id` nell'indice delle mailbox consegnabili.
+    pub fn reindex(&mut self, id: &Identity) {
+        if let Some((partition, due)) = self.mail_key.remove(id) {
+            if let Some(set) = self.mail_ready.get_mut(&partition) {
+                set.remove(&(due, id.clone()));
+                if set.is_empty() {
+                    self.mail_ready.remove(&partition);
+                }
+            }
+        }
+        let Some(lease) = self.leases.get(id).filter(|l| l.inflight.is_none()) else {
+            return;
+        };
+        let Some(&(due, _)) = self.queues.get(id).and_then(|q| q.keys().next()) else {
+            return;
+        };
+        self.mail_ready
+            .entry(lease.partition)
+            .or_default()
+            .insert((due, id.clone()));
+        self.mail_key.insert(id.clone(), (lease.partition, due));
+    }
+
+    /// Toglie le lease scadute.
+    pub fn sweep(&mut self) {
+        let now = Instant::now();
+        let expired: Vec<Identity> = self
+            .leases
+            .iter()
+            .filter(|(_, l)| l.deadline <= now)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            self.release(&id);
+        }
+    }
+
+    /// Fino a `limit` messaggi dovuti della partizione, marcati in volo, e il
+    /// ritardo del prossimo. Costa in proporzione ai messaggi presi.
+    pub fn take_ready(&mut self, partition: u32, limit: usize, t: i64) -> (Vec<Ready>, Option<u64>) {
+        let instant = Instant::now();
+        let mut out = Vec::new();
+        while out.len() < limit {
+            let Some((due, id)) = self.mail_ready.get(&partition).and_then(|set| set.first()).cloned() else {
+                break;
+            };
+            if due > t {
+                break;
+            }
+            if self.leases.get(&id).is_none_or(|l| l.deadline <= instant) {
+                self.release(&id);
+                continue;
+            }
+            let (&(due, seq), def) = self.queues[&id].first_key_value().expect("indexed queue");
+            let Definition::Message { name, payload, .. } = def else {
+                unreachable!("message queue")
+            };
+            let (name, payload) = (name.clone(), payload.clone());
+            let lease = self.leases.get_mut(&id).unwrap();
+            lease.inflight = Some((due, seq));
+            let token = lease.token.clone();
+            self.reindex(&id);
+            out.push(Ready {
+                token,
+                identity: id,
+                seq,
+                name,
+                payload,
+            });
+        }
+        let next = self
+            .mail_ready
+            .get(&partition)
+            .and_then(|set| set.first())
+            .map(|(due, _)| due.saturating_sub(t).max(0) as u64);
+        (out, next)
+    }
+
+    /// Rilascia le lease di una partizione il cui worker è ripartito: i suoi
+    /// proprietari non sono più monitorati. I messaggi, anche quelli in volo,
+    /// restano in coda per il prossimo proprietario.
+    pub fn reset_partition(&mut self, partition: u32) {
+        let ids: Vec<Identity> = self
+            .leases
+            .iter()
+            .filter(|(_, l)| l.partition == partition)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            self.release(&id);
+        }
+    }
+
+    /// Partizioni con messaggi dovuti e ritardo del prossimo messaggio.
+    pub fn mail_due(&self, t: i64) -> (Vec<u32>, Option<u64>) {
+        let mut ready = Vec::new();
+        let mut next: Option<u64> = None;
+        for (partition, set) in &self.mail_ready {
+            if let Some((due, _)) = set.first() {
+                if *due <= t {
+                    ready.push(*partition);
+                } else {
+                    let delay = (*due - t) as u64;
+                    next = Some(next.map_or(delay, |n| n.min(delay)));
+                }
+            }
+        }
+        ready.sort_unstable();
+        (ready, next)
+    }
+
+    pub fn claim(&mut self, id: Identity, ms: u64, renew: Option<&str>, partition: u32) -> Result<Option<String>> {
         if let Some(token) = renew {
             self.authorize(&id, token)?;
         } else {
@@ -75,14 +216,16 @@ impl Actors {
         }
         self.epoch = epoch;
         self.leases.insert(
-            id,
+            id.clone(),
             Lease {
                 token: token.clone(),
                 epoch,
                 deadline,
                 inflight: None,
+                partition,
             },
         );
+        self.reindex(&id);
         Ok(Some(token))
     }
 
@@ -106,6 +249,7 @@ impl Actors {
 
     pub fn release(&mut self, id: &Identity) {
         self.leases.remove(id);
+        self.reindex(id);
     }
 
     pub fn has_persistent_state(&self, id: &Identity) -> bool {
@@ -148,7 +292,8 @@ impl Actors {
         match (slot, def) {
             (Slot::Message(id, n), msg @ Definition::Message { due, .. }) => {
                 self.sequence = self.sequence.max(n);
-                self.queues.entry(id).or_default().insert((due, n), msg);
+                self.queues.entry(id.clone()).or_default().insert((due, n), msg);
+                self.reindex(&id);
             }
             (Slot::Temporal(id, field), Definition::Temporal(clock)) => {
                 self.schedule(&id, &field, clock.start);
@@ -187,6 +332,7 @@ impl Actors {
                         self.queues.remove(id);
                     }
                 }
+                self.reindex(id);
             }
             Slot::Temporal(id, field) => {
                 if let Some(t) = self.next.remove(&(id.clone(), field.clone())) {
@@ -251,32 +397,31 @@ impl Clock {
 }
 
 impl Database {
-    /// Token delle lease con un messaggio già dovuto e ritardo in ms del
-    /// prossimo: il runtime consegna solo a questi proprietari. Sola lettura,
-    /// non campiona i campi temporali.
-    pub fn ready_mail(&self) -> (Vec<String>, Option<u64>) {
-        let (t, instant) = (now(), Instant::now());
-        let mut ready = Vec::new();
-        let mut next: Option<u64> = None;
-        for (id, lease) in &self.actors.leases {
-            if lease.inflight.is_some() || lease.deadline <= instant {
-                continue;
-            }
-            let Some(((due, _), _)) = self.actors.queues.get(id).and_then(|q| q.first_key_value()) else {
-                continue;
-            };
-            if *due <= t {
-                ready.push(lease.token.clone());
-            } else {
-                let delay = (*due - t) as u64;
-                next = Some(next.map_or(delay, |n| n.min(delay)));
-            }
+    /// Cosa è dovuto ora e fra quanto il resto: per il coordinatore del
+    /// runtime. Sola lettura, non campiona i campi temporali.
+    pub fn due_work(&self) -> DueWork {
+        let (partitions, mail) = self.actors.mail_due(now());
+        DueWork {
+            partitions,
+            mail,
+            actions: self.action_delay(),
+            flush: self.persistence.delay(),
+            leases: self.actors.leases.len(),
         }
-        (ready, next)
+    }
+
+    /// Fino a `limit` messaggi dovuti della partizione, marcati in volo.
+    pub fn take_ready(&mut self, partition: u32, limit: usize) -> (Vec<Ready>, Option<u64>) {
+        self.actors.take_ready(partition, limit, now())
+    }
+
+    pub fn reset_partition(&mut self, partition: u32) {
+        self.actors.reset_partition(partition);
     }
 
     // Solo le scadenze e le viste osservate richiedono un risveglio.
-    pub fn delay(&self) -> Option<u64> {
+    /// Prossima azione pianificata, lavoro, TTL o campionamento.
+    pub fn action_delay(&self) -> Option<u64> {
         let t = now();
         let expiry = self.actors.expiry.first().map(|(due, _)| *due);
         // Il timer non campiona più spesso di `temporal_interval`: un campo con
@@ -297,9 +442,10 @@ impl Database {
             .chain(self.next_schedule())
             .min()
             .map(|at| at.saturating_sub(t).max(0) as u64)
-            .into_iter()
-            .chain(self.persistence.delay())
-            .min()
+    }
+
+    pub fn delay(&self) -> Option<u64> {
+        self.action_delay().into_iter().chain(self.persistence.delay()).min()
     }
 
     pub fn advance(&mut self) -> Result<Vec<Notification>> {

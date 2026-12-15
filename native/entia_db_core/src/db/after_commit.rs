@@ -82,16 +82,16 @@ impl Database {
     }
 
     pub(super) fn process_job(&mut self) -> Result<(Reply, Vec<Notification>)> {
-        self.actors.leases.retain(|_, l| l.deadline > std::time::Instant::now());
+        self.actors.sweep();
         // Prima l'azione pianificata più vecchia, se precede il prossimo lavoro.
         let job_due = self.next_job().map(|(due, _)| due);
         if self.next_schedule().is_some_and(|s| job_due.is_none_or(|j| s <= j)) {
             if let Some(out) = self.run_due_schedule()? {
-                return Ok((Reply::Pending(self.delay()), out.notifications));
+                return Ok((Reply::Pending(self.action_delay()), out.notifications));
             }
         }
         let Some((_, id)) = self.next_job().filter(|(due, _)| *due <= actors::now()) else {
-            return Ok((Reply::Pending(self.delay()), vec![]));
+            return Ok((Reply::Pending(self.action_delay()), vec![]));
         };
         let mut job = self.jobs[&id].clone();
         let slot = Slot::Job(id.0, id.1);
@@ -106,6 +106,6 @@ impl Database {
                 self.commit(vec![], vec![], edits, Output::None, CommitKind::Strongest)?
             }
         };
-        Ok((Reply::Pending(self.delay()), out.notifications))
+        Ok((Reply::Pending(self.action_delay()), out.notifications))
     }
 }

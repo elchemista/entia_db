@@ -21,7 +21,7 @@ use read::{short_read, BatchMaps};
 mod atoms {
     rustler::atoms! {
         ok, error, nil, object, snapshot, delta, resync_required, enter, change, exit, event,
-        registered, wake, command, leased, granted, expecting, basis, actor, infinity, ready, pending, mail, binary, bytes, demand, aggregate, backup, restore,
+        registered, wake, command, leased, granted, expecting, basis, actor, infinity, due, take_ready, pending, mail, binary, bytes, demand, aggregate, backup, restore,
         metrics, verify_backup, namespace, persistent_history, compressed, cache, cache_page, cache_sync, retry, durable, buffered, memory,
         delta_mode = "delta", reference, materialized,
         get, fetch, fields, info, read, id, identity, revision, version, projection, instance, db_id,
@@ -1085,11 +1085,37 @@ fn execute_db<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, action: Term<'a>, 
         }
         return Ok((atoms::ok(), map).encode(env));
     }
-    // Il runtime degli attori: chi ha un messaggio dovuto. Nessun avanzamento
-    // dei timer, così un risveglio non produce commit di campionamento.
-    if action.decode::<Atom>().is_ok_and(|a| a == atoms::ready()) {
-        let (tokens, next) = db.read_db().as_ref().ok_or_else(closed)?.ready_mail();
-        return Ok((atoms::ok(), (atoms::ready(), tokens, next)).encode(env));
+    // Il coordinatore del runtime: cosa è dovuto e fra quanto il resto. Nessun
+    // avanzamento dei timer, così un risveglio non produce commit.
+    if action.decode::<Atom>().is_ok_and(|a| a == atoms::due()) {
+        let work = db.read_db().as_ref().ok_or_else(closed)?.due_work();
+        return Ok((
+            atoms::ok(),
+            (work.partitions, work.mail, work.actions, work.flush, work.leases),
+        )
+            .encode(env));
+    }
+    // Una partizione del runtime: un lotto di messaggi dovuti, marcati in volo.
+    if action.decode::<Atom>().is_ok_and(|a| a == atoms::take_ready()) {
+        let (partition, limit): (u32, usize) = params.decode().map_err(|_| arg_error("expected {partition, limit}"))?;
+        let mut state = Session::new(env, db);
+        let (slot, _) = state.parts();
+        let (ready, next) = slot.as_mut().ok_or_else(closed)?.take_ready(partition, limit);
+        drop(state);
+        let messages: Vec<Term> = ready
+            .iter()
+            .map(|r| {
+                (
+                    r.token.as_str(),
+                    encode_identity(env, &r.identity),
+                    r.seq,
+                    r.name.as_str(),
+                    encode_pairs(env, r.payload.iter()),
+                )
+                    .encode(env)
+            })
+            .collect();
+        return Ok((atoms::ok(), messages, next).encode(env));
     }
     if action.decode::<Atom>().is_ok_and(|a| a == atoms::read()) {
         let cmd = to_core(params, 0)?;
@@ -1156,7 +1182,7 @@ fn execute_db<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, action: Term<'a>, 
         // Solo il worker di EntiaDB.Runtime esegue il flush delle scritture
         // buffered: lo prepara qui e lo scrive dopo aver rilasciato il lock,
         // così letture e commit buffered non attendono l'fsync.
-        let flush = if matches!(&cmd, core::Term::Tuple(parts) if parts.first().is_some_and(|tag| tag.is_atom("after_commit")))
+        let flush = if matches!(&cmd, core::Term::Tuple(parts) if parts.first().is_some_and(|tag| tag.is_atom("persist")))
         {
             database.take_flush()?
         } else {
@@ -1399,8 +1425,12 @@ fn cache_read<'a>(env: Env<'a>, sub: &SubResource, op: Atom, params: Term<'a>) -
             drop(state);
             (None, (op, sub.id, db.revision(), params).encode(env))
         };
-        let _order = sub.db.ordered_sender(env);
-        env.send(&env.pid(), marker).map_err(|_| closed())?;
+        let order = sub.db.ordered_sender(env);
+        let sent = env.send(&env.pid(), marker).map_err(|_| closed());
+        drop(order);
+        // Un lotto accodato mentre tenevamo il mittente aspetta solo noi.
+        sub.db.flush_deliveries(env);
+        sent?;
         page
     };
     let Some(page) = page else {

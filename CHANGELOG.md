@@ -7,9 +7,14 @@
   database lock: a slow delivery no longer blocks the next commit.
   `open(…, max_pending: n)` sets a window for direct subscriptions without
   their own (`max_pending: :infinity` opts out).
-- **Ready-queue runtime.** A wake-up asks Rust once for the owners with a due
-  message (`{:ready}`) instead of peeking every lease. Lease expiries are kept
-  in an ordered set.
+- **Partitioned runtime.** Rust keeps an index of the mailboxes with work per
+  partition; `take_ready` returns a batch of due messages already marked in
+  flight, in proportion to the messages taken, not to the leases. Elixir runs,
+  per database and on demand, a coordinator (one timer, coalesced wake-ups),
+  N partitions (claim, renew, release, monitors, batch delivery), an executor
+  (scheduled actions, AFTER COMMIT jobs, TTLs) and a persister (flush).
+  `open(…, runtime: [workers: n, batch_size: b])`. A crashed partition
+  releases its leases; their messages wait for the next owner.
 - **Action budgets.** At most 1,000,000 units of work and 64 MiB of
   temporary strings and binaries per action, rules included.
 - **Spatial groups.** `DEFINE SPATIAL GROUP nearby FOR ship USING x, y CELL

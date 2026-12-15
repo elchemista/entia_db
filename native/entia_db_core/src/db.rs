@@ -30,6 +30,7 @@ mod ownership;
 mod schedule;
 pub use ownership::{actor_identity, ACTOR};
 mod cache;
+pub use actors::{DueWork, Ready};
 pub use cache::{CacheCursor, CachePage};
 pub use persistence::PendingFlush;
 mod after_commit;

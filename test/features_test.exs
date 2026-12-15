@@ -199,12 +199,13 @@ defmodule EntiaDB.FeaturesTest do
       # Installa il monitor prima della scadenza breve, anche se il primo
       # commit durevole impiega più di 30 ms.
       {:ok, :ok, _} = EntiaDB.ttl(db, f("F3"), 60_000)
-      [{pid, _}] = Registry.lookup(EntiaDB.Processes, db)
+      [{pid, _}] = Registry.lookup(EntiaDB.Processes, {db, :runtime})
       ref = Process.monitor(pid)
       {:ok, :ok, _} = EntiaDB.ttl(db, f("F3"), 30)
-      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 2_000
+      # Dopo la scadenza e una breve attesa senza lavoro il gruppo si ferma.
+      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 3_000
       assert {:error, %Error{code: :not_found}} = EntiaDB.get(db, f("F3"))
-      assert [] = Registry.lookup(EntiaDB.Processes, db)
+      wait_until(fn -> Registry.lookup(EntiaDB.Processes, {db, :instance}) == [] end)
 
       # Il lavoro successivo avvia un nuovo processo.
       {:ok, :ok, _} = EntiaDB.ttl(db, f("F2"), 30)

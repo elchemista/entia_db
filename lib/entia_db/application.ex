@@ -4,6 +4,8 @@ defmodule EntiaDB.Application do
 
   @impl true
   def start(_type, _args) do
+    :ets.new(EntiaDB.Runtime.config_table(), [:named_table, :public, :set, read_concurrency: true])
+
     children = [
       EntiaDB.Service.Registry,
       {Registry, keys: :unique, name: EntiaDB.Processes},

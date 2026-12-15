@@ -71,8 +71,11 @@ defmodule EntiaDB do
   def open(path, opts \\ []) do
     {policies, opts} = pop_option(opts, :persistence)
     {caches, opts} = pop_option(opts, :caches)
+    {runtime, opts} = pop_option(opts, :runtime)
 
-    with {:ok, db} <- path |> to_string() |> Native.open(opts) |> wrap() do
+    with {:ok, runtime} <- checked(fn -> Keyword.validate!(runtime, [:workers, :batch_size]) end),
+         {:ok, db} <- path |> to_string() |> Native.open(opts) |> wrap(),
+         :ok <- configure_runtime(db, runtime) do
       config = if policies == [], do: :ok, else: command(db, {:policies, policies})
 
       case config do
@@ -100,7 +103,19 @@ defmodule EntiaDB do
   """
   @spec fork(db()) :: {:ok, db()} | {:error, Error.t()}
   def fork(db) do
-    with {:ok, forked} <- db |> Native.fork() |> wrap(), do: start_instance(forked)
+    with {:ok, forked} <- db |> Native.fork() |> wrap() do
+      EntiaDB.Runtime.configure(forked, EntiaDB.Runtime.options(db))
+      start_instance(forked)
+    end
+  end
+
+  defp configure_runtime(db, runtime) do
+    runtime = Keyword.merge([workers: System.schedulers_online(), batch_size: 256], runtime)
+    EntiaDB.Runtime.configure(db, runtime)
+  rescue
+    e in ArgumentError ->
+      Native.close(db)
+      {:error, %Error{code: :invalid_param, phase: :validate, message: Exception.message(e)}}
   end
 
   @doc """
