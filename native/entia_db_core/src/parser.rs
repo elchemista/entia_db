@@ -239,19 +239,19 @@ pub fn parse_catalog(src: &str) -> Result<CatalogStmt> {
     }
     p.expect_kw("DEFINE")?;
     if p.at_kw("TYPE") || p.at_kw("GROUP") {
-        let mut policies = Vec::new();
+        let (mut groups, mut policies) = (Vec::new(), Vec::new());
         loop {
-            if policies.len() >= limits::MAX_STATEMENTS {
-                return Err(Error::new("limit_exceeded", Phase::Parse, "too many policy declarations").at(p.pos()));
+            if groups.len() + policies.len() >= limits::MAX_STATEMENTS {
+                return Err(Error::new("limit_exceeded", Phase::Parse, "too many declarations").at(p.pos()));
             }
-            policies.push(p.policy()?);
+            p.declaration(&mut groups, &mut policies)?;
             p.skip_semis();
             if !p.eat_kw("DEFINE") {
                 break;
             }
         }
         p.expect_eof()?;
-        return Ok(CatalogStmt::Policies(policies));
+        return Ok(CatalogStmt::Declarations { groups, policies });
     }
     p.expect_kw("RULE")?;
     let name = p.name("a rule name")?;
@@ -458,13 +458,37 @@ impl Parser {
         }
     }
 
-    fn policy(&mut self) -> Result<PolicyDecl> {
-        use crate::db::catalog::{GroupMode, Policy};
+    /// `TYPE nome PERSIST …`, `GROUP nome PERSIST …` oppure
+    /// `GROUP nome BY campo FOR tipo, … [PERSIST …]`.
+    fn declaration(&mut self, groups: &mut Vec<KeyedDecl>, policies: &mut Vec<PolicyDecl>) -> Result<()> {
         let group = self.eat_kw("GROUP");
         if !group {
             self.expect_kw("TYPE")?;
         }
         let name = self.name("a type or group family name")?;
+        if group && self.eat_kw("BY") {
+            let field = self.name("a field name")?;
+            self.expect_kw("FOR")?;
+            let mut types = vec![self.name("an object type")?];
+            while *self.peek() == Tok::Comma {
+                self.next();
+                types.push(self.name("an object type")?);
+            }
+            groups.push(KeyedDecl {
+                name: name.clone(),
+                field,
+                types,
+            });
+            if !self.at_kw("PERSIST") {
+                return Ok(());
+            }
+        }
+        policies.push(self.policy(name, group)?);
+        Ok(())
+    }
+
+    fn policy(&mut self, name: String, group: bool) -> Result<PolicyDecl> {
+        use crate::db::catalog::{GroupMode, Policy};
         self.expect_kw("PERSIST")?;
         let policy = if self.eat_kw("DURABLE") {
             Policy::Durable

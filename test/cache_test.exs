@@ -98,6 +98,24 @@ defmodule EntiaDB.CacheTest do
     assert Cache.get(single, fleet(1)) == {:ok, %{"hp" => 1}}
   end
 
+  test "keyed groups follow a field and feed caches without JOIN", %{db: db} do
+    {:ok, _} = DB.write(db, [{:put, fleet(1), %{"player_id" => 7, "hp" => 1}}])
+    {:ok, _, _} = DB.execute(db, "DEFINE GROUP empire BY player_id FOR fleet")
+    {:ok, seven} = DB.cache(db, {:empire, 7})
+    {:ok, eight} = DB.cache(db, {:empire, 8}, fields: [:hp])
+    assert {:ok, _} = Cache.get(seven, fleet(1))
+
+    {:ok, rev} = DB.write(db, [{:patch, fleet(1), %{"player_id" => 8}}, put(2)])
+    assert {:ok, ^rev} = Cache.sync(seven)
+    assert {:ok, ^rev} = Cache.sync(eight)
+    assert :error = Cache.get(seven, fleet(1))
+    assert {:ok, %{"hp" => 1}} = Cache.get(eight, fleet(1))
+    assert :error = Cache.get(eight, fleet(2))
+
+    assert {:error, %Error{code: :keyed_group}} =
+             DB.execute(db, "JOIN fleet(1) TO group empire(7)")
+  end
+
   test "concurrent commits during an async import converge without replay history", %{db: db} do
     {:ok, _} = DB.write(db, Enum.map(1..3000, &put/1))
     {:ok, view} = DB.cache(db, {:type, :fleet}, async: true, batch_size: 1, where: {:sector, 1})

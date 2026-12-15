@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Keyed groups.** `DEFINE GROUP empire BY player_id FOR fleet, colony`
+  keeps each object in `empire(<player_id>)` in the same commit as the
+  write, including `write/2` batches. Existing objects enter when the group
+  is defined or redefined. Explicit `JOIN`/`LEAVE`/`MOVE` on the family fail with
+  `:keyed_group`. A `PERSIST` clause can follow the declaration.
+
 - **Background flush and fewer fsyncs.** The runtime worker writes
   buffered rows outside the database lock, so reads and buffered commits no
   longer stall behind a disk sync. A durable commit writes earlier buffered

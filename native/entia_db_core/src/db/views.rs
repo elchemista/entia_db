@@ -1,4 +1,5 @@
 use super::*;
+use crate::value::check_name_len;
 use crate::{Fields, Key};
 use catalog::{Definition, Slot};
 use std::cmp::Ordering as Cmp;
@@ -72,6 +73,10 @@ pub(super) struct Views {
     rules: HashMap<String, BTreeMap<String, Vec<Rule>>>,
     pub created: HashMap<Group, u64>,
     totals: HashMap<Group, Vec<Aggregate>>,
+    /// Gruppi a chiave per nome: campo e tipi.
+    pub keyed: BTreeMap<String, (String, Vec<String>)>,
+    /// Gruppi a chiave per tipo: `(nome, campo)`.
+    keyed_by_type: HashMap<String, Vec<(String, String)>>,
     pub rows: HashMap<Identity, Record>,
 }
 
@@ -181,7 +186,56 @@ impl Views {
         Some(ids)
     }
 
+    /// Gruppo a chiave atteso: nessuno se il campo manca o non è una chiave.
+    fn keyed_group(name: &str, field: &str, r: &Record) -> Option<Group> {
+        let key = Key::from_value(r.fields.get(field)?).ok()?;
+        Some(Group::new(name, key))
+    }
+
+    pub fn has_keyed(&self) -> bool {
+        !self.keyed_by_type.is_empty()
+    }
+
+    /// Rifiuta `JOIN`, `LEAVE` e `MOVE` espliciti su un gruppo a chiave: la
+    /// sua appartenenza segue il campo.
+    pub fn check_keyed(&self, id: &Identity, before: Option<&Record>, after: &Record) -> Result<()> {
+        let Some(keyed) = self.keyed_by_type.get(id.ty.as_str()) else {
+            return Ok(());
+        };
+        for (name, field) in keyed {
+            let family =
+                |r: &Record| -> Vec<Group> { r.groups.iter().filter(|g| g.name == name.as_str()).cloned().collect() };
+            if family(after) != before.map(family).unwrap_or_default() {
+                return Err(fail(
+                    "keyed_group",
+                    format!("group `{name}` follows {}.{field}: change the field instead", id.ty),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Ricalcola le appartenenze a chiave di un record.
+    fn assign_keyed(&self, id: &Identity, r: &mut Record) {
+        let Some(keyed) = self.keyed_by_type.get(id.ty.as_str()) else {
+            return;
+        };
+        for (name, field) in keyed {
+            let want = Self::keyed_group(name, field, r);
+            if r.groups
+                .iter()
+                .any(|g| g.name == name.as_str() && Some(g) != want.as_ref())
+            {
+                r.groups.retain(|g| g.name != name.as_str() || Some(g) == want.as_ref());
+            }
+            if let Some(g) = want {
+                r.groups.insert(g);
+            }
+        }
+    }
+
     pub fn classify(&self, id: &Identity, before: Option<&Record>, r: &mut Record) {
+        self.assign_keyed(id, r);
         if let Some(fields) = self.rules.get(id.ty.as_str()) {
             for (field, rules) in fields {
                 let v = r.fields.get(field);
@@ -310,6 +364,95 @@ impl Views {
 }
 
 impl Database {
+    /// Rifiuta nomi ripetuti, tipi ripetuti e nomi non validi.
+    pub(super) fn validate_keyed(&self, decls: &[crate::ast::KeyedDecl]) -> Result<()> {
+        let mut names = BTreeSet::new();
+        for d in decls {
+            check_name_len(&d.name, "group")?;
+            check_name_len(&d.field, "field")?;
+            if d.name.starts_with('\0') || d.name.is_empty() || d.field.is_empty() || d.types.is_empty() {
+                return Err(fail("invalid_param", "a keyed group needs a name, a field and types"));
+            }
+            if !names.insert(d.name.as_str()) {
+                return Err(fail("duplicate_argument", format!("group `{}` declared twice", d.name)));
+            }
+            let mut types = BTreeSet::new();
+            for ty in &d.types {
+                check_name_len(ty, "type")?;
+                if !types.insert(ty) {
+                    return Err(fail("duplicate_argument", format!("type `{ty}` listed twice")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Installa o ridefinisce i gruppi a chiave. Gli oggetti esistenti
+    /// entrano, cambiano o lasciano i loro gruppi nello stesso commit, come
+    /// per una scrittura qualsiasi. Una dichiarazione identica non fa nulla.
+    pub(super) fn define_keyed(&mut self, decls: Vec<crate::ast::KeyedDecl>) -> Result<Outcome> {
+        self.validate_keyed(&decls)?;
+        let mut edits = Edits::new();
+        let mut rows: BTreeMap<Identity, Record> = BTreeMap::new();
+        for d in decls {
+            let old = match self.views.keyed.get(&d.name) {
+                Some((field, types)) if *field == d.field && *types == d.types => continue,
+                Some((_, types)) => types.clone(),
+                None => Vec::new(),
+            };
+            for ty in old.iter().chain(&d.types) {
+                let keyed = d.types.contains(ty);
+                for id in self.views.types.get(ty).into_iter().flatten() {
+                    let r = rows.entry(id.clone()).or_insert_with(|| self.objects[id].clone());
+                    r.groups.retain(|g| g.name != d.name.as_str());
+                    if let Some(g) = keyed.then(|| Views::keyed_group(&d.name, &d.field, r)).flatten() {
+                        r.groups.insert(g);
+                    }
+                }
+            }
+            edits.insert(
+                Slot::Keyed(d.name),
+                Some(Definition::Keyed {
+                    field: d.field,
+                    types: d.types,
+                }),
+            );
+        }
+        if edits.is_empty() {
+            return Ok(Outcome {
+                output: Output::None,
+                revision: self.revision,
+                committed: false,
+                notifications: Vec::new(),
+            });
+        }
+        // Versione già assegnata: il commit non ricontrolla queste
+        // appartenenze con la definizione precedente.
+        let new_rev = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| fail("overflow", "revision exhausted"))?;
+        let changes = rows
+            .into_iter()
+            .filter(|(id, r)| self.objects[id].groups != r.groups)
+            .map(|(id, mut after)| {
+                after.version = new_rev;
+                Change {
+                    before: self.objects.get(&id).cloned(),
+                    identity: id,
+                    after: Some(after),
+                }
+            })
+            .collect();
+        self.commit(
+            changes,
+            Vec::new(),
+            edits,
+            Output::None,
+            persistence::CommitKind::Strongest,
+        )
+    }
+
     pub(super) fn install_view(&mut self, slot: Slot, def: Definition) {
         match (slot, def) {
             (Slot::Index(ty, field), def @ Definition::Index { .. }) => {
@@ -344,6 +487,43 @@ impl Database {
                     .entry(field)
                     .or_default()
                     .push(Rule { group, op, value });
+            }
+            (Slot::Keyed(name), Definition::Keyed { field, types }) => {
+                for entries in self.views.keyed_by_type.values_mut() {
+                    entries.retain(|(n, _)| *n != name);
+                }
+                self.views.keyed_by_type.retain(|_, entries| !entries.is_empty());
+                for ty in &types {
+                    self.views
+                        .keyed_by_type
+                        .entry(ty.clone())
+                        .or_default()
+                        .push((name.clone(), field.clone()));
+                }
+                // Le appartenenze sono già nei record salvati o nelle
+                // modifiche dello stesso commit: qui si allinea solo la RAM.
+                for ty in &types {
+                    let ids: Vec<Identity> = self.views.types.get(ty).into_iter().flatten().cloned().collect();
+                    for id in ids {
+                        let r = self.objects.get_mut(&id).unwrap();
+                        let old = r.groups.clone();
+                        self.views.assign_keyed(&id, r);
+                        if r.groups != old {
+                            for g in old.iter() {
+                                if let Some(set) = self.groups.get_mut(g) {
+                                    set.remove(&id);
+                                    if set.is_empty() {
+                                        self.groups.remove(g);
+                                    }
+                                }
+                            }
+                            for g in r.groups.iter() {
+                                self.groups.entry(g.clone()).or_default().insert(id.clone());
+                            }
+                        }
+                    }
+                }
+                self.views.keyed.insert(name, (field, types));
             }
             (Slot::Aggregate(name), Definition::Aggregate { group, op, field, by }) => {
                 let key = named(TOTAL, &name);

@@ -267,7 +267,26 @@ impl Database {
     /// Esegue una dichiarazione di catalogo EAL.
     pub fn catalog_text(&mut self, text: &str) -> Result<Outcome> {
         match parser::parse_catalog(text)? {
-            CatalogStmt::Policies(decls) => self.define_policies(decls),
+            // Prima le policy, che possono fallire per FORCE o stato
+            // persistente; i gruppi a chiave sono già validati.
+            CatalogStmt::Declarations { groups, policies } => {
+                self.validate_keyed(&groups)?;
+                let mut out = if policies.is_empty() {
+                    None
+                } else {
+                    Some(self.define_policies(policies)?)
+                };
+                let keyed = self.define_keyed(groups)?;
+                Ok(match out.take() {
+                    None => keyed,
+                    Some(mut first) => {
+                        first.notifications.extend(keyed.notifications);
+                        first.committed |= keyed.committed;
+                        first.revision = self.revision;
+                        first
+                    }
+                })
+            }
             CatalogStmt::DefineRule(def) => {
                 let rule = Arc::new(self.compile_rule(&def, text)?);
                 let mut edits = Edits::new();

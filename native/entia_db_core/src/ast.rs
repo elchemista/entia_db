@@ -300,7 +300,21 @@ pub struct RuleDef {
 pub enum CatalogStmt {
     DefineRule(Box<RuleDef>),
     DropRule(String),
-    Policies(Vec<PolicyDecl>),
+    /// `DEFINE TYPE … PERSIST`, `DEFINE GROUP … PERSIST` e
+    /// `DEFINE GROUP … BY campo FOR tipi`, in un solo blocco.
+    Declarations {
+        groups: Vec<KeyedDecl>,
+        policies: Vec<PolicyDecl>,
+    },
+}
+
+/// Gruppo a chiave: ogni oggetto dei tipi elencati appartiene a
+/// `nome(valore di field)`, mantenuto dal motore nello stesso commit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyedDecl {
+    pub name: String,
+    pub field: String,
+    pub types: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

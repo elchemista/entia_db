@@ -388,7 +388,23 @@ projection with its revision, and `DB.subscribe/3` to keep a view up to date.
 | Circular region | `{:region, [type: :vehicle, center: {10, 20}, radius: 5]}` |
 | Explicit events | `{:events, "vehicle_departed"}` or `{:events, nil}` for all events |
 
-`DB.join/3` and `DB.leave/3` change explicit membership. A **dynamic group**
+`DB.join/3` and `DB.leave/3` change explicit membership. A **keyed group**
+follows a field: the engine keeps every object of the listed types in
+`family(<field value>)`, in the same commit as the write.
+
+```elixir
+{:ok, _, _} = DB.execute(db, "DEFINE GROUP company BY company_id FOR vehicle, driver")
+{:ok, _} = DB.write(db, [{:put, van, %{"company_id" => "A"}}])
+{:ok, [^van]} = DB.members(db, {:company, "A"})
+```
+
+Changing the field moves the object and deleting it leaves the group. Objects
+without the field, or with a value that is not an integer or string, join no
+group. Existing objects enter in the commit that defines the group, and a
+redefinition with another field or type list moves them in one commit. `JOIN`,
+`LEAVE` and `MOVE` on a keyed family return `:keyed_group` for the listed
+types. Keyed groups work everywhere explicit groups do: selectors, caches,
+aggregates, `ENTER`/`EXIT` rules and `DEFINE GROUP … PERSIST`. A **dynamic group**
 derives its membership from one field predicate. For a one-off filter, pass
 `where: {:status, "parked"}` or `where: {:lt, :condition, 30}` to a structured view.
 Comparison operators are `:eq`, `:ne`, `:lt`, `:le`, `:gt`, and `:ge`.
@@ -1008,7 +1024,7 @@ END
 ```
 
 A type defaults to `DURABLE`. A group declaration applies to all keys of
-an explicit family, such as `fleet(42)` and `fleet(77)`. Dynamic groups
+an explicit or keyed family, such as `fleet(42)` and `fleet(77)`. Dynamic groups
 have no effect. Membership at the end of the action counts, so the example
 above buffers the new fleet immediately. Deletes use the previous membership.
 

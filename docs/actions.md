@@ -119,6 +119,7 @@ can share one call to `EntiaDB.execute/2`. Each target can occur once.
 ```text
 DEFINE TYPE <type> PERSIST <policy> [FORCE]
 DEFINE GROUP <family> PERSIST <policy> [AT LEAST | OVERRIDE] [FORCE]
+DEFINE GROUP <family> BY <field> FOR <type>, … [PERSIST <policy> [AT LEAST | OVERRIDE] [FORCE]]
 <policy> = DURABLE | BUFFERED <positive integer> MS | MEMORY
 ```
 
@@ -126,6 +127,14 @@ DEFINE GROUP <family> PERSIST <policy> [AT LEAST | OVERRIDE] [FORCE]
 makes existing persistent objects volatile. A group family covers all
 explicit keys. The strongest `OVERRIDE` replaces the type default, then
 the `AT LEAST` groups set the minimum. The default group mode is `AT LEAST`.
+
+`BY <field> FOR <types>` declares a keyed group: each object of those types
+belongs to `<family>(<field value>)` and the engine keeps that membership
+in step with the field in every commit. Explicit `JOIN`, `LEAVE` and `MOVE`
+on that family fail with `keyed_group` for those types. A repeated identical
+declaration does nothing. A different field or type list redefines the
+group: existing objects move, join or leave in the same commit. Policy
+declarations in the same call apply first.
 
 `ATOMIC [STRONGEST | RELAXED] … END` selects persistence for one command.
 The default `STRONGEST` saves all persistent changes with the strongest

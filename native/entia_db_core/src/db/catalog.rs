@@ -26,6 +26,8 @@ pub enum Slot {
     Service(String),
     Job(u64, u32),
     GroupPolicy(String),
+    /// Gruppo a chiave: `DEFINE GROUP nome BY campo FOR tipi`.
+    Keyed(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +72,11 @@ pub enum Definition {
     Service(u64, String),
     Job(Box<Job>),
     GroupPolicy(Policy, GroupMode),
+    /// Appartenenza mantenuta dal motore: `nome(valore di field)` per i tipi.
+    Keyed {
+        field: String,
+        types: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,6 +152,7 @@ impl Definition {
                 | (Slot::ViewSince(_) | Slot::SchemaVersion(_), Self::Version(_))
                 | (Slot::Service(_), Self::Service(..))
                 | (Slot::Job(..), Self::Job(_))
+                | (Slot::Keyed(_), Self::Keyed { .. })
         ) && !matches!(self, Self::Temporal(clock) if clock.step<=0)
             && !matches!(self, Self::Policy(p) | Self::GroupPolicy(p, _) if !p.valid())
         {

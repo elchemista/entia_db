@@ -61,7 +61,8 @@ recompiled on reopening.
 | `ON type MOVE FROM group g(*) TO group h(*)` | exit and entry in the same transaction | `$self`, `$jump` (`from`, `to`) |
 | `ON type LINK relation` · `UNLINK` | the object creates or removes an edge | `$self`, `$other` (object) |
 
-`g(*)` accepts any key, `g(12)` only the given one. `AS $name` renames the
+`g(*)` accepts any key, `g(12)` only the given one. Keyed groups (`DEFINE GROUP g BY field FOR type`) fire
+`ENTER`, `EXIT` and `MOVE` when the field changes. `AS $name` renames the
 binding in parentheses: `$event`, `$group`, `$jump`, or `$other`.
 
 Records (`$event`, `$old`, `$new`, `$group`, `$jump`) are read-only and are

@@ -534,12 +534,7 @@ impl Database {
                 .revision
                 .checked_add(u64::from(committed))
                 .ok_or_else(|| fail("overflow", "revision exhausted"))?;
-            for ch in &mut changes {
-                if let Some(after) = &mut ch.after {
-                    self.views.classify(&ch.identity, ch.before.as_ref(), after);
-                    after.version = new_rev;
-                }
-            }
+            self.assign_groups(&mut changes, new_rev)?;
             let output = self.resolve_output(output, &changes, new_rev, true)?;
             return Ok(Proposal::Done(Outcome {
                 output: Output::Simulation {
@@ -662,12 +657,7 @@ impl Database {
             .revision
             .checked_add(u64::from(committed))
             .ok_or_else(|| fail("overflow", "revision exhausted"))?;
-        for ch in &mut changes {
-            if let Some(after) = &mut ch.after {
-                self.views.classify(&ch.identity, ch.before.as_ref(), after);
-                after.version = new_rev;
-            }
-        }
+        self.assign_groups(&mut changes, new_rev)?;
         let output = self.resolve_output(output, &changes, new_rev, false)?;
         if !committed {
             return Ok(Outcome {
@@ -730,9 +720,27 @@ impl Database {
         Ok(())
     }
 
+    /// Gruppi calcolati (a chiave e dinamici) e versione delle modifiche, una
+    /// sola volta per commit.
+    fn assign_groups(&self, changes: &mut [Change], new_rev: u64) -> Result<()> {
+        let keyed = self.views.has_keyed();
+        for ch in changes {
+            if let Some(after) = &mut ch.after {
+                if after.version != new_rev {
+                    if keyed {
+                        self.views.check_keyed(&ch.identity, ch.before.as_ref(), after)?;
+                    }
+                    self.views.classify(&ch.identity, ch.before.as_ref(), after);
+                }
+                after.version = new_rev;
+            }
+        }
+        Ok(())
+    }
+
     fn install(&mut self, slot: Slot, definition: Definition) {
         match slot {
-            Slot::Index(..) | Slot::Composite(..) | Slot::Dynamic(..) | Slot::Aggregate(..) => {
+            Slot::Index(..) | Slot::Composite(..) | Slot::Dynamic(..) | Slot::Aggregate(..) | Slot::Keyed(..) => {
                 self.install_view(slot, definition)
             }
             Slot::HistoryMode | Slot::History(_) => {}
@@ -794,14 +802,7 @@ impl Database {
             .revision
             .checked_add(1)
             .ok_or_else(|| fail("overflow", "revision exhausted"))?;
-        for ch in &mut changes {
-            if let Some(r) = &mut ch.after {
-                if r.version != new_rev {
-                    self.views.classify(&ch.identity, ch.before.as_ref(), r);
-                }
-                r.version = new_rev;
-            }
-        }
+        self.assign_groups(&mut changes, new_rev)?;
         if !matches!(kind, CommitKind::Sample) {
             // migrate ha già verificato lo schema sostitutivo su tutti i record.
             if !edits.keys().any(|s| matches!(s, Slot::Schema(_))) {
