@@ -119,7 +119,7 @@ can share one call to `EntiaDB.execute/2`. Each target can occur once.
 ```text
 DEFINE TYPE <type> PERSIST <policy> [FORCE]
 DEFINE GROUP <family> PERSIST <policy> [AT LEAST | OVERRIDE] [FORCE]
-DEFINE GROUP <family> BY <field> FOR <type>, … [PERSIST <policy> [AT LEAST | OVERRIDE] [FORCE]]
+DEFINE GROUP <family> BY <field> FOR <type>, … [WITHIN <type>] [PERSIST <policy> [AT LEAST | OVERRIDE] [FORCE]]
 DEFINE ACTOR <name> [OWNS GROUP <keyed family>] [STATE <type>, …] [MEMBERS GROUP <keyed family>] [MAILBOX <policy>] END
 DEFINE AGGREGATE <name> COUNT | SUM | MIN | MAX | AVG [<field>] [BY <field>] OVER GROUP <family>(<key> | *)
 <policy> = DURABLE | BUFFERED <positive integer> MS | MEMORY
@@ -138,10 +138,24 @@ declaration does nothing. A different field or type list redefines the
 group: existing objects move, join or leave in the same commit. Policy
 declarations in the same call apply first.
 
+`WITHIN <type>` nests groups: the group `<family>(<key>)` lives inside the
+object `<type>(<key>)`, and its members inherit that object's keyed groups,
+over several levels. When the container changes group, the engine moves its
+members in the same commit; nothing is copied into the members. Inherited
+memberships cannot be changed with `JOIN`/`LEAVE` (`keyed_group`).
+
+```text
+DEFINE GROUP empire BY player_id FOR fleet
+DEFINE GROUP fleet  BY fleet_id  FOR ship, journey WITHIN fleet
+DEFINE ACTOR empire OWNS GROUP empire END
+-- ship(1) with fleet_id = 1 is in empire(7) while fleet(1).player_id = 7,
+-- and owned by {:actor, "empire", 7}; SET fleet(1).player_id TO 8 moves it.
+```
+
 `DEFINE ACTOR <name> OWNS GROUP <family> END` makes the instance
 `<name>(<key>)` the owner of every object in `<family>(<key>)`. The family
 must be a keyed group, owned by one actor only. Owned objects need a valid
-key (`owner_required`). While an instance is leased (`{:actor, name, key}`),
+key, own or inherited (`owner_required`). While an instance is leased (`{:actor, name, key}`),
 writes to its objects must present the lease. Moving an object between two
 leased owners needs both leases. `MAILBOX` sets the persistence of the
 messages sent to `{:actor, name, key}` (default `DURABLE`). A buffered

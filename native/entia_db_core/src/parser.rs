@@ -569,10 +569,16 @@ impl Parser {
                 self.next();
                 types.push(self.name("an object type")?);
             }
+            let within = if self.eat_kw("WITHIN") {
+                Some(self.name("an object type")?)
+            } else {
+                None
+            };
             groups.push(KeyedDecl {
                 name: name.clone(),
                 field,
                 types,
+                within,
             });
             if !self.at_kw("PERSIST") {
                 return Ok(());

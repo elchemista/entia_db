@@ -87,6 +87,8 @@ pub(super) struct Views {
     family_totals: HashMap<String, Vec<Aggregate>>,
     /// Gruppi a chiave per nome: campo e tipi.
     pub keyed: BTreeMap<String, (String, Vec<String>)>,
+    /// `WITHIN`: famiglia di gruppi a chiave -> tipo dell'oggetto che la contiene.
+    pub within: BTreeMap<String, String>,
     /// Attori: la famiglia di gruppi a chiave che possiedono e la policy
     /// della mailbox.
     pub actors: BTreeMap<String, ActorDef>,
@@ -220,6 +222,19 @@ impl Views {
     /// Rifiuta `JOIN`, `LEAVE` e `MOVE` espliciti su un gruppo a chiave: la
     /// sua appartenenza segue il campo.
     pub fn check_keyed(&self, id: &Identity, before: Option<&Record>, after: &Record) -> Result<()> {
+        let family =
+            |name: &str, r: &Record| -> Vec<Group> { r.groups.iter().filter(|g| g.name == name).cloned().collect() };
+        for name in self.inherited_families(id.ty.as_str()) {
+            if family(&name, after) != before.map(|b| family(&name, b)).unwrap_or_default() {
+                return Err(fail(
+                    "keyed_group",
+                    format!(
+                        "group `{name}` is inherited by {} from its container: move the container instead",
+                        id.ty
+                    ),
+                ));
+            }
+        }
         let Some(keyed) = self.keyed_by_type.get(id.ty.as_str()) else {
             return Ok(());
         };
@@ -234,6 +249,49 @@ impl Views {
             }
         }
         Ok(())
+    }
+
+    /// Famiglie che un tipo eredita dai contenitori (`WITHIN`), anche su più
+    /// livelli: i gruppi a chiave dell'oggetto che contiene il suo gruppo.
+    pub fn inherited_families(&self, ty: &str) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        if self.within.is_empty() {
+            return out;
+        }
+        let own: BTreeSet<&str> = self
+            .keyed_by_type
+            .get(ty)
+            .into_iter()
+            .flatten()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        let mut stack = vec![ty.to_string()];
+        let mut seen = BTreeSet::new();
+        while let Some(t) = stack.pop() {
+            if !seen.insert(t.clone()) {
+                continue;
+            }
+            for (family, parent) in &self.within {
+                if !self.keyed.get(family).is_some_and(|(_, types)| types.contains(&t)) {
+                    continue;
+                }
+                for (name, _) in self.keyed_by_type.get(parent.as_str()).into_iter().flatten() {
+                    if !own.contains(name.as_str()) {
+                        out.insert(name.clone());
+                    }
+                }
+                stack.push(parent.clone());
+            }
+        }
+        out
+    }
+
+    /// Il tipo appartiene alla famiglia, direttamente o per eredità.
+    pub fn in_family(&self, ty: &str, family: &str) -> bool {
+        self.keyed
+            .get(family)
+            .is_some_and(|(_, types)| types.iter().any(|t| t == ty))
+            || self.inherited_families(ty).contains(family)
     }
 
     /// Ricalcola le appartenenze a chiave di un record.
@@ -448,6 +506,9 @@ impl Database {
         let mut edits = Edits::new();
         let mut rows: BTreeMap<Identity, Record> = BTreeMap::new();
         for d in decls {
+            if self.views.within.get(&d.name) != d.within.as_ref() {
+                edits.insert(Slot::Within(d.name.clone()), d.within.clone().map(Definition::Within));
+            }
             let old = match self.views.keyed.get(&d.name) {
                 Some((field, types)) if *field == d.field && *types == d.types => continue,
                 Some((_, types)) => types.clone(),

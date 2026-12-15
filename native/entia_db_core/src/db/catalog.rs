@@ -32,6 +32,8 @@ pub enum Slot {
     Actor(String),
     /// Limite delle epoche dei lease già riservate: crescono tra le riaperture.
     LeaseEpoch,
+    /// `DEFINE GROUP nome BY … WITHIN tipo`: il tipo che contiene il gruppo.
+    Within(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +98,8 @@ pub enum Definition {
         members: Option<String>,
         mailbox: Policy,
     },
+    /// Il tipo che contiene un gruppo a chiave (`WITHIN`).
+    Within(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,6 +181,7 @@ impl Definition {
                 | (Slot::Keyed(_), Self::Keyed { .. })
                 | (Slot::Actor(_), Self::Actor { .. })
                 | (Slot::LeaseEpoch, Self::Version(_))
+                | (Slot::Within(_), Self::Within(_))
         ) && !matches!(self, Self::Temporal(clock) if clock.step<=0)
             && !matches!(self, Self::Policy(p) | Self::GroupPolicy(p, _) | Self::Actor { mailbox: p, .. } if !p.valid())
         {

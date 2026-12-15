@@ -414,7 +414,10 @@ follows a field: the engine keeps every object of the listed types in
 {:ok, [^van]} = DB.members(db, {:company, "A"})
 ```
 
-Changing the field moves the object and deleting it leaves the group. Objects
+Changing the field moves the object and deleting it leaves the group.
+`WITHIN type` nests groups: `DEFINE GROUP fleet BY fleet_id FOR ship WITHIN fleet`
+puts a ship in every keyed group of its fleet (its empire, for instance), and
+the engine moves the ships when the fleet changes empire, in the same commit. Objects
 without the field, or with a value that is not an integer or string, join no
 group. Existing objects enter in the commit that defines the group, and a
 redefinition with another field or type list moves them in one commit. `JOIN`,

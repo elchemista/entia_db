@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Nested groups.** `DEFINE GROUP fleet BY fleet_id FOR ship WITHIN fleet`:
+  members inherit the keyed groups of their container object, over several
+  levels, and follow it in the same commit when it changes group. Ownership
+  reads own and inherited groups, so a ship is owned by its fleet's empire
+  without copying the empire into the ship.
+
 - **Groups as actors (holons).** `DEFINE ACTOR union STATE alliance MEMBERS
   GROUP union END`: `STATE` types are the actor's own state, written only
   under its lease; `MEMBERS` names its parts, which stay with their own

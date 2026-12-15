@@ -368,6 +368,9 @@ pub struct KeyedDecl {
     pub name: String,
     pub field: String,
     pub types: Vec<String>,
+    /// `WITHIN tipo`: il gruppo `nome(k)` vive dentro l'oggetto `tipo(k)`. I
+    /// membri ne ereditano i gruppi a chiave, e con loro il proprietario.
+    pub within: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

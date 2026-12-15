@@ -283,7 +283,11 @@ impl Database {
                 if !policies.is_empty() {
                     outcomes.push(self.define_policies(policies)?);
                 }
+                let regroup = !groups.is_empty();
                 outcomes.push(self.define_keyed(groups)?);
+                if regroup {
+                    outcomes.push(self.rebalance_within()?);
+                }
                 outcomes.push(self.define_actors(actors)?);
                 if !aggregates.is_empty() {
                     let mut edits = Edits::new();

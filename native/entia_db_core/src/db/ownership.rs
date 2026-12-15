@@ -69,18 +69,17 @@ impl Database {
             if def.state.iter().any(|t| t == id.ty.as_str()) {
                 out.push(actor_identity(actor, id.id.clone()));
             }
-            let Some((field, types)) = def.family.as_ref().and_then(|f| self.views.keyed.get(f)) else {
-                continue;
-            };
-            if !types.iter().any(|t| t == id.ty.as_str()) {
+            let Some(family) = &def.family else { continue };
+            if !self.views.in_family(id.ty.as_str(), family) {
                 continue;
             }
-            match r.fields.get(field).and_then(|v| Key::from_value(v).ok()) {
-                Some(key) => out.push(actor_identity(actor, key)),
+            // Il gruppo della famiglia, proprio o ereditato dal contenitore.
+            match r.groups.iter().find(|g| g.name == family.as_str()) {
+                Some(g) => out.push(actor_identity(actor, g.key.clone())),
                 None => {
                     return Err(fail(
                         "owner_required",
-                        format!("{id} needs `{field}` to name its {actor} owner"),
+                        format!("{id} belongs to no `{family}` group: it needs an {actor} owner"),
                     ))
                 }
             }
@@ -221,19 +220,21 @@ impl Database {
             {
                 return Err(fail("lease_busy", format!("actor `{}` has active leases", d.name)));
             }
-            if let Some((field, types)) = def.family.as_ref().map(|f| &self.views.keyed[f]) {
-                for ty in types {
+            if let Some(family) = &def.family {
+                let types: Vec<String> = self
+                    .views
+                    .types
+                    .keys()
+                    .filter(|t| self.views.in_family(t, family))
+                    .cloned()
+                    .collect();
+                for ty in &types {
                     for id in self.views.types.get(ty).into_iter().flatten() {
-                        if self.objects[id]
-                            .fields
-                            .get(field)
-                            .and_then(|v| Key::from_value(v).ok())
-                            .is_none()
-                        {
+                        if !self.objects[id].groups.iter().any(|g| g.name == family.as_str()) {
                             return Err(fail(
                                 "owner_required",
                                 format!(
-                                    "{id} has no `{field}`: every {ty} needs an owner for actor `{}`",
+                                    "{id} belongs to no `{family}` group: every {ty} needs an owner for actor `{}`",
                                     d.name
                                 ),
                             ));
