@@ -1,6 +1,7 @@
 //! Selettori, proiezioni e calcolo delle differenze visibili.
 
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::snapshot::{project, ObjectSnapshot};
@@ -55,9 +56,37 @@ impl EventMask {
     };
 }
 
+/// Relazione da seguire in una vista: le righe ricevono i campi `fields`
+/// dell'oggetto collegato come `alias.campo`, e cambiano quando cambia lui.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Related {
+    pub alias: String,
+    pub kind: String,
+    /// `true`: la riga ha fatto `LINK riga TO altro AS kind`.
+    pub outgoing: bool,
+    pub fields: Vec<String>,
+}
+
+impl Related {
+    /// Prefisso dei gruppi di arco che dalla riga portano all'oggetto collegato.
+    fn forward(&self) -> String {
+        format!("\0{}\0{}\0", if self.outgoing { "in" } else { "out" }, self.kind)
+    }
+
+    /// Prefisso dei gruppi di arco che dall'oggetto collegato tornano alle righe.
+    fn backward(&self) -> String {
+        format!("\0{}\0{}\0", if self.outgoing { "out" } else { "in" }, self.kind)
+    }
+}
+
+/// Lettura dello stato: oggetti per identità.
+pub type Lookup<'a> = &'a (dyn Fn(&Identity) -> Option<&'a Record> + Sync);
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct WatchSpec {
     pub selector: Selector,
+    /// Relazioni seguite: campi degli oggetti collegati nelle righe.
+    pub related: Vec<Related>,
     /// Filtro di uguaglianza su un campo.
     pub filter: Option<(String, Value)>,
     /// Campi da consegnare; `None` per tutti. `id` è sempre implicito.
@@ -289,8 +318,35 @@ impl Subscription {
         }
     }
 
-    /// Differenze visibili da questa sottoscrizione in un commit.
-    pub fn changes_for(&self, instance: u64, entry: &LogEntry) -> Vec<RowChange> {
+    /// Il record con i campi degli oggetti collegati (`alias.campo`).
+    pub fn augment<'r>(&self, record: &'r Record, lookup: &dyn Fn(&Identity) -> Option<&'r Record>) -> Cow<'r, Record> {
+        if self.spec.related.is_empty() {
+            return Cow::Borrowed(record);
+        }
+        let mut fields = (*record.fields).clone();
+        for rel in &self.spec.related {
+            let prefix = rel.forward();
+            let peer = record.groups.iter().find_map(|g| {
+                g.name
+                    .strip_prefix(prefix.as_str())
+                    .map(|ty| Identity::new(ty, g.key.clone()))
+            });
+            let peer = peer.as_ref().and_then(lookup);
+            for f in &rel.fields {
+                let v = peer.and_then(|p| p.fields.get(f)).cloned().unwrap_or(Value::Null);
+                fields.insert(format!("{}.{f}", rel.alias), v);
+            }
+        }
+        Cow::Owned(Record {
+            fields: Arc::new(fields),
+            groups: record.groups.clone(),
+            version: record.version,
+        })
+    }
+
+    /// Differenze visibili da questa sottoscrizione in un commit. `now` legge
+    /// lo stato dopo il commit, per i campi degli oggetti collegati.
+    pub fn changes_for<'a>(&self, instance: u64, entry: &'a LogEntry, now: Lookup<'a>) -> Vec<RowChange> {
         if let Selector::Events(name) = &self.spec.selector {
             return entry
                 .events
@@ -301,44 +357,92 @@ impl Subscription {
                 .collect();
         }
         let mut out = Vec::new();
+        if self.spec.related.is_empty() {
+            for ch in &entry.changes {
+                self.diff(
+                    instance,
+                    entry.revision,
+                    &ch.identity,
+                    ch.before.as_ref(),
+                    ch.after.as_ref(),
+                    &mut out,
+                );
+            }
+            return out;
+        }
+        // Con relazioni: anche le righe collegate a un oggetto cambiato.
+        let changed: HashMap<&Identity, &Change> = entry.changes.iter().map(|c| (&c.identity, c)).collect();
+        let before = |id: &Identity| match changed.get(id) {
+            Some(c) => c.before.as_ref(),
+            None => now(id),
+        };
+        let after = |id: &Identity| match changed.get(id) {
+            Some(c) => c.after.as_ref(),
+            None => now(id),
+        };
+        let mut rows: BTreeSet<Identity> = changed.keys().map(|id| (*id).clone()).collect();
         for ch in &entry.changes {
-            let before = ch.before.as_ref().filter(|r| self.visible(&ch.identity, r));
-            let after = ch.after.as_ref().filter(|r| self.visible(&ch.identity, r));
-            match (before, after) {
-                (None, Some(a)) if self.spec.on.enter => out.push(RowChange::Enter {
-                    identity: ch.identity.clone(),
-                    payload: self.payload(instance, entry.revision, &ch.identity, a),
-                }),
-                (Some(_), None) if self.spec.on.exit => out.push(RowChange::Exit {
-                    identity: ch.identity.clone(),
-                }),
-                (Some(b), Some(a)) if self.spec.on.change => {
-                    let pb = project(&b.fields, self.projection());
-                    let pa = project(&a.fields, self.projection());
-                    if pb == pa {
-                        continue;
-                    }
-                    let removed: Vec<String> = pb
-                        .keys()
-                        .filter(|k| !pa.contains_key(k))
-                        .map(|k| k.to_string())
-                        .collect();
-                    let payload = match self.delivery {
-                        Delivery::Delta => {
-                            Payload::Fields(pa.into_iter().filter(|(k, v)| pb.get(k) != Some(v)).collect())
+            for rel in &self.spec.related {
+                let prefix = rel.backward();
+                for r in ch.before.iter().chain(ch.after.iter()) {
+                    for g in &r.groups {
+                        if let Some(ty) = g.name.strip_prefix(prefix.as_str()) {
+                            rows.insert(Identity::new(ty, g.key.clone()));
                         }
-                        _ => self.payload(instance, entry.revision, &ch.identity, a),
-                    };
-                    out.push(RowChange::Change {
-                        identity: ch.identity.clone(),
-                        payload,
-                        removed,
-                    });
+                    }
                 }
-                _ => {}
             }
         }
+        for id in rows {
+            let b = before(&id).map(|r| self.augment(r, &before));
+            let a = after(&id).map(|r| self.augment(r, &after));
+            self.diff(instance, entry.revision, &id, b.as_deref(), a.as_deref(), &mut out);
+        }
         out
+    }
+
+    fn diff(
+        &self,
+        instance: u64,
+        revision: u64,
+        identity: &Identity,
+        before: Option<&Record>,
+        after: Option<&Record>,
+        out: &mut Vec<RowChange>,
+    ) {
+        let before = before.filter(|r| self.visible(identity, r));
+        let after = after.filter(|r| self.visible(identity, r));
+        match (before, after) {
+            (None, Some(a)) if self.spec.on.enter => out.push(RowChange::Enter {
+                identity: identity.clone(),
+                payload: self.payload(instance, revision, identity, a),
+            }),
+            (Some(_), None) if self.spec.on.exit => out.push(RowChange::Exit {
+                identity: identity.clone(),
+            }),
+            (Some(b), Some(a)) if self.spec.on.change => {
+                let pb = project(&b.fields, self.projection());
+                let pa = project(&a.fields, self.projection());
+                if pb == pa {
+                    return;
+                }
+                let removed: Vec<String> = pb
+                    .keys()
+                    .filter(|k| !pa.contains_key(k))
+                    .map(|k| k.to_string())
+                    .collect();
+                let payload = match self.delivery {
+                    Delivery::Delta => Payload::Fields(pa.into_iter().filter(|(k, v)| pb.get(k) != Some(v)).collect()),
+                    _ => self.payload(instance, revision, identity, a),
+                };
+                out.push(RowChange::Change {
+                    identity: identity.clone(),
+                    payload,
+                    removed,
+                });
+            }
+            _ => {}
+        }
     }
 
     /// Gruppi e oggetti che indicizzano questa sottoscrizione.

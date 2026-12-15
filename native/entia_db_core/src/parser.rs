@@ -128,6 +128,7 @@ pub fn parse_watch(src: &str) -> Result<WatchSpec> {
     };
     let mut spec = WatchSpec {
         selector,
+        related: Vec::new(),
         filter: None,
         fields: None,
         on: EventMask::ALL,
@@ -216,7 +217,8 @@ pub fn is_catalog(src: &str) -> bool {
             && (kind.eq_ignore_ascii_case("TYPE")
                 || kind.eq_ignore_ascii_case("GROUP")
                 || kind.eq_ignore_ascii_case("ACTOR")
-                || kind.eq_ignore_ascii_case("AGGREGATE")))
+                || kind.eq_ignore_ascii_case("AGGREGATE")
+                || kind.eq_ignore_ascii_case("SPATIAL")))
 }
 
 /// Analizza le dichiarazioni di persistenza, `DEFINE RULE …` o `DROP RULE nome`.
@@ -242,16 +244,20 @@ pub fn parse_catalog(src: &str) -> Result<CatalogStmt> {
         return Ok(CatalogStmt::DropRule(name));
     }
     p.expect_kw("DEFINE")?;
-    if p.at_kw("TYPE") || p.at_kw("GROUP") || p.at_kw("ACTOR") || p.at_kw("AGGREGATE") {
+    if p.at_kw("TYPE") || p.at_kw("GROUP") || p.at_kw("ACTOR") || p.at_kw("AGGREGATE") || p.at_kw("SPATIAL") {
         let (mut groups, mut actors, mut aggregates, mut policies) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut spatial = Vec::new();
         loop {
-            if groups.len() + actors.len() + aggregates.len() + policies.len() >= limits::MAX_STATEMENTS {
+            if groups.len() + actors.len() + aggregates.len() + spatial.len() + policies.len() >= limits::MAX_STATEMENTS
+            {
                 return Err(Error::new("limit_exceeded", Phase::Parse, "too many declarations").at(p.pos()));
             }
             if p.eat_kw("ACTOR") {
                 actors.push(p.actor()?);
             } else if p.eat_kw("AGGREGATE") {
                 aggregates.push(p.aggregate()?);
+            } else if p.eat_kw("SPATIAL") {
+                spatial.push(p.spatial()?);
             } else {
                 p.declaration(&mut groups, &mut policies)?;
             }
@@ -265,6 +271,7 @@ pub fn parse_catalog(src: &str) -> Result<CatalogStmt> {
             groups,
             actors,
             aggregates,
+            spatial,
             policies,
         });
     }
@@ -358,6 +365,23 @@ pub fn parse_catalog(src: &str) -> Result<CatalogStmt> {
     })))
 }
 
+/// Posizione in byte di una riga e colonna (in caratteri, da 1) del testo.
+fn byte_offset(src: &str, pos: Pos) -> usize {
+    let (mut line, mut col) = (1, 1);
+    for (i, c) in src.char_indices() {
+        if line == pos.line && col == pos.column {
+            return i;
+        }
+        if c == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    src.len()
+}
+
 fn dup(clause: &str, pos: Pos) -> Error {
     Error::new("duplicate_argument", Phase::Parse, format!("`{clause}` given twice")).at(pos)
 }
@@ -373,6 +397,8 @@ struct Parser {
     toks: Vec<Token>,
     i: usize,
     depth: usize,
+    /// Testo sorgente, per conservare le condizioni `REQUIRE` di `SCHEDULE`.
+    src: String,
 }
 
 impl Parser {
@@ -381,6 +407,7 @@ impl Parser {
             toks: tokenize(src)?,
             i: 0,
             depth: 0,
+            src: src.to_string(),
         })
     }
 
@@ -471,6 +498,95 @@ impl Parser {
             }
             _ => Err(self.err(format!("expected {what}"))),
         }
+    }
+
+    /// Unità di tempo dopo una durata: millisecondi per unità.
+    fn time_unit(&mut self) -> Result<i64> {
+        if self.eat_kw("SECONDS") {
+            Ok(1000)
+        } else if self.eat_kw("MINUTES") {
+            Ok(60_000)
+        } else {
+            self.expect_kw("MILLISECONDS")?;
+            Ok(1)
+        }
+    }
+
+    /// `ACTION nome FOR oggetto AFTER espr unità [WITH …] [REQUIRE espr]
+    /// [KEY espr] [EXPIRES AFTER espr unità] [PRIORITY espr]`, dopo `SCHEDULE`.
+    fn schedule(&mut self) -> Result<ScheduleStmt> {
+        self.expect_kw("ACTION")?;
+        let action = self.name("an action name")?;
+        self.expect_kw("FOR")?;
+        let target = self.target()?;
+        self.expect_kw("AFTER")?;
+        let delay = (self.expr()?, self.time_unit()?);
+        let mut stmt = ScheduleStmt {
+            action,
+            target,
+            delay,
+            params: Vec::new(),
+            require: None,
+            key: None,
+            expires: None,
+            priority: None,
+        };
+        loop {
+            if self.eat_kw("WITH") && stmt.params.is_empty() {
+                stmt.params = self.assigns()?;
+            } else if self.eat_kw("REQUIRE") && stmt.require.is_none() {
+                // Si conserva il testo: la condizione si ricompila all'esecuzione.
+                let from = byte_offset(&self.src, self.pos());
+                self.expr()?;
+                let to = byte_offset(&self.src, self.pos());
+                stmt.require = Some(self.src[from..to].trim().to_string());
+            } else if self.eat_kw("KEY") && stmt.key.is_none() {
+                stmt.key = Some(self.expr()?);
+            } else if self.eat_kw("EXPIRES") && stmt.expires.is_none() {
+                self.expect_kw("AFTER")?;
+                stmt.expires = Some((self.expr()?, self.time_unit()?));
+            } else if self.eat_kw("PRIORITY") && stmt.priority.is_none() {
+                stmt.priority = Some(self.expr()?);
+            } else {
+                break;
+            }
+        }
+        Ok(stmt)
+    }
+
+    /// `GROUP nome FOR tipi USING x, y CELL lato`, dopo `DEFINE SPATIAL`.
+    fn spatial(&mut self) -> Result<SpatialDecl> {
+        self.expect_kw("GROUP")?;
+        let name = self.name("a group name")?;
+        self.expect_kw("FOR")?;
+        let mut types = vec![self.name("an object type")?];
+        while *self.peek() == Tok::Comma {
+            self.next();
+            types.push(self.name("an object type")?);
+        }
+        self.expect_kw("USING")?;
+        let x = self.name("the x field")?;
+        self.expect(Tok::Comma)?;
+        let y = self.name("the y field")?;
+        self.expect_kw("CELL")?;
+        let cell = match self.next() {
+            Tok::Int(n) => n as f64,
+            Tok::Float(f) => f,
+            _ => {
+                self.i -= 1;
+                return Err(self.err("expected a positive cell size"));
+            }
+        };
+        if !(cell.is_finite() && cell > 0.0) {
+            return Err(self.err("expected a positive cell size"));
+        }
+        Ok(SpatialDecl {
+            name,
+            types,
+            x,
+            y,
+            cell,
+        })
     }
 
     /// `nome OP [campo] [BY campo] OVER GROUP g(chiave) | g(*)`, dopo
@@ -743,6 +859,11 @@ impl Parser {
                     from,
                     to: self.group()?,
                 }
+            }
+            "SCHEDULE" => StmtKind::Schedule(Box::new(self.schedule()?)),
+            "CANCEL" => {
+                self.expect_kw("SCHEDULE")?;
+                StmtKind::CancelSchedule(self.expr()?)
             }
             "FOR" => {
                 self.expect_kw("EACH")?;

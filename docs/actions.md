@@ -196,6 +196,7 @@ accepts `{:atomic, statements}`, `{:atomic, :strongest, statements}` and
 | Result | `RETURN $ship.fuel` · `RETURN $ship.fuel, $ship.id, $cost * 2 AS double` · `RETURN REF $ship FIELDS fuel` |
 | Iteration | `FOR EACH fleet $f IN group union($u) DO SET $f.status TO "regrouped" END` |
 | Message | `SEND "loot" TO ACTOR empire($f.player_id) WITH amount = 10 AFTER 5 SECONDS` |
+| Schedule | `SCHEDULE ACTION arrive FOR $ship AFTER $t SECONDS WITH port = $to REQUIRE $self.status = "travelling"` · `CANCEL SCHEDULE $key` |
 
 An object is given by a parameter (`$ship`, holding an identity or an
 `ObjectRef`) or by a literal identity `type(id)`. The ID is an integer or a
@@ -251,6 +252,19 @@ envelope `{:eal, 1, action}`. The full grammar is in
   {:return, [{:field, {:param, "ship"}, "fuel"}]}
 ]}
 ```
+
+**Budgets.** Besides the limits below, one action (with the rules it fires)
+does at most 1,000,000 units of work (statements, evaluated expressions,
+visited group members) and produces at most 64 MiB of strings and binaries in
+its expressions. Past either budget it fails with `limit_exceeded`.
+
+`SCHEDULE ACTION <action> FOR <object> AFTER <expression> SECONDS | MINUTES |
+MILLISECONDS [WITH name = expression, …] [REQUIRE <expression>] [KEY
+<expression>] [EXPIRES AFTER <expression> <unit>] [PRIORITY <expression>]` and
+`CANCEL SCHEDULE <expression>` are statements: they can appear in `ATOMIC`
+blocks and rule bodies and commit with the action. The registered action runs
+at the deadline with `$self` set to the object (see the README). `DEFINE SPATIAL GROUP <name> FOR <types> USING <x>,
+<y> CELL <size>` keeps objects in the group of their cell, `<name>("cx:cy")`.
 
 **P0 limits.** 64 KB of text, 256 statements, depth 32, names up to
 255 bytes, strings up to 1 MB, 1,024 fields per object, 4,096 modified

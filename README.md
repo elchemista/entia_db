@@ -223,6 +223,31 @@ The text forms `DEFINE ACTION repair AS SET $vehicle.condition TO 100`,
 `VALIDATE EXECUTE repair`, `SIMULATE EXECUTE repair`, and `EXECUTE repair`
 also work through `DB.execute/3`. Pass the arguments separately.
 
+### Explain an action, then run it only if nothing changed
+
+`DB.explain/3` simulates an action and lists its consequences in causal
+order: the objects created, changed or deleted (with old and new field values
+and the groups they enter or leave), the rules it fires, the events, the
+messages it queues, and how many subscriptions would be notified. Its `basis`
+runs the action later only if the state it read is still the same.
+
+```elixir
+{:ok, plan} = DB.explain(db, "ATOMIC DECREASE ship(1).fuel BY 4 SET ship(1).sector_id TO 2 END")
+[%{action: :update, fields: %{"fuel" => {10, 6}}, entered: [{:group, "sector", 2}]}] = plan.changes
+
+case DB.execute(db, action, %{}, expect: plan.basis) do
+  {:ok, _, _} -> :done
+  {:error, %DB.Error{code: :stale_simulation}} -> :explain_again
+end
+```
+
+### Try actions on a fork
+
+`DB.fork/1` returns an isolated copy of the current state, in RAM only, with
+the same groups, indexes, rules, actions and actors. Actions on the fork never
+touch the database; `close/1` discards it. Use it to try several strategies and
+compare their outcomes before running one for real.
+
 ### EAL at a glance
 
 | Intent | Example |
@@ -514,6 +539,20 @@ Regions use Euclidean distance and include the boundary. Set
 `coordinates: {:east, :north}` to use different numeric fields. An index on
 the horizontal coordinate can narrow the initial candidate set.
 
+### Spatial groups
+
+```text
+DEFINE SPATIAL GROUP nearby FOR ship USING x, y CELL 500
+```
+
+Every ship is in `nearby("cx:cy")`, the square cell of side 500 that contains
+its coordinates. `DB.spatial_cell(x, y, 500)` computes that key, and
+`DB.spatial_cells(x, y, radius, 500)` lists the cells a circle can touch, to
+subscribe to their groups and filter by distance. Moving to another cell is an exit and an enter in the same
+commit, so subscriptions, caches, rules and aggregates follow proximity like
+any other group. Objects without numeric coordinates are in no cell, and the
+membership cannot be changed with `JOIN`/`LEAVE`.
+
 ## Subscriptions and replay
 
 A live subscription captures the initial snapshot and registers for later
@@ -547,6 +586,25 @@ Use `on: [:enter, :exit]` when only membership matters. For text subscriptions,
 put `WHERE`, `RETURN`, and `ON` inside the `WATCH` statement. Event subscriptions
 accept a name filter and start with an empty snapshot. They reject field
 projections, `WHERE`, and `ON`.
+
+### Follow a relation in a view
+
+A view can follow a relation (`LINK`) and read fields of the related object.
+When that object changes, the rows linked to it receive a delta even though
+they were not written.
+
+```elixir
+{:ok, view} =
+  DB.subscribe(db, {:fleet, 12},
+    related: [commander: {:commander, :outgoing, [:name, :status]}],
+    where: {"commander.status", "active"},
+    fields: ["energy", "commander.name"]
+  )
+```
+
+`:outgoing` follows `LINK row TO other AS commander`, `:incoming` the other
+direction. Related fields are named `alias.field` and work in `where:` and
+`fields:`. A replay with `since:` reads related objects at their current state.
 
 ### Resume from a snapshot
 
@@ -993,6 +1051,38 @@ after a crash and already acknowledged no longer exists: the write fails with
 `:not_found`, so the effect never applies twice. `DB.send/5` to an actor uses
 the same path.
 
+### Scheduled actions
+
+The engine can run a registered action at a deadline, with `$self` set to the
+target object, without any process waiting for it. `SCHEDULE` is an ordinary
+statement: inside `ATOMIC`, in a rule, with parameters and expressions, and
+committed together with the rest of the action.
+
+```text
+ATOMIC
+  SET $ship.status TO "travelling"
+  SCHEDULE ACTION arrive FOR $ship AFTER $seconds SECONDS WITH port = $to
+    REQUIRE $self.status = "travelling" KEY $key
+    EXPIRES AFTER 60 SECONDS PRIORITY 1
+END
+
+CANCEL SCHEDULE "journey:42"
+```
+
+`WITH` binds the action's parameters; `REQUIRE` is checked when the action
+runs, with `$self` and the `WITH` parameters.
+
+```elixir
+DB.schedule(db, :arrive, ship, after: 30_000, key: "journey:42", params: %{port: 7})
+DB.write(db, [{:patch, ship, %{"status" => "travelling"}}, {:schedule, :arrive, ship, after: 30_000}])
+```
+
+The same key replaces a pending schedule (without `key:`, one per action and
+object). The entry is removed in the same commit as the action's effects, so
+the action never runs twice. A false `REQUIRE` or an expired schedule is dropped
+without effects. Other failures retry with a growing delay, three times.
+Schedules are stored in the catalog and survive reopening.
+
 ## Time-dependent fields and expiration
 
 A temporal field stores a starting value, a rate, and a time step. A tank
@@ -1389,6 +1479,19 @@ source text. The memory example below separately uses a large field to measure
 the cost of retaining versions. History capacity limits commits, so the byte
 cost depends on the fields and objects changed. File size also depends on the
 pages redb has allocated.
+
+### Delivery and back-pressure
+
+Notifications of a commit are queued in revision order while the database lock
+is still held. Encoding and sending happen afterwards, outside any database
+lock, so a slow delivery never blocks the next commit. `open(path,
+max_pending: n)` gives direct subscriptions without their own `max_pending` a
+window of `n` unconfirmed messages (`demand/2`); past it the subscription
+receives `{:resync_required, id}`. `max_pending: :infinity` opts a
+subscription out. Caches and watches set their own window.
+
+The actor runtime wakes with a single call that returns only the owners with
+a due message, so idle leases cost nothing per wake-up.
 
 ## Errors and limits
 

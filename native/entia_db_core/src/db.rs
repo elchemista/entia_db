@@ -27,6 +27,7 @@ use crate::value::{check_name_len, check_value, Group, Identity, Record, Value};
 mod actors;
 mod hierarchy;
 mod ownership;
+mod schedule;
 pub use ownership::{actor_identity, ACTOR};
 mod cache;
 pub use cache::{CacheCursor, CachePage};
@@ -107,13 +108,41 @@ pub enum Output {
         events: Vec<Event>,
         /// Regole che l'azione attiverebbe, in ordine di esecuzione.
         fired: Vec<crate::exec::Fired>,
+        /// Messaggi che verrebbero accodati: destinatario, nome, ritardo in ms.
+        mail: Vec<(Identity, String, i64)>,
+        /// Sottoscrizioni che riceverebbero una notifica.
+        subscriptions: usize,
+        /// Stato letto dalla simulazione: `execute` con questa base procede
+        /// solo se nulla è cambiato (`Database::check_basis`).
+        basis: Basis,
     },
+}
+
+/// Oggetti e gruppi letti da una simulazione, con le versioni viste.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Basis {
+    pub instance: u64,
+    pub epoch: u64,
+    pub reads: Vec<(Identity, Option<u64>)>,
+    pub groups: Vec<(Group, Vec<Identity>)>,
+}
+
+impl Basis {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).unwrap_or_default()
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Basis> {
+        postcard::from_bytes(bytes).map_err(|_| fail("invalid_param", "invalid simulation basis"))
+    }
 }
 
 /// Azione eseguita su una vista coerente, in attesa del commit.
 #[derive(Debug)]
 pub struct PendingCommit {
     params: Params,
+    schedules: Vec<(crate::ast::ScheduleDecl, Params)>,
+    cancels: Vec<String>,
     epoch: u64,
     reads: Vec<(Identity, Option<u64>)>,
     /// Membri dei gruppi letti (`FOR EACH`, riduzioni): un ingresso o
@@ -166,12 +195,18 @@ pub enum WriteOp {
     /// delle altre operazioni. Richiede il lease del destinatario. Un messaggio
     /// già confermato non esiste più (`not_found`): l'effetto non si ripete.
     Ack(Identity, u64),
+    /// Pianifica un'azione registrata nello stesso commit delle altre operazioni.
+    Schedule(Box<crate::ast::ScheduleDecl>, Params),
+    /// Annulla una pianificazione per chiave.
+    CancelSchedule(String),
 }
 
 /// Effetti raccolti da una transazione, prima della proposta.
 struct Effects {
     reads: Vec<(Identity, Option<u64>)>,
     group_reads: Vec<(Group, Vec<Identity>)>,
+    schedules: Vec<(crate::ast::ScheduleDecl, Params)>,
+    cancels: Vec<String>,
     writes: BTreeMap<Identity, Option<Record>>,
     jobs: Vec<catalog::Job>,
     deleted: BTreeSet<Identity>,
@@ -190,6 +225,8 @@ impl Effects {
             jobs,
             deleted,
             mail,
+            schedules,
+            cancels,
             events,
             output,
             fired,
@@ -202,6 +239,8 @@ impl Effects {
             jobs,
             deleted,
             mail,
+            schedules,
+            cancels,
             events,
             output,
             fired,
@@ -249,6 +288,9 @@ pub struct Database {
     schema_versions: BTreeMap<String, u64>,
     jobs: BTreeMap<(u64, u32), Box<catalog::Job>>,
     ready_jobs: BTreeSet<(i64, (u64, u32))>,
+    /// Azioni pianificate per chiave e coda (scadenza, -priorità, chiave).
+    schedules: BTreeMap<String, Box<catalog::Scheduled>>,
+    ready_schedules: BTreeSet<(i64, i64, String)>,
     metrics: Metrics,
     /// Cresce a ogni modifica del catalogo (regole, indici, viste, schemi,
     /// politiche): una proposta calcolata con un catalogo diverso si riesegue.
@@ -257,12 +299,37 @@ pub struct Database {
     by_object: HashMap<Identity, Watchers>,
     by_group: HashMap<Group, Watchers>,
     event_subs: BTreeSet<u64>,
+    /// Sottoscrizioni con `related`: candidate per ogni commit con modifiche.
+    related_subs: BTreeSet<u64>,
 }
 
 impl Database {
     /// Apre o crea un database redb nel percorso indicato.
     pub fn open(path: impl AsRef<Path>, options: Options) -> Result<Database> {
         Database::with_storage(Box::new(RedbStorage::open(options.file_path(path.as_ref())?)?), options)
+    }
+
+    /// Copia isolata dello stato corrente, solo in RAM: oggetti, gruppi,
+    /// indici, regole, azioni e attori. Le azioni eseguite sul fork non
+    /// toccano questo database e nulla va su disco. Serve a provare una
+    /// sequenza di azioni (strategie, piani) e scartarla.
+    pub fn fork(&self) -> Result<Database> {
+        let objects = self.objects.iter().map(|(id, r)| (id.clone(), r.clone())).collect();
+        let catalog = self
+            .storage
+            .catalog()?
+            .into_iter()
+            .filter(|(slot, _)| !matches!(slot, Slot::History(_) | Slot::HistoryMode | Slot::Job(..)))
+            .collect();
+        let storage = crate::store::MemoryStorage::new(self.db_id, self.revision, objects, catalog);
+        Database::with_storage(
+            Box::new(storage),
+            Options {
+                persistent_history: Some(false),
+                namespace: None,
+                ..self.options.clone()
+            },
+        )
     }
 
     pub fn with_storage(mut storage: Box<dyn Storage>, options: Options) -> Result<Database> {
@@ -288,12 +355,15 @@ impl Database {
             schema_versions: BTreeMap::new(),
             jobs: BTreeMap::new(),
             ready_jobs: BTreeSet::new(),
+            schedules: BTreeMap::new(),
+            ready_schedules: BTreeSet::new(),
             metrics: Metrics::default(),
             catalog_epoch: 0,
             by_type: HashMap::new(),
             by_object: HashMap::new(),
             by_group: HashMap::new(),
             event_subs: BTreeSet::new(),
+            related_subs: BTreeSet::new(),
         };
         for (identity, record) in loaded.objects {
             for g in &record.groups {
@@ -523,6 +593,8 @@ impl Database {
         let Effects {
             reads,
             group_reads,
+            schedules,
+            cancels,
             writes,
             jobs,
             deleted,
@@ -563,6 +635,16 @@ impl Database {
         }
         if mode == Mode::Simulate {
             let mut edits = edits.clone();
+            let sent = mail
+                .iter()
+                .map(|(id, name, _, delay)| (id.clone(), name.clone(), *delay))
+                .collect();
+            let basis = Basis {
+                instance: self.instance,
+                epoch: self.catalog_epoch,
+                reads: reads.clone(),
+                groups: group_reads.clone(),
+            };
             self.build_edits(&changes, &deleted, mail, &mut edits, grants)?;
             self.schedule_jobs(jobs, &mut edits)?;
             self.validate_persistence(&changes, &edits)?;
@@ -574,19 +656,40 @@ impl Database {
                 .checked_add(u64::from(committed))
                 .ok_or_else(|| fail("overflow", "revision exhausted"))?;
             let output = self.resolve_output(output, &changes, new_rev, true)?;
+            let entry = LogEntry {
+                revision: new_rev,
+                changes,
+                events,
+            };
+            let subscriptions = self
+                .notifications_for(&entry)
+                .iter()
+                .map(|n| n.subscription)
+                .collect::<BTreeSet<_>>()
+                .len();
             return Ok(Proposal::Done(Outcome {
                 output: Output::Simulation {
                     result: Box::new(output),
-                    changes,
-                    events,
+                    changes: entry.changes,
+                    events: entry.events,
                     fired,
+                    mail: sent,
+                    subscriptions,
+                    basis,
                 },
                 revision: self.revision,
                 committed: false,
                 notifications: Vec::new(),
             }));
         }
-        if changes.is_empty() && events.is_empty() && mail.is_empty() && edits.is_empty() && jobs.is_empty() {
+        if changes.is_empty()
+            && events.is_empty()
+            && mail.is_empty()
+            && edits.is_empty()
+            && jobs.is_empty()
+            && schedules.is_empty()
+            && cancels.is_empty()
+        {
             let output = self.resolve_output(output, &[], self.revision, false)?;
             return Ok(Proposal::Done(Outcome {
                 output,
@@ -597,6 +700,8 @@ impl Database {
         }
         Ok(Proposal::Commit(PendingCommit {
             params,
+            schedules,
+            cancels,
             epoch: self.catalog_epoch,
             jobs,
             reads,
@@ -628,6 +733,14 @@ impl Database {
         for op in ops {
             match op {
                 WriteOp::Ack(id, seq) => self.ack_edits(id, *seq, grants, &mut edits)?,
+                WriteOp::Schedule(decl, params) => {
+                    let (slot, def) = self.schedule_edit((**decl).clone(), params.clone())?;
+                    edits.insert(slot, Some(def));
+                    self.persistence.wake = true;
+                }
+                WriteOp::CancelSchedule(key) => {
+                    edits.insert(Slot::Scheduled(key.clone()), None);
+                }
                 WriteOp::Send(id, ..) => self.check_recipient(id)?,
                 _ => {}
             }
@@ -641,6 +754,26 @@ impl Database {
         match self.proposal(effects, Params::new(), Mode::Execute, grants, &edits)? {
             Proposal::Done(outcome) => Ok(outcome),
             Proposal::Commit(pending) => self.commit_pending(pending, grants, edits, relaxed),
+        }
+    }
+
+    /// Esito di una simulazione ancora valido: stesso catalogo e stesse
+    /// versioni degli oggetti e dei gruppi letti. Altrimenti `stale_simulation`.
+    pub fn check_basis(&self, basis: &Basis) -> Result<()> {
+        let current = basis.instance == self.instance
+            && basis.epoch == self.catalog_epoch
+            && basis
+                .reads
+                .iter()
+                .all(|(id, version)| self.objects.get(id).map(|r| r.version) == *version)
+            && basis
+                .groups
+                .iter()
+                .all(|(group, seen)| self.groups.get(group).map_or(seen.is_empty(), |m| m.iter().eq(seen)));
+        if current {
+            Ok(())
+        } else {
+            Err(fail("stale_simulation", "the state read by the simulation has changed"))
         }
     }
 
@@ -683,6 +816,8 @@ impl Database {
     ) -> Result<Outcome> {
         let PendingCommit {
             params,
+            schedules,
+            cancels,
             mut changes,
             jobs,
             deleted,
@@ -694,6 +829,17 @@ impl Database {
         // Lease e riferimenti possono essere cambiati dopo la proposta.
         grants.authorize(&self.actors)?;
         self.check_references(&params)?;
+        // Pianificazioni nel catalogo, nello stesso commit delle modifiche.
+        for (decl, params) in schedules {
+            let (slot, def) = self.schedule_edit(decl, params)?;
+            edits.insert(slot, Some(def));
+            self.persistence.wake = true;
+        }
+        for key in cancels {
+            if self.schedules.contains_key(&key) {
+                edits.insert(Slot::Scheduled(key), None);
+            }
+        }
         self.schedule_jobs(jobs, &mut edits)?;
         let has_mail = !mail.is_empty();
         if !changes.is_empty() {
@@ -803,9 +949,12 @@ impl Database {
 
     fn install(&mut self, slot: Slot, definition: Definition) {
         match slot {
-            Slot::Index(..) | Slot::Composite(..) | Slot::Dynamic(..) | Slot::Aggregate(..) | Slot::Keyed(..) => {
-                self.install_view(slot, definition)
-            }
+            Slot::Index(..)
+            | Slot::Composite(..)
+            | Slot::Dynamic(..)
+            | Slot::Aggregate(..)
+            | Slot::Keyed(..)
+            | Slot::Spatial(..) => self.install_view(slot, definition),
             Slot::HistoryMode | Slot::History(_) => {}
             Slot::ViewSince(g) => {
                 if let Definition::Version(v) = definition {
@@ -846,6 +995,11 @@ impl Database {
             Slot::Within(name) => {
                 if let Definition::Within(ty) = definition {
                     self.views.within.insert(name, ty);
+                }
+            }
+            Slot::Scheduled(key) => {
+                if let Definition::Scheduled(s) = definition {
+                    self.install_schedule(key, s);
                 }
             }
             Slot::Actor(name) => {
@@ -970,6 +1124,9 @@ impl Database {
             }
             if let (Slot::Within(name), None) = (&slot, &value) {
                 self.views.within.remove(name);
+            }
+            if let (Slot::Scheduled(key), None) = (&slot, &value) {
+                self.uninstall_schedule(key);
             }
             if let Some(def) = value {
                 self.install(slot, def);
@@ -1162,6 +1319,10 @@ impl Database {
         if !entry.events.is_empty() {
             candidates.extend(&self.event_subs);
         }
+        // Le viste con relazioni cambiano anche quando cambia un oggetto collegato.
+        if !entry.changes.is_empty() {
+            candidates.extend(&self.related_subs);
+        }
         // Sottoscrizioni con la stessa specifica ricevono gli stessi delta:
         // proiezioni, riferimenti ed ETF compresso si calcolano una volta.
         let mut shared: HashMap<&str, usize> = HashMap::new();
@@ -1177,10 +1338,17 @@ impl Database {
         }
         let instance = self.instance;
         let work = entry.changes.len().max(1) * groups.len();
+        let now = |id: &Identity| self.objects.get(id);
         let computed: Vec<Vec<RowChange>> = if groups.len() > 1 && work >= PARALLEL_MIN_WORK {
-            groups.par_iter().map(|sub| sub.changes_for(instance, entry)).collect()
+            groups
+                .par_iter()
+                .map(|sub| sub.changes_for(instance, entry, &now))
+                .collect()
         } else {
-            groups.iter().map(|sub| sub.changes_for(instance, entry)).collect()
+            groups
+                .iter()
+                .map(|sub| sub.changes_for(instance, entry, &now))
+                .collect()
         };
         owner
             .into_iter()
@@ -1274,8 +1442,9 @@ impl Database {
     fn snapshot_rows(&self, sub: &Subscription) -> Vec<(Identity, Payload)> {
         let row = |id: Identity| {
             let record = self.objects.get(&id).or_else(|| self.views.rows.get(&id))?;
-            sub.visible(&id, record).then(|| {
-                let payload = sub.payload(self.instance, self.revision, &id, record);
+            let record = sub.augment(record, &|id| self.objects.get(id));
+            sub.visible(&id, &record).then(|| {
+                let payload = sub.payload(self.instance, self.revision, &id, &record);
                 (id, payload)
             })
         };
@@ -1335,7 +1504,7 @@ impl Database {
                 }
                 let start = (cursor - oldest_cursor) as usize;
                 for entry in self.history.range(start..) {
-                    let changes = sub.changes_for(self.instance, entry);
+                    let changes = sub.changes_for(self.instance, entry, &|id| self.objects.get(id));
                     if !changes.is_empty() {
                         messages.push(Message::Delta {
                             revision: entry.revision,
@@ -1366,6 +1535,9 @@ impl Database {
                 self.event_subs.insert(id);
             }
         }
+        if !sub.spec.related.is_empty() {
+            self.related_subs.insert(id);
+        }
         self.subs.insert(id, sub);
         Ok((
             id,
@@ -1382,6 +1554,7 @@ impl Database {
     /// Interrompe una sottoscrizione. Restituisce `false` se non esiste.
     pub fn unsubscribe(&mut self, id: u64) -> bool {
         let Some(sub) = self.subs.remove(&id) else { return false };
+        self.related_subs.remove(&id);
         match sub.index_key() {
             IndexKey::Type(ty) => remove_index(&mut self.by_type, &ty, &sub),
             IndexKey::Object(identity) => remove_index(&mut self.by_object, &identity, &sub),

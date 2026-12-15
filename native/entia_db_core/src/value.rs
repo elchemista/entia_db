@@ -225,6 +225,11 @@ pub mod limits {
     pub const MAX_TOUCHED_OBJECTS: usize = 4096;
     /// Explicit bulk writes may import a large, interdependent object graph atomically.
     pub const MAX_BATCH_OBJECTS: usize = 262_144;
+    /// Lavoro di un'azione, regole comprese: un'unità per istruzione
+    /// eseguita, per espressione valutata e per membro visitato.
+    pub const MAX_ACTION_WORK: usize = 1_000_000;
+    /// Byte di stringhe e binari prodotti dalle espressioni di un'azione.
+    pub const MAX_ACTION_BYTES: usize = 64 << 20;
 }
 
 pub fn check_name_len(name: &str, what: &str) -> Result<(), Error> {

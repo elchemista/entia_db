@@ -21,7 +21,7 @@ use read::{short_read, BatchMaps};
 mod atoms {
     rustler::atoms! {
         ok, error, nil, object, snapshot, delta, resync_required, enter, change, exit, event,
-        registered, wake, command, leased, granted, actor, pending, mail, binary, bytes, demand, aggregate, backup, restore,
+        registered, wake, command, leased, granted, expecting, basis, actor, infinity, ready, pending, mail, binary, bytes, demand, aggregate, backup, restore,
         metrics, verify_backup, namespace, persistent_history, compressed, cache, cache_page, cache_sync, retry, durable, buffered, memory,
         delta_mode = "delta", reference, materialized,
         get, fetch, fields, info, read, id, identity, revision, version, projection, instance, db_id,
@@ -60,11 +60,11 @@ type DbSlot = Option<core::Database>;
 
 /// Accesso esclusivo al database con consegna differita delle notifiche.
 ///
-/// Ordine dei lock, sempre lo stesso: database, sottoscrittori, consegna.
-/// Alla fine della sessione, anche dopo un errore, si acquisisce il lock di
-/// consegna prima di rilasciare quello del database: la sessione successiva
-/// può eseguire il proprio commit mentre questa codifica e invia, ma i suoi
-/// messaggi partono solo dopo, nell'ordine delle revisioni.
+/// Ordine dei lock, sempre lo stesso: database, sottoscrittori, coda di
+/// consegna. Alla fine della sessione i messaggi entrano nella coda mentre il
+/// lock del database è ancora acquisito, quindi nell'ordine delle revisioni.
+/// L'invio avviene dopo, senza alcun lock del database: un commit non attende
+/// mai la codifica o l'invio di quelli precedenti.
 struct Session<'e, 'r> {
     env: Env<'e>,
     resource: &'r DbResource,
@@ -99,18 +99,12 @@ impl Drop for Session<'_, '_> {
             Some(subs) => std::mem::take(&mut subs.outbox),
             None => return,
         };
-        if outbox.is_empty() {
-            self.subs.take();
-            self.db.take();
-            return;
+        if !outbox.is_empty() {
+            self.resource.queue().push_back(outbox);
         }
-        let order = self.resource.delivery.lock().unwrap_or_else(|e| e.into_inner());
         self.subs.take();
         self.db.take();
-        for out in outbox {
-            let _ = self.env.send(&out.pid, encode_message(self.env, out.id, &out.message));
-        }
-        drop(order);
+        self.resource.flush_deliveries(self.env);
     }
 }
 
@@ -125,8 +119,13 @@ pub struct DbResource {
     /// sottoscrizioni e comandi prendono quello di scrittura.
     db: RwLock<DbSlot>,
     subs: Mutex<SubState>,
-    /// Serializza l'invio delle notifiche fuori dal lock del database.
+    /// Lotti di notifiche in ordine di revisione, in attesa di invio.
+    deliveries: Mutex<std::collections::VecDeque<Vec<Outgoing>>>,
+    /// Un solo mittente per volta: chi lo tiene invia i lotti in ordine.
     delivery: Mutex<()>,
+    /// `open(…, max_pending: n)`: finestra predefinita delle sottoscrizioni
+    /// dirette senza `max_pending` proprio. Oltre, `resync_required`.
+    default_window: Option<u64>,
     /// Istanza del core, letta senza lock da `prepare`.
     instance: u64,
     closed: AtomicBool,
@@ -137,6 +136,45 @@ pub struct DbResource {
 }
 
 impl DbResource {
+    fn queue(&self) -> MutexGuard<'_, std::collections::VecDeque<Vec<Outgoing>>> {
+        self.deliveries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Invia i lotti accodati se nessun altro lo sta già facendo. Chi trova il
+    /// mittente occupato lascia i propri lotti a lui: dopo aver rilasciato il
+    /// lock, il mittente ricontrolla la coda, quindi nessun lotto resta fermo.
+    fn flush_deliveries(&self, env: Env) {
+        loop {
+            let Ok(sender) = self.delivery.try_lock() else {
+                return;
+            };
+            self.send_queued(env);
+            drop(sender);
+            if self.queue().is_empty() {
+                return;
+            }
+        }
+    }
+
+    /// Svuota la coda tenendo il mittente: i messaggi inviati dopo seguono
+    /// tutti quelli già accodati.
+    fn ordered_sender(&self, env: Env) -> MutexGuard<'_, ()> {
+        let sender = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
+        self.send_queued(env);
+        sender
+    }
+
+    fn send_queued(&self, env: Env) {
+        loop {
+            let Some(batch) = self.queue().pop_front() else {
+                return;
+            };
+            for out in batch {
+                let _ = env.send(&out.pid, encode_message(env, out.id, &out.message));
+            }
+        }
+    }
+
     fn read_db(&self) -> RwLockReadGuard<'_, DbSlot> {
         self.db.read().unwrap_or_else(|e| e.into_inner())
     }
@@ -532,6 +570,9 @@ fn encode_output<'a>(env: Env<'a>, out: &core::Output) -> Term<'a> {
             changes,
             events,
             fired,
+            mail,
+            subscriptions,
+            basis,
         } => {
             let changes: Vec<Term> = changes
                 .iter()
@@ -579,6 +620,20 @@ fn encode_output<'a>(env: Env<'a>, out: &core::Output) -> Term<'a> {
                 })
                 .collect();
             m = m.map_put(atoms::fired().encode(env), fired.encode(env)).unwrap();
+            let mail: Vec<Term> = mail
+                .iter()
+                .map(|(id, name, delay)| (encode_identity(env, id), name, delay).encode(env))
+                .collect();
+            m = m.map_put(atoms::mail().encode(env), mail.encode(env)).unwrap();
+            m = m
+                .map_put(atoms::subscriptions().encode(env), subscriptions.encode(env))
+                .unwrap();
+            let bytes = basis.to_bytes();
+            let mut bin = rustler::OwnedBinary::new(bytes.len());
+            bin.as_mut_slice().copy_from_slice(&bytes);
+            m = m
+                .map_put(atoms::basis().encode(env), bin.release(env).encode(env))
+                .unwrap();
             m
         }
     }
@@ -646,10 +701,9 @@ fn encode_message<'a>(env: Env<'a>, id: u64, message: &core::Message) -> Term<'a
     }
 }
 
-/// Consegna le notifiche ai sottoscrittori. Va chiamata con il lock del
-/// database ancora acquisito, così i messaggi seguono l'ordine dei commit.
-/// Contabilità delle consegne: aggiorna le finestre, chiude le sottoscrizioni
-/// in overflow e accoda i messaggi. L'invio avviene alla fine della sessione.
+/// Contabilità delle consegne, con il lock del database ancora acquisito:
+/// aggiorna le finestre, chiude le sottoscrizioni in overflow e accoda i
+/// messaggi. L'invio avviene alla fine della sessione, fuori dai lock.
 fn deliver(
     env: Env,
     resource: &ResourceArc<DbResource>,
@@ -804,6 +858,7 @@ fn open<'a>(env: Env<'a>, path: Term<'a>, opts: Term<'a>) -> Term<'a> {
     let result = (|| {
         let opts = decode_opts(opts)?;
         let mut options = core::Options::default();
+        let mut default_window = None;
         if opts.contains_key("history") && opts.contains_key("log_retention") {
             return Err(arg_error("use either history or log_retention, not both"));
         }
@@ -816,6 +871,14 @@ fn open<'a>(env: Env<'a>, path: Term<'a>, opts: Term<'a>) -> Term<'a> {
                     )
                 }
                 "namespace" => options.namespace = Some(param_name(*v)?),
+                "max_pending" => {
+                    default_window = Some(
+                        v.decode::<u64>()
+                            .ok()
+                            .filter(|n| *n > 0)
+                            .ok_or_else(|| arg_error("max_pending must be positive"))?,
+                    )
+                }
                 "history" | "log_retention" => {
                     options.log_retention = v
                         .decode::<u64>()
@@ -835,22 +898,38 @@ fn open<'a>(env: Env<'a>, path: Term<'a>, opts: Term<'a>) -> Term<'a> {
             }
             _ => core::Database::open(file_path(path)?, options)?,
         };
-        let resource = ResourceArc::new(DbResource {
-            instance: db.instance(),
-            closed: AtomicBool::new(false),
-            backups: RwLock::new(()),
-            executions: AtomicU64::default(),
-            errors: AtomicU64::default(),
-            execute_us: AtomicU64::default(),
-            pending_down: Mutex::new(Vec::new()),
-            delivery: Mutex::new(()),
-            db: RwLock::new(Some(db)),
-            subs: Mutex::new(SubState {
-                subscribers: HashMap::new(),
-                outbox: Vec::new(),
-            }),
-        });
+        let resource = new_resource(db, default_window);
         Ok((atoms::ok(), resource).encode(env))
+    })();
+    reply(env, result)
+}
+
+fn new_resource(db: core::Database, default_window: Option<u64>) -> ResourceArc<DbResource> {
+    ResourceArc::new(DbResource {
+        instance: db.instance(),
+        closed: AtomicBool::new(false),
+        backups: RwLock::new(()),
+        executions: AtomicU64::default(),
+        errors: AtomicU64::default(),
+        execute_us: AtomicU64::default(),
+        pending_down: Mutex::new(Vec::new()),
+        deliveries: Mutex::new(std::collections::VecDeque::new()),
+        delivery: Mutex::new(()),
+        default_window,
+        db: RwLock::new(Some(db)),
+        subs: Mutex::new(SubState {
+            subscribers: HashMap::new(),
+            outbox: Vec::new(),
+        }),
+    })
+}
+
+/// Copia isolata in RAM del database: le azioni sul fork non lo toccano.
+#[rustler::nif(schedule = "DirtyCpu")]
+fn fork(env: Env, db: ResourceArc<DbResource>) -> Term {
+    let result = (|| {
+        let forked = db.read_db().as_ref().ok_or_else(closed)?.fork()?;
+        Ok((atoms::ok(), new_resource(forked, db.default_window)).encode(env))
     })();
     reply(env, result)
 }
@@ -1006,6 +1085,12 @@ fn execute_db<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, action: Term<'a>, 
         }
         return Ok((atoms::ok(), map).encode(env));
     }
+    // Il runtime degli attori: chi ha un messaggio dovuto. Nessun avanzamento
+    // dei timer, così un risveglio non produce commit di campionamento.
+    if action.decode::<Atom>().is_ok_and(|a| a == atoms::ready()) {
+        let (tokens, next) = db.read_db().as_ref().ok_or_else(closed)?.ready_mail();
+        return Ok((atoms::ok(), (atoms::ready(), tokens, next)).encode(env));
+    }
     if action.decode::<Atom>().is_ok_and(|a| a == atoms::read()) {
         let cmd = to_core(params, 0)?;
         advance_if_due(env, db)?;
@@ -1092,9 +1177,23 @@ fn execute_db<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, action: Term<'a>, 
         }
         return Ok((atoms::ok(), reply, rev).encode(env));
     }
+    // `{:expecting, base, azione}`: esegue solo se lo stato letto dalla
+    // simulazione non è cambiato.
+    let mut expected = None;
+    let mut action = action;
+    if let Ok(parts) = get_tuple(action) {
+        if let [head, basis, inner] = parts.as_slice() {
+            if head.decode::<Atom>().is_ok_and(|a| a == atoms::expecting()) {
+                let bin = basis
+                    .decode::<rustler::Binary>()
+                    .map_err(|_| arg_error("expected a simulation basis"))?;
+                expected = Some(core::Basis::from_bytes(bin.as_slice())?);
+                action = *inner;
+            }
+        }
+    }
     // `{:leased, identità, token, azione}` oppure `{:granted, [{identità, token}], azione}`.
     let mut grants = core::Grants::default();
-    let mut action = action;
     if let Ok(parts) = get_tuple(action) {
         match parts.as_slice() {
             [head, id, token, inner] if head.decode::<Atom>().is_ok_and(|a| a == atoms::leased()) => {
@@ -1136,9 +1235,13 @@ fn execute_db<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, action: Term<'a>, 
             let (slot, subs) = state.parts();
             let database = slot.as_mut().ok_or_else(closed)?;
             let mut outcome = database.catalog_text(&text)?;
+            let wake = database.take_wakeup();
             let notifications = std::mem::take(&mut outcome.notifications);
             deliver(env, db, slot, subs, notifications);
             drop(state);
+            if wake {
+                return Ok((atoms::ok(), atoms::ok(), outcome.revision, atoms::wake()).encode(env));
+            }
             return Ok((atoms::ok(), atoms::ok(), outcome.revision).encode(env));
         }
     }
@@ -1184,11 +1287,21 @@ fn execute_db<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, action: Term<'a>, 
         .ok_or_else(closed)?
         .propose(plan, params, &grants)?;
     let (outcome, wake) = match proposal {
-        core::db::Proposal::Done(outcome) => (outcome, false),
+        core::db::Proposal::Done(outcome) => {
+            if let Some(basis) = &expected {
+                db.read_db().as_ref().ok_or_else(closed)?.check_basis(basis)?;
+            }
+            (outcome, false)
+        }
         core::db::Proposal::Commit(pending) => {
             let mut state = Session::new(env, db);
             let (slot, subs) = state.parts();
             let database = slot.as_mut().ok_or_else(closed)?;
+            // Sotto il lock di scrittura: fra il controllo e il commit lo
+            // stato letto dalla simulazione non può cambiare.
+            if let Some(basis) = &expected {
+                database.check_basis(basis)?;
+            }
             let mut outcome = database.finish(plan, pending, &grants)?;
             let wake = database.take_wakeup();
             let notifications = std::mem::take(&mut outcome.notifications);
@@ -1286,7 +1399,7 @@ fn cache_read<'a>(env: Env<'a>, sub: &SubResource, op: Atom, params: Term<'a>) -
             drop(state);
             (None, (op, sub.id, db.revision(), params).encode(env))
         };
-        let _order = sub.db.delivery.lock().unwrap_or_else(|e| e.into_inner());
+        let _order = sub.db.ordered_sender(env);
         env.send(&env.pid(), marker).map_err(|_| closed())?;
         page
     };
@@ -1341,15 +1454,17 @@ fn subscribe<'a>(env: Env<'a>, db: ResourceArc<DbResource>, selector: Term<'a>, 
             _ => (false, opts),
         };
         let mut opts = decode_opts(opts)?;
-        let window = opts
-            .remove("max_pending")
-            .map(|t| {
+        // `max_pending: :infinity` esclude la finestra predefinita del database.
+        let window = match opts.remove("max_pending") {
+            None => db.default_window,
+            Some(t) if t.decode::<Atom>().is_ok_and(|a| a == atoms::infinity()) => None,
+            Some(t) => Some(
                 t.decode::<u64>()
                     .ok()
                     .filter(|n| *n > 0)
-                    .ok_or_else(|| arg_error("max_pending must be positive"))
-            })
-            .transpose()?;
+                    .ok_or_else(|| arg_error("max_pending must be positive or :infinity"))?,
+            ),
+        };
         let delivery = match opts.remove("delivery") {
             None => core::Delivery::Delta,
             Some(t) => match t.decode::<Atom>() {

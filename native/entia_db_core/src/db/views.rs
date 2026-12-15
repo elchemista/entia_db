@@ -88,6 +88,8 @@ pub(super) struct Views {
     family_totals: HashMap<String, Vec<Aggregate>>,
     /// Gruppi a chiave per nome: campo e tipi.
     pub keyed: BTreeMap<String, (String, Vec<String>)>,
+    /// Gruppi spaziali: nome -> (tipi, campo x, campo y, lato della cella).
+    pub spatial: BTreeMap<String, (Vec<String>, String, String, f64)>,
     /// `WITHIN`: famiglia di gruppi a chiave -> tipo dell'oggetto che la contiene.
     pub within: BTreeMap<String, String>,
     /// Attori: la famiglia di gruppi a chiave che possiedono e la policy
@@ -223,7 +225,34 @@ impl Views {
     }
 
     pub fn has_keyed(&self) -> bool {
-        !self.keyed_by_type.is_empty()
+        !self.keyed_by_type.is_empty() || !self.spatial.is_empty()
+    }
+
+    /// Cella `"cx:cy"` delle coordinate del record, se numeriche.
+    pub fn spatial_group(name: &str, x: &str, y: &str, cell: f64, r: &Record) -> Option<Group> {
+        let x = number(r.fields.get(x)?)?;
+        let y = number(r.fields.get(y)?)?;
+        let (cx, cy) = ((x / cell).floor(), (y / cell).floor());
+        if !(cx.is_finite() && cy.is_finite()) {
+            return None;
+        }
+        Some(Group::new(
+            name,
+            Key::Str(format!("{}:{}", cx as i64, cy as i64).as_str().into()),
+        ))
+    }
+
+    fn assign_spatial(&self, id: &Identity, r: &mut Record) {
+        for (name, (types, x, y, cell)) in &self.spatial {
+            if !types.iter().any(|t| t == id.ty.as_str()) {
+                continue;
+            }
+            let want = Self::spatial_group(name, x, y, *cell, r);
+            r.groups.retain(|g| g.name != name.as_str() || Some(g) == want.as_ref());
+            if let Some(g) = want {
+                r.groups.insert(g);
+            }
+        }
     }
 
     /// Rifiuta `JOIN`, `LEAVE` e `MOVE` espliciti su un gruppo a chiave: la
@@ -239,6 +268,16 @@ impl Views {
                         "group `{name}` is inherited by {} from its container: move the container instead",
                         id.ty
                     ),
+                ));
+            }
+        }
+        for (name, (types, ..)) in &self.spatial {
+            if types.iter().any(|t| t == id.ty.as_str())
+                && family(name, after) != before.map(|b| family(name, b)).unwrap_or_default()
+            {
+                return Err(fail(
+                    "keyed_group",
+                    format!("spatial group `{name}` follows the coordinates of {}", id.ty),
                 ));
             }
         }
@@ -287,6 +326,9 @@ impl Views {
 
     pub fn classify(&self, id: &Identity, before: Option<&Record>, r: &mut Record) {
         self.assign_keyed(id, r);
+        if !self.spatial.is_empty() {
+            self.assign_spatial(id, r);
+        }
         if let Some(fields) = self.rules.get(id.ty.as_str()) {
             for (field, rules) in fields {
                 let v = r.fields.get(field);
@@ -556,8 +598,84 @@ impl Database {
         Ok((changes, edits, next.hierarchy))
     }
 
+    /// Installa o ridefinisce i gruppi spaziali. Gli oggetti esistenti
+    /// entrano nella loro cella nello stesso commit.
+    pub(super) fn define_spatial(&mut self, decls: Vec<crate::ast::SpatialDecl>) -> Result<Outcome> {
+        let mut edits = Edits::new();
+        let mut rows: BTreeMap<Identity, Record> = BTreeMap::new();
+        for d in decls {
+            check_name_len(&d.name, "group")?;
+            for name in d.types.iter().chain([&d.x, &d.y]) {
+                check_name_len(name, "name")?;
+            }
+            if self.views.keyed.contains_key(&d.name) || d.types.is_empty() || !(d.cell.is_finite() && d.cell > 0.0) {
+                return Err(fail("invalid_param", format!("invalid spatial group `{}`", d.name)));
+            }
+            let def = (d.types.clone(), d.x.clone(), d.y.clone(), d.cell);
+            let old = self.views.spatial.get(&d.name).cloned();
+            if old.as_ref() == Some(&def) {
+                continue;
+            }
+            let old_types = old.map(|o| o.0).unwrap_or_default();
+            for ty in old_types.iter().chain(&d.types) {
+                for id in self.views.types.get(ty).into_iter().flatten() {
+                    let r = rows.entry(id.clone()).or_insert_with(|| self.objects[id].clone());
+                    r.groups.retain(|g| g.name != d.name.as_str());
+                    if d.types.contains(ty) {
+                        if let Some(g) = Views::spatial_group(&d.name, &d.x, &d.y, d.cell, r) {
+                            r.groups.insert(g);
+                        }
+                    }
+                }
+            }
+            edits.insert(
+                Slot::Spatial(d.name),
+                Some(Definition::Spatial {
+                    types: d.types,
+                    x: d.x,
+                    y: d.y,
+                    cell: d.cell,
+                }),
+            );
+        }
+        if edits.is_empty() {
+            return Ok(Outcome {
+                output: Output::None,
+                revision: self.revision,
+                committed: false,
+                notifications: Vec::new(),
+            });
+        }
+        let new_rev = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| fail("overflow", "revision exhausted"))?;
+        let changes = rows
+            .into_iter()
+            .filter(|(id, r)| self.objects[id].groups != r.groups)
+            .map(|(id, mut after)| {
+                after.version = new_rev;
+                Change {
+                    before: self.objects.get(&id).cloned(),
+                    identity: id,
+                    after: Some(after),
+                }
+            })
+            .collect();
+        self.commit(
+            changes,
+            Vec::new(),
+            edits,
+            Output::None,
+            persistence::CommitKind::Strongest,
+        )
+    }
+
     pub(super) fn install_view(&mut self, slot: Slot, def: Definition) {
         match (slot, def) {
+            (Slot::Spatial(name), Definition::Spatial { types, x, y, cell }) => {
+                self.views.spatial.insert(name, (types, x, y, cell));
+            }
             (Slot::Index(ty, field), def @ Definition::Index { .. }) => {
                 self.install_view(Slot::Composite(ty, vec![field]), def);
             }

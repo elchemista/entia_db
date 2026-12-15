@@ -87,6 +87,23 @@ defmodule EntiaDB do
   end
 
   @doc """
+  Copia isolata dello stato corrente, solo in RAM: oggetti, gruppi, indici,
+  regole, azioni e attori, alla revisione attuale. Le azioni sul fork non
+  toccano `db` e nulla va su disco. Si usa come un database qualsiasi e si
+  scarta con `close/1`: per provare una sequenza di azioni e confrontare i
+  risultati di più strategie prima di eseguirne una sul database reale.
+
+      {:ok, trial} = EntiaDB.fork(db)
+      {:ok, _, _} = EntiaDB.execute(trial, :attack, ship: ship)
+      {:ok, outcome} = EntiaDB.get(trial, target)
+      :ok = EntiaDB.close(trial)
+  """
+  @spec fork(db()) :: {:ok, db()} | {:error, Error.t()}
+  def fork(db) do
+    with {:ok, forked} <- db |> Native.fork() |> wrap(), do: start_instance(forked)
+  end
+
+  @doc """
   Attende i backup in corso, chiude l'istanza, termina le sottoscrizioni
   e invalida i piani.
   I riferimenti già consegnati restano leggibili.
@@ -277,12 +294,101 @@ defmodule EntiaDB do
     end
   end
 
-  defp run_action(db, action, params) do
+  @doc """
+  Come `execute/3`, solo se lo stato letto da una simulazione è ancora quello:
+  `expect: basis` con la base restituita da `explain/3` o da `SIMULATE`.
+  Altrimenti `{:error, %Error{code: :stale_simulation}}` e nulla cambia.
+  """
+  @spec execute(db() | authority(), action(), map() | keyword(), keyword()) ::
+          {:ok, result(), revision()} | {:error, Error.t()}
+  def execute(db, action, params, opts) do
+    case Keyword.fetch(opts, :expect) do
+      {:ok, basis} when is_binary(basis) ->
+        run_action(db, action, params, basis)
+
+      {:ok, _} ->
+        {:error, %Error{code: :invalid_param, message: "expect needs a simulation basis"}}
+
+      :error ->
+        execute(db, action, params)
+    end
+  end
+
+  @doc """
+  Spiega le conseguenze di un'azione senza eseguirla, in ordine causale:
+  le modifiche (campi cambiati, gruppi in cui un oggetto entra o da cui esce),
+  le regole attivate con la loro profondità, gli eventi, i messaggi accodati e
+  quante sottoscrizioni riceverebbero una notifica. `basis` permette di
+  eseguire poi l'azione solo se lo stato letto non è cambiato:
+  `execute(db, action, params, expect: basis)`.
+
+  `action` è un testo EAL o il nome di un'azione registrata.
+  """
+  @spec explain(db() | authority(), String.t() | atom(), map() | keyword()) ::
+          {:ok, map()} | {:error, Error.t()}
+  def explain(db, action, params \\ %{}) do
+    simulated =
+      case action do
+        name when is_atom(name) -> {:registered, name, :simulate}
+        <<"SIMULATE ", _::binary>> = text -> text
+        text when is_binary(text) -> "SIMULATE " <> text
+      end
+
+    with {:ok, simulation, revision} <- run_action(db, simulated, params) do
+      {:ok, explanation(simulation, revision)}
+    end
+  end
+
+  defp explanation(sim, revision) do
+    objects =
+      Enum.map(sim.changes, fn %{object: object, before: before} = change ->
+        next = change[:after]
+        old = (before && before.groups) || []
+        new = (next && next.groups) || []
+        before_fields = (before && before.fields) || %{}
+        after_fields = (next && next.fields) || %{}
+
+        changed =
+          for key <- Enum.uniq(Map.keys(before_fields) ++ Map.keys(after_fields)),
+              before_fields[key] != after_fields[key],
+              into: %{},
+              do: {key, {before_fields[key], after_fields[key]}}
+
+        %{
+          object: object,
+          action:
+            cond do
+              before == nil -> :create
+              next == nil -> :delete
+              true -> :update
+            end,
+          fields: changed,
+          entered: new -- old,
+          exited: old -- new
+        }
+      end)
+
+    %{
+      result: sim.result,
+      revision: revision,
+      changes: objects,
+      rules: sim.fired,
+      events: sim.events,
+      mail: Enum.map(sim.mail, fn {to, name, delay} -> %{to: to, name: name, after: delay} end),
+      subscriptions: sim.subscriptions,
+      basis: sim.basis
+    }
+  end
+
+  defp run_action(db, action, params, basis \\ nil) do
     {db, action} =
       case authority(db) do
         {database, []} -> {database, normalize(action)}
         {database, grants} -> {database, {:granted, grants, normalize(action)}}
       end
+
+    # La base resta la busta più esterna.
+    action = if basis, do: {:expecting, basis, action}, else: action
 
     case Native.execute(db, action, params) do
       {:ok, result, revision, :wake} ->
@@ -588,6 +694,10 @@ defmodule EntiaDB do
          {:ok, ops} <- checked(fn -> Enum.map(ops, &write_op/1) end),
          {:ok, revision, _} <- command(db, {:write, ops, config[:atomic], grants}) do
       Enum.each(acked, &EntiaDB.Runtime.acked(&1.lease, &1.id))
+
+      if Enum.any?(ops, &(elem(&1, 0) in [:send, :schedule])),
+        do: EntiaDB.Runtime.wake(db)
+
       {:ok, revision}
     end
   end
@@ -611,6 +721,31 @@ defmodule EntiaDB do
   end
 
   defp write_op({:ack, %EntiaDB.Message{lease: lease, id: id}}), do: {:ack, lease.object, id}
+
+  defp write_op({:schedule, action, target, opts}) do
+    opts =
+      Keyword.validate!(opts, [
+        :after,
+        :at,
+        :key,
+        :expires_after,
+        :priority,
+        :require,
+        params: %{}
+      ])
+
+    delay =
+      case {opts[:after], opts[:at]} do
+        {ms, nil} when is_integer(ms) and ms >= 0 -> ms
+        {nil, at} when is_integer(at) -> max(at - System.system_time(:millisecond), 0)
+        {nil, nil} -> 0
+        _ -> raise ArgumentError, "use one of after: or at:"
+      end
+
+    {:schedule, action, target, Map.new(opts[:params]), delay, opts[:key], opts[:expires_after],
+     opts[:priority], opts[:require]}
+  end
+
   defp write_op(op), do: op
 
   @typedoc "Una lease o più lease dello stesso database: l'autorità di chi scrive."
@@ -762,6 +897,51 @@ defmodule EntiaDB do
   def aggregate_value(db, name, group_key) do
     with {:ok, values} <- aggregate_value(db, name), do: {:ok, Map.get(values, group_key)}
   end
+
+  @doc """
+  Pianifica l'azione registrata `action` su `target` (`$self`): il motore la
+  esegue alla scadenza, senza processi in attesa. Opzioni: `after:` o `at:`
+  (ms), `key:` (la stessa chiave sostituisce la pianificazione; predefinita
+  azione e oggetto), `expires_after:` (ms dall'ora: oltre si scarta),
+  `priority:` (a parità di scadenza prima la più alta), `require:` (condizione
+  EAL verificata nella stessa transazione: se è falsa la pianificazione si
+  scarta senza effetti) e `params:`. La voce si rimuove nello stesso commit
+  degli effetti, quindi l'azione non si esegue mai due volte. Si può pianificare
+  anche dentro `write/3` con `{:schedule, action, target, opts}`.
+
+      EntiaDB.schedule(db, :complete_journey, ship, after: 30_000,
+        require: ~s|ship(42).status = "travelling"|, key: "journey:42")
+  """
+  @spec schedule(db(), atom() | String.t(), identity(), keyword()) ::
+          {:ok, revision()} | {:error, Error.t()}
+  def schedule(db, action, target, opts \\ []),
+    do: write(db, [{:schedule, action, target, opts}])
+
+  @doc """
+  Chiave della cella di un gruppo spaziale (`DEFINE SPATIAL GROUP … CELL size`)
+  che contiene il punto, come la calcola il motore: `"cx:cy"`.
+
+      {:ok, ships} = EntiaDB.members(db, {:nearby, EntiaDB.spatial_cell(120, -30, 100)})
+  """
+  @spec spatial_cell(number(), number(), number()) :: String.t()
+  def spatial_cell(x, y, size) when is_number(x) and is_number(y) and size > 0,
+    do: "#{floor(x / size)}:#{floor(y / size)}"
+
+  @doc """
+  Le celle che un cerchio di centro `{x, y}` e raggio `radius` può toccare:
+  per osservare la prossimità si sottoscrivono i loro gruppi e si filtra per
+  distanza.
+  """
+  @spec spatial_cells(number(), number(), number(), number()) :: [String.t()]
+  def spatial_cells(x, y, radius, size) when radius >= 0 and size > 0 do
+    for cx <- floor((x - radius) / size)..floor((x + radius) / size)//1,
+        cy <- floor((y - radius) / size)..floor((y + radius) / size)//1,
+        do: "#{cx}:#{cy}"
+  end
+
+  @doc "Annulla la pianificazione con questa chiave."
+  @spec cancel_schedule(db(), String.t()) :: {:ok, revision()} | {:error, Error.t()}
+  def cancel_schedule(db, key), do: write(db, [{:cancel_schedule, key}])
 
   @doc "Le parti di un'istanza di attore: i membri del suo gruppo `MEMBERS`."
   def actor_members(db, {:actor, _, _} = actor), do: read(db, {:actor_members, actor})

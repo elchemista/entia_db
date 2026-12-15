@@ -34,6 +34,10 @@ pub enum Slot {
     LeaseEpoch,
     /// `DEFINE GROUP nome BY … WITHIN tipo`: il tipo che contiene il gruppo.
     Within(String),
+    /// `DEFINE SPATIAL GROUP nome …`.
+    Spatial(String),
+    /// `SCHEDULE ACTION … KEY "chiave"`.
+    Scheduled(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +104,33 @@ pub enum Definition {
     },
     /// Il tipo che contiene un gruppo a chiave (`WITHIN`).
     Within(String),
+    /// Gruppo spaziale: celle di lato `cell` sulle coordinate `x`, `y`.
+    Spatial {
+        types: Vec<String>,
+        x: String,
+        y: String,
+        cell: f64,
+    },
+    Scheduled(Box<Scheduled>),
+}
+
+/// Azione registrata da eseguire a una scadenza, nel motore, con `$self`
+/// uguale a `target`. La stessa chiave sostituisce la pianificazione.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Scheduled {
+    pub action: String,
+    pub target: Identity,
+    pub params: crate::Params,
+    pub due: i64,
+    /// Oltre questo istante non si esegue più.
+    pub expires: Option<i64>,
+    /// A parità di scadenza, prima la priorità più alta.
+    pub priority: i64,
+    /// Condizione EAL controllata nella stessa transazione: se è falsa la
+    /// pianificazione si scarta senza effetti.
+    pub require: Option<String>,
+    pub attempts: u32,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,8 +213,11 @@ impl Definition {
                 | (Slot::Actor(_), Self::Actor { .. })
                 | (Slot::LeaseEpoch, Self::Version(_))
                 | (Slot::Within(_), Self::Within(_))
+                | (Slot::Spatial(_), Self::Spatial { .. })
+                | (Slot::Scheduled(_), Self::Scheduled(_))
         ) && !matches!(self, Self::Temporal(clock) if clock.step<=0)
             && !matches!(self, Self::Policy(p) | Self::GroupPolicy(p, _) | Self::Actor { mailbox: p, .. } if !p.valid())
+            && !matches!(self, Self::Spatial { cell, .. } if !(cell.is_finite() && *cell > 0.0))
         {
             Ok(())
         } else {

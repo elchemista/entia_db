@@ -40,6 +40,7 @@ pub const CODES: &[&str] = &[
     "mixed_persistence",
     "keyed_group",
     "owner_required",
+    "stale_simulation",
     "lease_expired",
     "lease_busy",
     "not_ready",

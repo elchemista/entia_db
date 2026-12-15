@@ -164,6 +164,33 @@ fn write_op(t: &Term, db: &Database, appended: &mut BTreeSet<Identity>) -> Resul
             fields(map)?,
             if *delay == Term::Nil { 0 } else { integer(delay)? },
         )),
+        (Some("schedule"), [action, target, params, after, key, expires, priority, require]) => {
+            let params = match params {
+                Term::Nil => Params::new(),
+                other => fields(other)?
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), Param::Value(v)))
+                    .collect(),
+            };
+            let decl = crate::ast::ScheduleDecl {
+                action: name(action)?,
+                target: decode::identity(target)?,
+                key: match key {
+                    Term::Nil => None,
+                    k => Some(name(k)?),
+                },
+                after_ms: integer(after)?,
+                expires_ms: if *expires == Term::Nil { None } else { Some(integer(expires)?) },
+                priority: if *priority == Term::Nil { 0 } else { integer(priority)? },
+                require: match require {
+                    Term::Nil => None,
+                    Term::Str(s) => Some(s.clone()),
+                    _ => return Err(invalid("require must be EAL text")),
+                },
+            };
+            Ok(WriteOp::Schedule(Box::new(decl), params))
+        }
+        (Some("cancel_schedule"), [key]) => Ok(WriteOp::CancelSchedule(name(key)?)),
         (Some("ack"), [id, seq]) => Ok(WriteOp::Ack(
             decode::identity(id)?,
             u64::try_from(integer(seq)?).map_err(|_| invalid("negative message id"))?,

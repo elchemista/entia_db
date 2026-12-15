@@ -177,6 +177,30 @@ impl Validator {
                 check_name_len(name, "message name")?;
                 self.assigns(fields, "message field")
             }
+            StmtKind::Schedule(sch) => {
+                check_name_len(&sch.action, "action name")?;
+                self.target(&sch.target)?;
+                self.expr(&sch.delay.0)?;
+                self.assigns(&sch.params, "schedule parameter")?;
+                if sch.params.iter().any(|(n, _)| n == "self") {
+                    return Err(Error::new(
+                        "invalid_param",
+                        Phase::Validate,
+                        "`self` is the scheduled object and cannot be a parameter",
+                    ));
+                }
+                if let Some(src) = &sch.require {
+                    crate::parser::parse_action(&format!("REQUIRE {src}"))?;
+                }
+                for e in [&sch.key, &sch.priority].into_iter().flatten() {
+                    self.expr(e)?;
+                }
+                if let Some((e, _)) = &sch.expires {
+                    self.expr(e)?;
+                }
+                Ok(())
+            }
+            StmtKind::CancelSchedule(key) => self.expr(key),
             StmtKind::ForEach { ty, var, group, body } => {
                 if let Some(ty) = ty {
                     check_name_len(ty, "type name")?;

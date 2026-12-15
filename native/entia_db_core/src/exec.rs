@@ -140,6 +140,9 @@ pub struct Tx<'a, S: ReadState> {
     group_reads: RefCell<BTreeMap<Group, Vec<Identity>>>,
     /// Membri visitati da `FOR EACH` e riduzioni in tutta l'azione.
     visits: std::cell::Cell<usize>,
+    /// Budget dell'azione: lavoro svolto e byte prodotti dalle espressioni.
+    work: std::cell::Cell<usize>,
+    bytes: std::cell::Cell<usize>,
     pub fired: Vec<Fired>,
     pub(crate) jobs: Vec<crate::db::catalog::Job>,
     pub writes: BTreeMap<Identity, Option<Record>>,
@@ -149,6 +152,9 @@ pub struct Tx<'a, S: ReadState> {
     pub deleted: BTreeSet<Identity>,
     pub events: Vec<Event>,
     pub mail: Vec<(Identity, String, Fields, i64)>,
+    /// Pianificazioni e annullamenti, nel catalogo con il commit.
+    pub schedules: Vec<(crate::ast::ScheduleDecl, Params)>,
+    pub cancels: Vec<String>,
     pub output: PendingOutput,
 }
 
@@ -166,6 +172,8 @@ impl<'a, S: ReadState> Tx<'a, S> {
             reads: RefCell::new(BTreeMap::new()),
             group_reads: RefCell::new(BTreeMap::new()),
             visits: std::cell::Cell::new(0),
+            work: std::cell::Cell::new(0),
+            bytes: std::cell::Cell::new(0),
             fired: Vec::new(),
             jobs: Vec::new(),
             writes: BTreeMap::new(),
@@ -173,6 +181,8 @@ impl<'a, S: ReadState> Tx<'a, S> {
             deleted: BTreeSet::new(),
             events: Vec::new(),
             mail: Vec::new(),
+            schedules: Vec::new(),
+            cancels: Vec::new(),
             output: PendingOutput::None,
         }
     }
@@ -210,6 +220,7 @@ impl<'a, S: ReadState> Tx<'a, S> {
             ));
         }
         self.visits.set(visits);
+        self.charge(ids.len())?;
         Ok(ids.into_iter().collect())
     }
 
@@ -419,12 +430,41 @@ impl<'a, S: ReadState> Tx<'a, S> {
                     .push((identity.clone(), name.clone(), payload.clone(), *delay));
                 Ok(())
             }
-            // Le conferme diventano modifiche del catalogo (Database::write_with).
-            WriteOp::Ack(..) => Ok(()),
+            // Conferme e pianificazioni diventano modifiche del catalogo
+            // (Database::write_with).
+            WriteOp::Ack(..) | WriteOp::Schedule(..) | WriteOp::CancelSchedule(_) => Ok(()),
         }
     }
 
+    /// Addebita lavoro all'azione: oltre il budget, `limit_exceeded`.
+    fn charge(&self, units: usize) -> Result<()> {
+        let work = self.work.get().saturating_add(units);
+        if work > limits::MAX_ACTION_WORK {
+            return Err(exec_err("limit_exceeded", "the action exceeded its work budget"));
+        }
+        self.work.set(work);
+        Ok(())
+    }
+
+    fn charge_bytes(&self, v: &Value) -> Result<()> {
+        let n = match v {
+            Value::Str(s) => s.len(),
+            Value::Bytes(b) => b.len(),
+            _ => return Ok(()),
+        };
+        let bytes = self.bytes.get().saturating_add(n);
+        if bytes > limits::MAX_ACTION_BYTES {
+            return Err(exec_err(
+                "limit_exceeded",
+                "the action produced too much temporary data",
+            ));
+        }
+        self.bytes.set(bytes);
+        Ok(())
+    }
+
     fn stmt(&mut self, kind: &StmtKind) -> Result<()> {
+        self.charge(1)?;
         match kind {
             StmtKind::Require(e) => match self.eval(e)? {
                 Value::Bool(true) => Ok(()),
@@ -606,6 +646,82 @@ impl<'a, S: ReadState> Tx<'a, S> {
                 self.mail.push((id, name.clone(), payload, *delay_ms));
                 Ok(())
             }
+            StmtKind::Schedule(sch) => {
+                let target = self.target(&sch.target)?;
+                let ms = |tx: &Self, (e, unit): &(Expr, i64)| -> Result<i64> {
+                    match tx.eval(e)? {
+                        Value::Int(n) if n >= 0 => n
+                            .checked_mul(*unit)
+                            .ok_or_else(|| exec_err("overflow", "schedule delay overflow")),
+                        Value::Float(x) if x >= 0.0 && x.is_finite() => Ok((x * *unit as f64) as i64),
+                        other => Err(exec_err(
+                            "type_error",
+                            format!(
+                                "a schedule delay must be a non-negative number, got {}",
+                                other.type_name()
+                            ),
+                        )),
+                    }
+                };
+                let after_ms = ms(self, &sch.delay)?;
+                let expires_ms = sch.expires.as_ref().map(|d| ms(self, d)).transpose()?;
+                let key = match &sch.key {
+                    None => None,
+                    Some(e) => match self.eval(e)? {
+                        Value::Str(k) => Some(k.to_string()),
+                        Value::Int(n) => Some(n.to_string()),
+                        other => {
+                            return Err(exec_err(
+                                "type_error",
+                                format!("a schedule key must be a string, got {}", other.type_name()),
+                            ))
+                        }
+                    },
+                };
+                let priority = match &sch.priority {
+                    None => 0,
+                    Some(e) => match self.eval(e)? {
+                        Value::Int(n) => n,
+                        other => {
+                            return Err(exec_err(
+                                "type_error",
+                                format!("a schedule priority must be an integer, got {}", other.type_name()),
+                            ))
+                        }
+                    },
+                };
+                let mut params = Params::new();
+                for (name, e) in &sch.params {
+                    params.insert(name.clone(), Param::Value(self.eval(e)?));
+                }
+                self.schedules.push((
+                    crate::ast::ScheduleDecl {
+                        action: sch.action.clone(),
+                        target,
+                        key,
+                        after_ms,
+                        expires_ms,
+                        priority,
+                        require: sch.require.clone(),
+                    },
+                    params,
+                ));
+                Ok(())
+            }
+            StmtKind::CancelSchedule(key) => {
+                let key = match self.eval(key)? {
+                    Value::Str(k) => k.to_string(),
+                    Value::Int(n) => n.to_string(),
+                    other => {
+                        return Err(exec_err(
+                            "type_error",
+                            format!("a schedule key must be a string, got {}", other.type_name()),
+                        ))
+                    }
+                };
+                self.cancels.push(key);
+                Ok(())
+            }
             StmtKind::ForEach { ty, var, group, body } => {
                 let group = self.group(group)?;
                 let previous = self.bindings.clone();
@@ -725,6 +841,7 @@ impl<'a, S: ReadState> Tx<'a, S> {
     }
 
     pub fn eval(&self, e: &Expr) -> Result<Value> {
+        self.charge(1)?;
         let v =
             match e {
                 Expr::Lit(v) => v.clone(),
@@ -810,6 +927,7 @@ impl<'a, S: ReadState> Tx<'a, S> {
                 Expr::Reduce { op, ty, field, group } => self.reduce(op, ty.as_deref(), field.as_deref(), group)?,
             };
         check_value(&v).map_err(|e| e.with_phase(Phase::Execute))?;
+        self.charge_bytes(&v)?;
         Ok(v)
     }
 

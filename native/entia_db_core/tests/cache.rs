@@ -11,6 +11,7 @@ fn cache_cursor_bounds_work_and_uses_live_rows_without_extending_the_scan() {
     }
     let spec = WatchSpec {
         selector: Selector::Type("fleet".into()),
+        related: Vec::new(),
         fields: Some(vec!["hp".into()]),
         filter: None,
         on: EventMask::ALL,

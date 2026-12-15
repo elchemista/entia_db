@@ -251,6 +251,30 @@ impl Clock {
 }
 
 impl Database {
+    /// Token delle lease con un messaggio già dovuto e ritardo in ms del
+    /// prossimo: il runtime consegna solo a questi proprietari. Sola lettura,
+    /// non campiona i campi temporali.
+    pub fn ready_mail(&self) -> (Vec<String>, Option<u64>) {
+        let (t, instant) = (now(), Instant::now());
+        let mut ready = Vec::new();
+        let mut next: Option<u64> = None;
+        for (id, lease) in &self.actors.leases {
+            if lease.inflight.is_some() || lease.deadline <= instant {
+                continue;
+            }
+            let Some(((due, _), _)) = self.actors.queues.get(id).and_then(|q| q.first_key_value()) else {
+                continue;
+            };
+            if *due <= t {
+                ready.push(lease.token.clone());
+            } else {
+                let delay = (*due - t) as u64;
+                next = Some(next.map_or(delay, |n| n.min(delay)));
+            }
+        }
+        (ready, next)
+    }
+
     // Solo le scadenze e le viste osservate richiedono un risveglio.
     pub fn delay(&self) -> Option<u64> {
         let t = now();
@@ -270,6 +294,7 @@ impl Database {
             .into_iter()
             .chain(sample)
             .chain(self.next_job().map(|(due, _)| due))
+            .chain(self.next_schedule())
             .min()
             .map(|at| at.saturating_sub(t).max(0) as u64)
             .into_iter()

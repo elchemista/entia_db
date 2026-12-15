@@ -275,6 +275,7 @@ impl Database {
                 groups,
                 actors,
                 aggregates,
+                spatial,
                 policies,
             } => {
                 let (mut changes, edits, tree) = self.stage_groups(groups, &actors)?;
@@ -300,6 +301,9 @@ impl Database {
                         CommitKind::Strongest,
                     )?);
                     self.views.hierarchy = tree;
+                }
+                if !spatial.is_empty() {
+                    outcomes.push(self.define_spatial(spatial)?);
                 }
                 if !aggregates.is_empty() {
                     let mut edits = Edits::new();

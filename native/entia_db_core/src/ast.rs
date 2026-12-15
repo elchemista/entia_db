@@ -151,6 +151,12 @@ pub enum StmtKind {
         target: Target,
         fields: Option<Vec<String>>,
     },
+    /// `SCHEDULE ACTION nome FOR oggetto AFTER espr unità [WITH a = espr, …]
+    /// [REQUIRE espr] [KEY espr] [EXPIRES AFTER espr unità] [PRIORITY espr]`:
+    /// pianifica l'azione registrata nello stesso commit dell'azione corrente.
+    Schedule(Box<ScheduleStmt>),
+    /// `CANCEL SCHEDULE espr`: annulla la pianificazione con quella chiave.
+    CancelSchedule(Expr),
     /// `FOR EACH [tipo] $x IN group g(k) DO … END`: le istruzioni per ogni
     /// membro del gruppo, in ordine di identità.
     ForEach {
@@ -322,6 +328,7 @@ pub enum CatalogStmt {
         groups: Vec<KeyedDecl>,
         actors: Vec<ActorDecl>,
         aggregates: Vec<AggregateDecl>,
+        spatial: Vec<SpatialDecl>,
         policies: Vec<PolicyDecl>,
     },
 }
@@ -341,6 +348,43 @@ pub struct ActorDecl {
     /// L'attore le legge; ogni parte decide da sé se entrare o uscire.
     pub members: Option<String>,
     pub mailbox: crate::db::catalog::Policy,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduleStmt {
+    pub action: String,
+    pub target: Target,
+    /// Ritardo: espressione e millisecondi per unità.
+    pub delay: (Expr, i64),
+    pub params: Assigns,
+    /// Testo EAL della condizione, ricompilato all'esecuzione con `$self`
+    /// e i parametri `WITH`.
+    pub require: Option<String>,
+    pub key: Option<Expr>,
+    pub expires: Option<(Expr, i64)>,
+    pub priority: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduleDecl {
+    pub action: String,
+    pub target: crate::value::Identity,
+    pub key: Option<String>,
+    pub after_ms: i64,
+    pub expires_ms: Option<i64>,
+    pub priority: i64,
+    pub require: Option<String>,
+}
+
+/// `DEFINE SPATIAL GROUP nome FOR tipi USING x, y CELL lato`: ogni oggetto
+/// sta nel gruppo `nome("cx:cy")` della cella che contiene le sue coordinate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpatialDecl {
+    pub name: String,
+    pub types: Vec<String>,
+    pub x: String,
+    pub y: String,
+    pub cell: f64,
 }
 
 /// `DEFINE AGGREGATE nome OP [campo] [BY campo] OVER GROUP g(chiave) | g(*)`.

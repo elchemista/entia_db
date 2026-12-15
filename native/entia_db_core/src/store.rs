@@ -28,7 +28,9 @@ use crate::subscription::Change;
 use crate::value::{Identity, Record};
 
 mod backup;
+mod memory;
 pub use backup::{verify_backup, BackupInfo};
+pub use memory::MemoryStorage;
 
 pub const FORMAT_VERSION: u64 = 2;
 

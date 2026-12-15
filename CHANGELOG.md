@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+- **Delivery outside the database lock.** Notifications are queued in
+  revision order during the commit and sent afterwards without holding the
+  database lock: a slow delivery no longer blocks the next commit.
+  `open(…, max_pending: n)` sets a window for direct subscriptions without
+  their own (`max_pending: :infinity` opts out).
+- **Ready-queue runtime.** A wake-up asks Rust once for the owners with a due
+  message (`{:ready}`) instead of peeking every lease. Lease expiries are kept
+  in an ordered set.
+- **Action budgets.** At most 1,000,000 units of work and 64 MiB of
+  temporary strings and binaries per action, rules included.
+- **Spatial groups.** `DEFINE SPATIAL GROUP nearby FOR ship USING x, y CELL
+  500` keeps objects in the group of their cell. `DB.spatial_cell/3` and
+  `DB.spatial_cells/4` compute the keys to subscribe to.
+- **Scheduled actions.** `SCHEDULE ACTION … FOR … AFTER …` with `WITH`,
+  `REQUIRE`, `KEY`, `EXPIRES AFTER`, `PRIORITY`, and `CANCEL SCHEDULE`, as
+  EAL statements in actions and rules (expressions and parameters allowed);
+  `DB.schedule/4`, `DB.cancel_schedule/2` and `{:schedule, …}` in `write/3`.
+  Removed in the same commit as the effects: never runs twice.
+- **Explain.** `DB.explain/3`: changes with field and group differences,
+  rules, events, messages and notified subscriptions, plus a `basis` for
+  `execute(db, action, params, expect: basis)`, which fails with
+  `:stale_simulation` if the state read has changed.
+- **Fork.** `DB.fork/1`: an isolated, RAM-only copy to try actions on.
+- **Views that follow relations.** `subscribe(…, related: [alias: {relation,
+  :outgoing | :incoming, fields}])` adds `alias.field` to rows and sends
+  deltas when the related object changes.
+
 - **Nested groups.** `DEFINE GROUP fleet BY fleet_id FOR ship WITHIN fleet`:
   members inherit the keyed groups of their container object, over several
   levels, and follow it in the same commit when it changes group. Ownership

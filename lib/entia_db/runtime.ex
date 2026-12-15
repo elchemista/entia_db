@@ -3,6 +3,11 @@ defmodule EntiaDB.Runtime do
   # Un timer per istanza. Lo stato durevole e il controllo delle lease restano in Rust.
   # Il processo esiste solo finché ha lavoro: senza lease né scadenze termina,
   # così non tiene viva un'istanza che l'applicazione ha abbandonato.
+  #
+  # Un risveglio costa una chiamata `{:ready}`: Rust restituisce i token delle
+  # lease con un messaggio dovuto e il ritardo del prossimo. Le scadenze delle
+  # lease stanno in un insieme ordinato. Il lavoro non cresce con il numero di
+  # proprietari senza messaggi.
   use GenServer, restart: :transient
   alias EntiaDB.{Lease, Message}
 
@@ -65,7 +70,10 @@ defmodule EntiaDB.Runtime do
   end
 
   @impl true
-  def init(db), do: {:ok, %{db: db, owners: %{}, timer: nil}, {:continue, :refresh}}
+  def init(db),
+    do:
+      {:ok, %{db: db, owners: %{}, tokens: %{}, expiries: :gb_sets.new(), timer: nil},
+       {:continue, :refresh}}
 
   @impl true
   # Chi avvia il processo gli invia subito una chiamata o un risveglio: la
@@ -87,7 +95,7 @@ defmodule EntiaDB.Runtime do
         }
 
         s = forget(s, obj)
-        {:reply, {:ok, lease}, refresh(put_in(s.owners[obj], owner))}
+        {:reply, {:ok, lease}, refresh(track(s, obj, owner))}
 
       error ->
         GenServer.cast(self(), :wake)
@@ -98,7 +106,9 @@ defmodule EntiaDB.Runtime do
   def handle_call({:renew, lease, ms}, _, s) do
     case EntiaDB.command(s.db, {:claim, lease.object, ms, lease.token}) do
       {:ok, _, _} ->
-        {:reply, {:ok, lease}, refresh(put_in(s.owners[lease.object].expires, now() + ms))}
+        owner = s.owners[lease.object]
+        s = %{s | expiries: :gb_sets.delete_any({owner.expires, lease.object}, s.expiries)}
+        {:reply, {:ok, lease}, refresh(track(s, lease.object, %{owner | expires: now() + ms}))}
 
       error ->
         {:reply, error, s}
@@ -164,12 +174,84 @@ defmodule EntiaDB.Runtime do
 
   defp settle(s), do: {:noreply, s}
 
+  defp track(s, id, owner) do
+    %{
+      s
+      | owners: Map.put(s.owners, id, owner),
+        tokens: Map.put(s.tokens, owner.lease.token, id),
+        expiries: :gb_sets.add({owner.expires, id}, s.expiries)
+    }
+  end
+
   defp forget(s, id) do
-    if owner = s.owners[id], do: Process.demonitor(owner.monitor, [:flush])
-    %{s | owners: Map.delete(s.owners, id)}
+    case s.owners[id] do
+      nil ->
+        s
+
+      owner ->
+        Process.demonitor(owner.monitor, [:flush])
+
+        %{
+          s
+          | owners: Map.delete(s.owners, id),
+            tokens: Map.delete(s.tokens, owner.lease.token),
+            expiries: :gb_sets.delete_any({owner.expires, id}, s.expiries)
+        }
+    end
   end
 
   defp now, do: System.monotonic_time(:millisecond)
+
+  defp earliest(delays), do: delays |> Enum.reject(&is_nil/1) |> Enum.min(fn -> nil end)
+
+  # Rilascia le lease scadute, dalla più vecchia.
+  defp expire(s) do
+    if :gb_sets.is_empty(s.expiries) do
+      s
+    else
+      {expires, id} = :gb_sets.smallest(s.expiries)
+
+      if expires <= now() do
+        EntiaDB.command(s.db, {:release, id, s.owners[id].lease.token})
+        expire(forget(s, id))
+      else
+        s
+      end
+    end
+  end
+
+  defp next_expiry(s) do
+    if :gb_sets.is_empty(s.expiries) do
+      nil
+    else
+      {expires, _} = :gb_sets.smallest(s.expiries)
+      max(1, expires - now())
+    end
+  end
+
+  # Consegna il messaggio dovuto al proprietario di una lease pronta.
+  defp deliver(token, s) do
+    with id when id != nil <- s.tokens[token],
+         %{sent: nil} = owner <- s.owners[id] do
+      case EntiaDB.command(s.db, {:peek, id, token}) do
+        {:ok, {:mail, n, name, payload}, _} ->
+          send(
+            owner.pid,
+            {:entia_db, %Message{lease: owner.lease, id: n, name: name, payload: payload}}
+          )
+
+          put_in(s.owners[id].sent, n)
+
+        {:error, %{code: code}} when code in [:closed, :lease_expired] ->
+          forget(s, id)
+
+        _ ->
+          s
+      end
+    else
+      _ -> s
+    end
+  end
 
   defp refresh(s) do
     if s.timer, do: Process.cancel_timer(s.timer)
@@ -182,39 +264,18 @@ defmodule EntiaDB.Runtime do
         _ -> 1000
       end
 
+    s = expire(s)
+
     {s, wait} =
-      Enum.reduce(s.owners, {s, delay}, fn {id, owner}, {state, wait} ->
-        expires = max(1, owner.expires - now())
+      case EntiaDB.Native.execute(s.db, :ready, nil) do
+        {:ok, {:ready, tokens, next}} ->
+          s = Enum.reduce(tokens, s, &deliver/2)
+          {s, earliest([delay, next, next_expiry(s), if(tokens != [], do: 1000)])}
 
-        cond do
-          owner.expires <= now() ->
-            EntiaDB.command(s.db, {:release, id, owner.lease.token})
-            {forget(state, id), wait}
-
-          owner.sent != nil ->
-            {state, min(wait, expires)}
-
-          true ->
-            case EntiaDB.command(s.db, {:peek, id, owner.lease.token}) do
-              {:ok, {:mail, n, name, payload}, _} ->
-                send(
-                  owner.pid,
-                  {:entia_db, %Message{lease: owner.lease, id: n, name: name, payload: payload}}
-                )
-
-                {put_in(state.owners[id].sent, n), min(wait, expires)}
-
-              {:ok, {:pending, ms}, _} ->
-                {state, min(wait, min(ms, expires))}
-
-              {:error, %{code: code}} when code in [:closed, :lease_expired] ->
-                {forget(state, id), wait}
-
-              _ ->
-                {state, min(wait, 1000)}
-            end
-        end
-      end)
+        # Database chiuso o errore: il ritardo di after_commit decide (nil se chiuso).
+        _ ->
+          {s, delay}
+      end
 
     timer = if wait, do: :erlang.start_timer(min(wait, 4_294_967_295), self(), :tick)
     %{s | timer: timer}

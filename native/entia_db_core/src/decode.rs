@@ -540,6 +540,7 @@ pub fn watch(selector: &Term, opts: &Term) -> Result<WatchSpec> {
     };
     let mut spec = WatchSpec {
         selector,
+        related: Vec::new(),
         filter: None,
         fields: None,
         on: EventMask::ALL,
@@ -560,6 +561,28 @@ pub fn watch(selector: &Term, opts: &Term) -> Result<WatchSpec> {
         }
         match key_name {
             "fields" => spec.fields = Some(name_list(v, "fields").map_err(|e| e.with_phase(Phase::Subscribe))?),
+            // `related: [alias: {relazione, :outgoing | :incoming, [campi]}]`.
+            "related" => {
+                for (alias, def) in pairs(v, "related").map_err(|e| e.with_phase(Phase::Subscribe))? {
+                    let Term::Tuple(parts) = def else {
+                        return Err(sel_err("`related` expects {relation, :outgoing | :incoming, fields}"));
+                    };
+                    let [kind, dir, fields] = parts.as_slice() else {
+                        return Err(sel_err("`related` expects {relation, :outgoing | :incoming, fields}"));
+                    };
+                    let outgoing = match dir.as_name() {
+                        Some("outgoing") => true,
+                        Some("incoming") => false,
+                        _ => return Err(sel_err("relation direction must be :outgoing or :incoming")),
+                    };
+                    spec.related.push(crate::subscription::Related {
+                        alias: name(alias, "related")?,
+                        kind: name(kind, "related")?,
+                        outgoing,
+                        fields: name_list(fields, "related").map_err(|e| e.with_phase(Phase::Subscribe))?,
+                    });
+                }
+            }
             "where" => match v {
                 Term::Tuple(fv) if fv.len() == 3 => {
                     let value = scalar(&fv[2]).ok_or_else(|| sel_err("expected a scalar"))?;
