@@ -68,9 +68,14 @@ pub struct Related {
 }
 
 impl Related {
-    /// Prefisso dei gruppi di arco che dalla riga portano all'oggetto collegato.
-    fn forward(&self) -> String {
-        format!("\0{}\0{}\0", if self.outgoing { "in" } else { "out" }, self.kind)
+    /// Stessa scelta per la proiezione e per l'indice, anche quando
+    /// diversi archi dello stesso tipo partono dalla stessa riga.
+    pub(crate) fn peer(&self, row: &Record) -> Option<Identity> {
+        let dir = if self.outgoing { "\0in\0" } else { "\0out\0" };
+        row.groups.iter().find_map(|g| {
+            let ty = g.name.strip_prefix(dir)?.strip_prefix(&self.kind)?.strip_prefix('\0')?;
+            Some(Identity::new(ty, g.key.clone()))
+        })
     }
 
     /// Prefisso dei gruppi di arco che dall'oggetto collegato tornano alle righe.
@@ -104,6 +109,20 @@ impl Selector {
 }
 
 impl WatchSpec {
+    /// Un filtro su un alias viene valutato dopo aver seguito gli archi.
+    /// Anche una riga oggi esclusa può entrare se cambia il peer.
+    pub(crate) fn related_field(&self, name: &str) -> bool {
+        self.related.iter().any(|rel| {
+            name.strip_prefix(&rel.alias)
+                .and_then(|tail| tail.strip_prefix('.'))
+                .is_some_and(|field| rel.fields.iter().any(|f| f == field))
+        })
+    }
+
+    pub(crate) fn local_filter(&self) -> Option<&(String, Value)> {
+        self.filter.as_ref().filter(|(field, _)| !self.related_field(field))
+    }
+
     pub(crate) fn predicate(&mut self, op: &str, field: String, value: Value) -> crate::error::Result<()> {
         if op == "eq" {
             self.filter = Some((field, value));
@@ -338,7 +357,7 @@ pub struct Subscription {
     pub delivery: Delivery,
     /// Chiave di condivisione: sottoscrizioni con la stessa specifica e la
     /// stessa modalità ricevono delta identici, calcolati una sola volta.
-    pub(crate) share_key: String,
+    pub(crate) share_key: Arc<str>,
 }
 
 impl Subscription {
@@ -348,17 +367,27 @@ impl Subscription {
             id,
             spec,
             delivery,
-            share_key,
+            share_key: share_key.into(),
         }
     }
 
     /// L'oggetto fa parte della vista?
     pub fn visible(&self, identity: &Identity, record: &Record) -> bool {
+        self.matches(identity, record, true)
+    }
+
+    /// Solo condizioni decidibili sulla riga, prima di leggere le relazioni.
+    pub(crate) fn matches_source(&self, identity: &Identity, record: &Record) -> bool {
+        self.matches(identity, record, false)
+    }
+
+    fn matches(&self, identity: &Identity, record: &Record, augmented: bool) -> bool {
         if let Selector::Where { field, op, value, .. } = &self.spec.selector {
-            if !record
-                .fields
-                .get(field)
-                .is_some_and(|v| crate::db::views::matches(v, op, value))
+            if (augmented || !self.spec.related_field(field))
+                && !record
+                    .fields
+                    .get(field)
+                    .is_some_and(|v| crate::db::views::matches(v, op, value))
             {
                 return false;
             }
@@ -379,18 +408,21 @@ impl Subscription {
                 y_field,
             } => {
                 let coord = |f: &str| record.fields.get(f).and_then(crate::db::views::number);
+                let deferred = !augmented && (self.spec.related_field(x_field) || self.spec.related_field(y_field));
                 &identity.ty == ty
-                    && coord(x_field)
-                        .zip(coord(y_field))
-                        .is_some_and(|(a, b)| (a - x).hypot(b - y) <= *radius)
+                    && (deferred
+                        || coord(x_field)
+                            .zip(coord(y_field))
+                            .is_some_and(|(a, b)| (a - x).hypot(b - y) <= *radius))
             }
             Selector::Where { .. } | Selector::Events(_) => false,
         };
-        selected
-            && match &self.spec.filter {
-                None => true,
-                Some((field, value)) => record.fields.get(field).is_some_and(|v| v.lang_eq(value)),
-            }
+        let filter = if augmented {
+            self.spec.filter.as_ref()
+        } else {
+            self.spec.local_filter()
+        };
+        selected && filter.is_none_or(|(field, value)| record.fields.get(field).is_some_and(|v| v.lang_eq(value)))
     }
 
     fn projection(&self) -> Option<&[String]> {
@@ -422,13 +454,7 @@ impl Subscription {
         }
         let mut fields = (*record.fields).clone();
         for rel in &self.spec.related {
-            let prefix = rel.forward();
-            let peer = record.groups.iter().find_map(|g| {
-                g.name
-                    .strip_prefix(prefix.as_str())
-                    .map(|ty| Identity::new(ty, g.key.clone()))
-            });
-            let peer = peer.as_ref().and_then(lookup);
+            let peer = rel.peer(record).as_ref().and_then(lookup);
             for f in &rel.fields {
                 let v = peer.and_then(|p| p.fields.get(f)).cloned().unwrap_or(Value::Null);
                 fields.insert(format!("{}.{f}", rel.alias), v);
@@ -469,14 +495,6 @@ impl Subscription {
         }
         // Con relazioni: anche le righe collegate a un oggetto cambiato.
         let changed: HashMap<&Identity, &Change> = entry.changes.iter().map(|c| (&c.identity, c)).collect();
-        let before = |id: &Identity| match changed.get(id) {
-            Some(c) => c.before.as_ref(),
-            None => now(id),
-        };
-        let after = |id: &Identity| match changed.get(id) {
-            Some(c) => c.after.as_ref(),
-            None => now(id),
-        };
         let mut rows: BTreeSet<Identity> = changed.keys().map(|id| (*id).clone()).collect();
         for ch in &entry.changes {
             for rel in &self.spec.related {
@@ -490,10 +508,32 @@ impl Subscription {
                 }
             }
         }
+        self.related_changes(instance, entry.revision, &rows, &changed, now)
+    }
+
+    /// Per il replay si ricostruiscono le righe dagli archi storici.
+    /// Per i commit live le fornisce direttamente l'indice inverso.
+    pub(crate) fn related_changes<'a>(
+        &self,
+        instance: u64,
+        revision: u64,
+        rows: &BTreeSet<Identity>,
+        changed: &HashMap<&Identity, &'a Change>,
+        now: Lookup<'a>,
+    ) -> Vec<RowChange> {
+        let before = |id: &Identity| match changed.get(id) {
+            Some(c) => c.before.as_ref(),
+            None => now(id),
+        };
+        let after = |id: &Identity| match changed.get(id) {
+            Some(c) => c.after.as_ref(),
+            None => now(id),
+        };
+        let mut out = Vec::new();
         for id in rows {
-            let b = before(&id).map(|r| self.augment(r, &before));
-            let a = after(&id).map(|r| self.augment(r, &after));
-            self.diff(instance, entry.revision, &id, b.as_deref(), a.as_deref(), &mut out);
+            let b = before(id).map(|r| self.augment(r, &before));
+            let a = after(id).map(|r| self.augment(r, &after));
+            self.diff(instance, revision, id, b.as_deref(), a.as_deref(), &mut out);
         }
         out
     }

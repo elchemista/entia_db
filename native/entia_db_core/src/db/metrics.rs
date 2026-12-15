@@ -62,9 +62,14 @@ impl Database {
     pub fn metrics(&self) -> &Metrics {
         &self.metrics
     }
-    pub fn diagnostics(&self) -> [(&'static str, u64); 10] {
+    pub fn diagnostics(&self) -> [(&'static str, u64); 14] {
+        let [objects, dependencies, candidates, rows] = self.subs.diagnostics();
         let failed = self.jobs.len() - self.ready_jobs.len();
         [
+            objects,
+            dependencies,
+            candidates,
+            rows,
             ("pending_jobs", (self.jobs.len() - failed) as u64),
             ("failed_jobs", failed as u64),
             ("buffered_objects", self.persistence.pending_count() as u64),

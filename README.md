@@ -604,6 +604,14 @@ they were not written.
 direction. Related fields are named `alias.field` and work in `where:` and
 `fields:`. A replay with `since:` reads related objects at their current state.
 
+For live updates, EntiaDB indexes each related object by the views and rows
+that read it. Changing a commander rechecks only the ships that follow that
+commander through this index. A ship hidden by the status filter stays in
+the index so it can enter the view when the commander becomes active.
+Identical views with the same delivery mode share the index entries until
+the last listener leaves. Each published revision updates the links, even
+when several revisions share one disk write.
+
 ### Resume from a snapshot
 
 ```elixir
@@ -1547,6 +1555,8 @@ are approximate upper bounds from power-of-two histogram buckets, capped at
 | Metrics | Meaning |
 | --- | --- |
 | `physical_writes`, `batches`, `batched_commits`, `max_batch`, `max_batch_bytes` | Physical commit writes, batch count, logical commits in batches, largest batch count and estimated bytes |
+| `related_objects`, `related_dependencies` | Current number of followed objects and distinct links from those objects to view rows |
+| `related_candidates`, `related_rows` | Cumulative relational views and rows evaluated for live updates, counted once per revision before listener delivery |
 | `commit_queue`, `commit_queue_bytes`, `commit_queue_peak_bytes`, `commit_overloaded` | Waiting requests, current and peak estimated bytes, admission rejections |
 | `publish_us`, `pipeline_waits`, `pipeline_wait_us`, `due_advances` | Publication time, waits and time on the batch condition variable, requests that detected due timers |
 | `delivery_workers`, `delivery_lanes`, `delivery_backlog`, `delivery_bytes`, `delivery_peak_bytes`, `resyncs` | Workers started, lanes with work, messages and estimated bytes including active sends, peak bytes, subscriptions closed for resync |
@@ -1667,6 +1677,7 @@ Run these commands from the repository root.
 | `mix test` | Run the Elixir API and Rustler integration tests. |
 | `MIX_ENV=test mix run bench/reads.exs` | Compare point reads, batches, JSON, ETF and ETS loading with in-memory synthetic data. |
 | `MIX_ENV=test mix run bench/overlay.exs` | Compare one-request and adaptive batches on a shared counter with rules, groups, history, delivery and mail. |
+| `MIX_ENV=test mix run bench/related.exs` | Check routing and measure in-memory writes with 1, 1,000 and 100,000 distinct relational subscriptions. |
 | `MIX_ENV=test mix run bench/commit.exs` | Measure concurrent durable and buffered writes, contention, reads during fsync and delivery (files under `tmp/`, not tmpfs). |
 | `mix test --only crash` | Kill a separate BEAM with `kill -9` while it writes and check durability and atomicity on reopen. |
 | `mix test --only load` | Deliver messages among 100,000 idle leases. |

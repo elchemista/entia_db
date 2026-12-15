@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Relational subscriptions.** A reverse index routes live changes to the
+  affected view rows. Identical subscriptions share dependencies. New
+  metrics expose index size and the number of views and rows evaluated.
 - **Transactional overlay.** Dependent EAL actions and native writes,
   including append, can share one redb transaction. Each keeps its own
   revision, results, side effects and replay entries. Aggregate rows follow

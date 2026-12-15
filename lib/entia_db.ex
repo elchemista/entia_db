@@ -490,6 +490,9 @@ defmodule EntiaDB do
 
     * `:fields` — campi da consegnare (solo selettore strutturato);
     * :where — {campo, valore} oppure {operatore, campo, valore} con eq, ne, lt, le, gt o ge
+    * `:related` — segue le relazioni, ad esempio
+      `[leader: {:commander, :outgoing, [:name]}]`. Usa `"leader.name"`
+      in `:fields` e `:where`. Con `:incoming` segue il verso opposto.
     * `:on` — sottoinsieme di `[:enter, :change, :exit]` (solo strutturato);
     * :delivery — :delta (predefinito), :reference, :binary (ETF) o :materialized
     * :max_pending — finestra di messaggi inclusi gli snapshot, confermati con demand/2

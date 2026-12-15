@@ -617,3 +617,43 @@ fn group_overhead_against_direct_commits() {
         grouped.as_secs_f64() * 1e6 / n as f64
     );
 }
+
+#[test]
+fn relational_routes_change_only_when_each_revision_is_published() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(&dir);
+    run(&mut db, "ATOMIC CREATE ship(1) WITH hp = 5 CREATE pilot(1) WITH v = 1 CREATE pilot(2) WITH v = 2 LINK ship(1) TO pilot(1) AS commander END");
+    let mut spec = Database::parse_watch("WATCH ship").unwrap();
+    spec.related.push(subscription::Related {
+        alias: "leader".into(),
+        kind: "commander".into(),
+        outgoing: true,
+        fields: vec!["v".into()],
+    });
+    db.subscribe(spec, Delivery::Delta, None).unwrap();
+    let switch = "ATOMIC UNLINK ship(1) FROM pilot(1) AS commander LINK ship(1) TO pilot(2) AS commander END";
+    let sim = run(&mut db, &format!("SIMULATE {switch}"));
+    assert!(matches!(sim.output, Output::Simulation { subscriptions: 1, .. }));
+    let req = action(&db, switch);
+    db.begin_group();
+    staged(db.stage_request(req));
+    drop(db.take_group().unwrap().unwrap());
+    assert!(db.end_group(false).is_empty());
+    assert_eq!(metric(&db, "related_candidates"), 0);
+    assert_eq!(run(&mut db, "SET pilot(1).v TO 3").notifications.len(), 1);
+    assert!(run(&mut db, "SET pilot(2).v TO 4").notifications.is_empty());
+
+    let requests = [switch, "SET pilot(2).v TO 5", "SET pilot(1).v TO 6"].map(|s| action(&db, s));
+    db.begin_group();
+    for req in requests {
+        staged(db.stage_request(req));
+    }
+    db.take_group().unwrap().unwrap().write().unwrap();
+    let outcomes = db.end_group(true);
+    assert_eq!(
+        outcomes.iter().map(|o| o.notifications.len()).collect::<Vec<_>>(),
+        [1, 1, 0]
+    );
+    assert_eq!(metric(&db, "related_candidates"), 3);
+    assert_eq!(metric(&db, "related_dependencies"), 1);
+}

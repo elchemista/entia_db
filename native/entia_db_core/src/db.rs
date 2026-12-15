@@ -40,7 +40,7 @@ mod migration;
 pub use metrics::Metrics;
 mod behavior;
 mod watchers;
-use watchers::Watchers;
+use watchers::Subscriptions;
 mod admission;
 pub mod catalog;
 mod command;
@@ -310,7 +310,7 @@ pub struct Database {
     revision: u64,
     // Successione contigua di commit terminante a `revision`, ricaricabile dal catalogo.
     history: VecDeque<LogEntry>,
-    subs: BTreeMap<u64, Subscription>,
+    subs: Subscriptions,
     views: views::Views,
     actors: actors::Actors,
     behavior: behavior::Behavior,
@@ -334,12 +334,6 @@ pub struct Database {
     /// Cresce a ogni modifica del catalogo (regole, indici, viste, schemi,
     /// politiche): una proposta calcolata con un catalogo diverso si riesegue.
     catalog_epoch: u64,
-    by_type: HashMap<String, Watchers>,
-    by_object: HashMap<Identity, Watchers>,
-    by_group: HashMap<Group, Watchers>,
-    event_subs: BTreeSet<u64>,
-    /// Sottoscrizioni con `related`: candidate per ogni commit con modifiche.
-    related_subs: BTreeSet<u64>,
 }
 
 impl Database {
@@ -384,7 +378,7 @@ impl Database {
             // Revisioni pubblicate e perse in un arresto non si riusano.
             revision: loaded.revision.max(loaded.reserved),
             history: VecDeque::new(),
-            subs: BTreeMap::new(),
+            subs: Subscriptions::default(),
             views: views::Views::default(),
             actors: actors::Actors::default(),
             behavior: behavior::Behavior::default(),
@@ -402,11 +396,6 @@ impl Database {
             inflight_owners: None,
             metrics: Metrics::default(),
             catalog_epoch: 0,
-            by_type: HashMap::new(),
-            by_object: HashMap::new(),
-            by_group: HashMap::new(),
-            event_subs: BTreeSet::new(),
-            related_subs: BTreeSet::new(),
         };
         for (identity, record) in loaded.objects {
             for g in &record.groups {
@@ -711,10 +700,10 @@ impl Database {
                 events,
             };
             let subscriptions = self
-                .notifications_for(&entry)
-                .iter()
-                .map(|n| n.subscription)
-                .collect::<BTreeSet<_>>()
+                .subs
+                .notifications(self.instance, &entry, &self.subs.route(&entry), &|id| {
+                    self.objects.get(id)
+                })
                 .len();
             return Ok(Proposal::Done(Outcome {
                 output: Output::Simulation {
@@ -1361,7 +1350,11 @@ impl Database {
         self.views.clear_staged();
         self.views
             .publish_totals(&entry.changes[object_count..], &mut self.groups);
-        let notifications = self.notifications_for(&entry);
+        let targets = self.subs.route(&entry);
+        self.subs.update(&targets);
+        let notifications = self
+            .subs
+            .notifications(self.instance, &entry, &targets, &|id| self.objects.get(id));
         self.metrics
             .record(started.elapsed(), object_count, notifications.len());
         // Riusa le stesse versioni immutabili delle notifiche, senza serializzarle.
@@ -1502,70 +1495,6 @@ impl Database {
         })
     }
 
-    fn notifications_for(&self, entry: &LogEntry) -> Vec<Notification> {
-        let mut candidates = BTreeSet::new();
-        for ch in &entry.changes {
-            for row in ch.before.iter().chain(ch.after.iter()) {
-                if let Some(w) = self.by_type.get(ch.identity.ty.as_str()) {
-                    w.candidates(row, &mut candidates);
-                }
-                if let Some(w) = self.by_object.get(&ch.identity) {
-                    w.candidates(row, &mut candidates);
-                }
-                for group in &row.groups {
-                    if let Some(w) = self.by_group.get(group) {
-                        w.candidates(row, &mut candidates);
-                    }
-                }
-            }
-        }
-        if !entry.events.is_empty() {
-            candidates.extend(&self.event_subs);
-        }
-        // Le viste con relazioni cambiano anche quando cambia un oggetto collegato.
-        if !entry.changes.is_empty() {
-            candidates.extend(&self.related_subs);
-        }
-        // Sottoscrizioni con la stessa specifica ricevono gli stessi delta:
-        // proiezioni, riferimenti ed ETF compresso si calcolano una volta.
-        let mut shared: HashMap<&str, usize> = HashMap::new();
-        let mut groups: Vec<&Subscription> = Vec::new();
-        let mut owner: Vec<(u64, usize)> = Vec::with_capacity(candidates.len());
-        for id in candidates {
-            let sub = &self.subs[&id];
-            let index = *shared.entry(sub.share_key.as_str()).or_insert_with(|| {
-                groups.push(sub);
-                groups.len() - 1
-            });
-            owner.push((id, index));
-        }
-        let instance = self.instance;
-        let work = entry.changes.len().max(1) * groups.len();
-        let now = |id: &Identity| self.objects.get(id);
-        let computed: Vec<Vec<RowChange>> = if groups.len() > 1 && work >= PARALLEL_MIN_WORK {
-            groups
-                .par_iter()
-                .map(|sub| sub.changes_for(instance, entry, &now))
-                .collect()
-        } else {
-            groups
-                .iter()
-                .map(|sub| sub.changes_for(instance, entry, &now))
-                .collect()
-        };
-        owner
-            .into_iter()
-            .filter(|(_, index)| !computed[*index].is_empty())
-            .map(|(id, index)| Notification {
-                subscription: id,
-                message: Message::Delta {
-                    revision: entry.revision,
-                    changes: computed[index].clone(),
-                },
-            })
-            .collect()
-    }
-
     /// Serve un passo dei timer prima della prossima operazione? Controllo
     /// economico, eseguibile sotto un lock di lettura. Il flush delle
     /// scritture buffered non c'entra: lo esegue il worker con
@@ -1608,8 +1537,10 @@ impl Database {
             ty, x, x_field, radius, ..
         } = spec.selector.base()
         {
-            if let Some(ids) = self.views.between(ty, x_field, x - radius, x + radius) {
-                return ids;
+            if !spec.related_field(x_field) {
+                if let Some(ids) = self.views.between(ty, x_field, x - radius, x + radius) {
+                    return ids;
+                }
             }
         }
         self.candidate_set(spec).into_iter().flatten().cloned().collect()
@@ -1632,7 +1563,7 @@ impl Database {
             Selector::Type(ty) | Selector::Region { ty, .. } => self.views.types.get(ty),
             Selector::Events(_) | Selector::Where { .. } => None,
         };
-        if let (Some(ty), Some((field, value))) = (typed, &spec.filter) {
+        if let (Some(ty), Some((field, value))) = (typed, spec.local_filter()) {
             if let Some(set) = self.views.index_set(ty, field, value) {
                 if set.map_or(0, |s| s.len()) < ids.map_or(0, |s| s.len()) {
                     ids = set;
@@ -1725,24 +1656,7 @@ impl Database {
                 });
             }
         }
-        match sub.index_key() {
-            IndexKey::Type(ty) => {
-                self.by_type.entry(ty).or_default().insert(&sub);
-            }
-            IndexKey::Object(identity) => {
-                self.by_object.entry(identity).or_default().insert(&sub);
-            }
-            IndexKey::Group(group) => {
-                self.by_group.entry(group).or_default().insert(&sub);
-            }
-            IndexKey::Events => {
-                self.event_subs.insert(id);
-            }
-        }
-        if !sub.spec.related.is_empty() {
-            self.related_subs.insert(id);
-        }
-        self.subs.insert(id, sub);
+        self.register(sub);
         Ok((
             id,
             messages
@@ -1757,22 +1671,6 @@ impl Database {
 
     /// Interrompe una sottoscrizione. Restituisce `false` se non esiste.
     pub fn unsubscribe(&mut self, id: u64) -> bool {
-        let Some(sub) = self.subs.remove(&id) else { return false };
-        self.related_subs.remove(&id);
-        match sub.index_key() {
-            IndexKey::Type(ty) => remove_index(&mut self.by_type, &ty, &sub),
-            IndexKey::Object(identity) => remove_index(&mut self.by_object, &identity, &sub),
-            IndexKey::Group(group) => remove_index(&mut self.by_group, &group, &sub),
-            IndexKey::Events => {
-                self.event_subs.remove(&id);
-            }
-        }
-        true
-    }
-}
-
-fn remove_index<K: std::hash::Hash + Eq>(map: &mut HashMap<K, Watchers>, key: &K, sub: &Subscription) {
-    if map.get_mut(key).is_some_and(|set| set.remove(sub)) {
-        map.remove(key);
+        self.subs.remove(id)
     }
 }

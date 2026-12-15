@@ -29,7 +29,7 @@ impl Database {
             ));
         }
         let (id, _) = self.subscribe(spec, Delivery::Delta, Some(self.revision))?;
-        let spec = &self.subs[&id].spec;
+        let spec = &self.subs.get(&id).expect("cache subscription").spec;
         let last = match spec.selector.base() {
             Selector::Object(id) => Some(id.clone()),
             _ => self.candidate_set(spec).and_then(|set| set.last()).cloned(),
