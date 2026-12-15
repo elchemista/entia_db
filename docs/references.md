@@ -182,11 +182,11 @@ snapshot.
 
 With `persistent_history: true`, the window is also kept in the catalog. On
 reopening, only the contiguous revisions up to the last recorded one are
-recovered. The [history capacity](../README.md#size-the-history-ring) limits
+recovered. The [history capacity](guide.md#size-the-history-ring) limits
 the instance's commits. Resources kept by clients and messages already sent
 to the BEAM have an independent lifecycle.
 
-**[Optional ETS cache](../README.md#stream-a-view-into-ets).** The worker
+**[Optional ETS cache](guide.md#stream-a-view-into-ets).** The worker
 subscribes at the current revision and scans ordered candidates up to an
 initial upper bound, resuming after the last key on each page. It holds
 one page at a time. Rust enqueues a marker under the delivery lock and

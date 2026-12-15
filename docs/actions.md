@@ -184,7 +184,7 @@ to its own policy, so a crash can leave only part of the command on disk.
 Both modes validate and publish one revision in memory. The Elixir AST
 accepts `{:atomic, statements}`, `{:atomic, :strongest, statements}` and
 `{:atomic, :relaxed, statements}`. See the
-[recovery example](../README.md#mixed-transactions).
+[recovery example](guide.md#mixed-transactions).
 
 | Statement | Form |
 | --- | --- |
