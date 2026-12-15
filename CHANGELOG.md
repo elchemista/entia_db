@@ -2,6 +2,63 @@
 
 ## Unreleased
 
+- **Background flush and fewer fsyncs.** The runtime worker writes
+  buffered rows outside the database lock, so reads and buffered commits no
+  longer stall behind a disk sync. A durable commit writes earlier buffered
+  rows in its own transaction (one fsync instead of two). Each flush reserves
+  revision numbers in a separate `reserved` meta key, so later buffered
+  commits stay off the disk. A failed flush requeues its rows. A database
+  resource collected without `close/1` still flushes. Commits with only
+  events skip the disk when their revision is already reserved.
+
+- **Persistence in EAL.** `DEFINE TYPE` and `DEFINE GROUP` persist
+  type defaults and explicit group policies in the catalog. Existing
+  rows can change policy. A downgrade to memory requires `FORCE`.
+  Mixed writes now default to `ATOMIC STRONGEST`: persistent rows take
+  the strongest policy, `MEMORY` rows never reach the disk. Use `ATOMIC RELAXED` or
+  `write/3` with `atomic: false` for per-object durability and possible
+  partial recovery. Rust callers constructing an `Action` directly
+  should set `relaxed: false` for the default.
+
+- **Streaming ETS views.** `cache/3` and `open/2` with `caches:` load one
+  page at a time alongside ordered deltas. Views support names, async
+  loading, optional compression, consistent multi-row reads and a sync
+  barrier. Existing `cache: :ets` subscriptions keep their defaults.
+- **Opaque bytes and ETF.** `bytes/1` and `etf/1` store opaque fields.
+  Ecto supports per-field ETF encoding and still reads JSON rows. Files
+  containing byte values require a version that supports the new type.
+- **Read performance.** Bounded point and reference reads try the normal
+  scheduler. Field maps are built in one operation. Batches reuse encoded
+  field names. `fetch/3` and `EntiaDB.Ecto.get_many/3` read many keys of
+  one type in order.
+
+- **Post-commit callbacks.** `EntiaDB.watch/4` and `EntiaDB.Watch.handle/3`
+  let a GenServer update its own protected ETS view. A lost delivery window
+  triggers a fresh subscription and a reload.
+
+- **Batch index lookups.** `find_many/4` reads multiple simple or composite
+  keys from a single revision, skipping duplicate keys and missing rows.
+
+- **Reopening existing schemas.** `index/4` accepts `if_not_exists: true`
+  to reuse an identical definition. `EntiaDB.Ecto.prepare/3` uses it and
+  still reports a uniqueness mismatch. Ecto reads also recover the primary
+  key of objects created by EAL.
+
+- **Ecto schemas as objects.** `EntiaDB.Ecto` (requires the optional `ecto`
+  dependency) maps a schema struct to an EntiaDB object and back: type =
+  source, key = primary key, one field per schema field. Timestamps are
+  stored as integer microseconds; maps, arrays and embeds as JSON; nil fields
+  are omitted. `insert/2` and `update/3` validate changesets and check
+  versions; `fetch`, `find` and `all` return structs with their versions;
+  `put_op/1`, `delete_op/1` and `expect/2` build `write/2` batches. It does
+  not run Ecto queries.
+- **Bulk reads and optimistic batch writes.** `fetch/2`, `find/4` and
+  `scan/2` return `{key, version, fields}` rows under a read lock, so they
+  run in parallel. `write/2` applies `:put`, `:patch` and `:delete`
+  operations in one commit, after `{:expect, identity, version}` checks on
+  the committed state. It accepts up to 4,096 modified objects, with no
+  statement limit. Rules, indexes and subscriptions react as for
+  `execute/3`. In Rust: `Database::write` with `WriteOp`.
 - **Persistent history.** `persistent_history: true` keeps the window of
   commits, events, and view deltas in redb. `since` and `at/3` resume from
   the contiguous window even after a restart. The default mode stays RAM.

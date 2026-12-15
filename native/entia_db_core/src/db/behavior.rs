@@ -178,6 +178,7 @@ impl Database {
             Arc::new(self.prepare(Action {
                 mode: Mode::Execute,
                 atomic: true,
+                relaxed: false,
                 stmts,
             })?)
         } else {

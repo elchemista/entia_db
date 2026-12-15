@@ -14,7 +14,7 @@ hub sees an exit, the new hub sees an arrival, and a battery gauge receives just
 the new charge. All three updates carry the same revision.
 
 EntiaDB runs inside your BEAM application. Elixir processes submit actions and
-receive messages through a [six-function Rustler interface](lib/entia_db/native.ex).
+receive messages through a [Rustler interface](lib/entia_db/native.ex).
 The Rust engine owns the objects, executes transactions, maintains indexes and
 views, and stores durable state in redb. [Rules](#rules) written in the same
 language let the database react to its own changes, for example reserving
@@ -25,7 +25,7 @@ tree. EntiaDB is a single-node library. A remote server, distributed replication
 and built-in access control are outside the current implementation.
 
 [Quick start](#quick-start) · [Actions](#actions-and-transactions) ·
-[Views](#groups-relations-and-views) · [Subscriptions](#subscriptions-and-replay) ·
+[Views](#groups-relations-and-views) · [Subscriptions](#subscriptions-and-replay) · [ETS](#stream-a-view-into-ets) ·
 [Rules](#rules) · [Concurrency](#concurrency) · [Actors](#mailboxes-and-leases) · [Time](#time-dependent-fields-and-expiration) ·
 [Dictionaries](#service-dictionaries) ·
 [Storage](#persistence-and-memory) · [Backups](#backup-and-restore) ·
@@ -251,10 +251,73 @@ After a conflict, read again and reconsider the operation. `DB.Ref.to_map/1`
 materializes the projection. `DB.Ref.fetch/2` distinguishes an absent field
 (`:error`) from an excluded field (`:field_not_projected`).
 
+### Read and write many objects
+
+An application that keeps whole records in EntiaDB reads rows with their
+version and commits a batch that checks those versions:
+
+```elixir
+order = DB.object(:order, "o1")
+{:ok, :ok, _} = DB.index(db, :order, :customer)
+{:ok, _rev} = DB.write(db, [{:expect, order, nil}, {:put, order, %{"customer" => "c1", "total" => 10}}])
+{:ok, [{"o1", version, %{"total" => 10}}], _} = DB.fetch(db, [order])
+{:ok, [{"o1", ^version, _}], _} = DB.find(db, :order, :customer, "c1")
+{:ok, [{"o1", ^version, _}], _} = DB.find_many(db, :order, :customer, ["c1", "c2", "c1"])
+{:ok, _rev} = DB.write(db, [{:expect, order, version}, {:patch, order, %{"total" => 11}}])
+{:error, %DB.Error{code: :revision_conflict}} = DB.write(db, [{:expect, order, version}, {:delete, order}])
+{:ok, [_], _} = DB.scan(db, :order)
+```
+
+For one type, pass the type once with `DB.fetch(db, :order, ["o1", "o2", "o1"])`.
+Both forms of `fetch` preserve duplicates and return `nil` for missing rows.
+With the optional Ecto dependency, `DB.Ecto.get_many(db, Order, ids)` returns
+`{:ok, structs}` in the same order. Use `DB.Ecto.fetch/3` for versions.
+
+`find_many/4` traverses simple or composite keys in request order and skips
+repeated keys. Like `fetch/2`, `find/4` and `scan/2`, it holds one shared
+read lock to capture the rows at one revision. Rust releases the lock
+before encoding the result. A `write/2` batch is atomic. Its `:expect` checks run before the writes, and
+`nil` means the object must not exist. `:put` replaces the fields and keeps
+memberships, `:patch` changes some fields, and `:delete` ignores a missing
+object. A batch accepts up to 262,144 distinct writes. See
+[mixed transactions](#mixed-transactions) for crash recovery guarantees.
+
+### Opaque binary and ETF fields
+
+Use `DB.bytes(binary)` for arbitrary bytes, including non-UTF-8 data.
+`DB.etf(term)` wraps `:erlang.term_to_binary/1` for a field that the engine
+can treat as opaque. Reads return the binary itself. Wrap it in `DB.bytes/1`
+again when writing it back. Keep fields used by EAL, indexes and aggregates
+as ordinary scalars.
+
+```elixir
+trip = DB.object(:trip, 1)
+path = %{points: [{1, 2}, {3, 5}]}
+{:ok, _rev} = DB.write(db, [
+  {:put, trip, %{"vehicle" => 12, "trajectory" => DB.etf(path), "digest" => DB.bytes(<<0, 255>>)}}
+])
+{:ok, %{"trajectory" => encoded, "digest" => <<0, 255>>}} = DB.get(db, trip)
+^path = :erlang.binary_to_term(encoded, [:safe])
+```
+
+With `EntiaDB.Ecto`, pass `etf: [:trajectory, :cargo]` to `put_op/2`,
+`insert/3` or `update/4`. For all writes of one schema define
+`def __entia_etf_fields__, do: [:trajectory, :cargo]` in the schema module.
+Choose fields that do not participate in indexes or rules. The default
+keeps the existing JSON encoding. Readers accept both formats, so old rows
+can be updated gradually. ETF preserves the original Elixir values, including
+tuples and atom keys. Reading uses `[:safe]` and requires those atoms to
+exist in the VM.
+
+The NIF retains large, reference-counted binaries across reads and writes.
+Inputs up to 64 bytes are copied into a compact native buffer. Reopened
+native buffers are exposed as resource-backed binaries. Serialization to
+disk, creating the ETF and decoding it in Elixir still cost work.
+
 ### Fields, schemas, and indexes
 
-Fields hold `nil`, booleans, signed 64-bit integers, finite floats, or UTF-8
-strings. Returned maps use string keys. A missing field differs from a field
+Fields hold `nil`, booleans, signed 64-bit integers, finite floats, UTF-8
+strings or opaque bytes. Returned maps use string keys. A missing field differs from a field
 set to `nil`. EAL exposes the identity key as `$vehicle.id`.
 
 ```elixir
@@ -265,7 +328,7 @@ set to `nil`. EAL exposes the identity key as `$vehicle.id`.
 
 Schemas are optional. Declared fields are required, additional fields are
 allowed, and the supported types are `:integer`, `:float`, `:number`, `:string`,
-and `:boolean`. Defining a schema or index checks existing objects. A unique
+`:boolean` and `:bytes`. Defining a schema or index checks existing objects. A unique
 index checks the final state of the batch, so two objects can exchange values
 in one transaction. Numerically equal values such as `1` and `1.0` share a key.
 
@@ -502,12 +565,82 @@ BEAM binary without another payload copy. At 512 bytes and above, the encoder
 tries compression and keeps it only if smaller. `DB.Ref.binary(ref)` gives the
 ETF representation of an existing reference.
 
-With `cache: :ets`, a worker consumes the stream, maintains a compressed ETS
-table, and reloads the snapshot after overflow. Reads are local and can lag a
-commit. The worker needs the complete delta stream, so omit `since`, `on`, and
-other delivery modes. Its default window is 1,024 messages. Unsubscribe when
-finished. Closing the database or losing the subscriber process also releases
-the subscription.
+### Stream a view into ETS
+
+ETS is opt-in. You can start a shared view when you open the database and
+add narrower views on demand. A name is local to one open instance.
+
+```elixir
+{:ok, db} = DB.open("world.redb",
+  caches: [universe: [selector: {:type, :sector}, async: true, batch_size: 256]])
+{:ok, universe} = DB.Cache.fetch(db, :universe)
+{:ok, _rev} = DB.Cache.sync(universe, 10_000)
+
+{:ok, sector} = DB.cache(db, {:sector, 12},
+  name: {:sector, 12}, fields: [:x, :y], compressed: false, batch_size: 64)
+{:ok, positions, rev} = DB.Cache.get_many(sector, [DB.object(:fleet, 1), DB.object(:fleet, 2)])
+first_ten = sector |> DB.Cache.stream(64) |> Enum.take(10)
+:ok = DB.unsubscribe(sector)
+:ok = DB.close(db)
+```
+
+`DB.cache/3` is shorthand for `DB.subscribe/3` with `cache: :ets`. You can
+also pass `cache: {:ets, [compressed: false, batch_size: 128, async: true]}`.
+Each worker owns one protected ETS table with concurrent reads. The defaults
+are compression on, 256 candidates per page and a complete view on return.
+With `async: true`, `Cache.get/2` can see rows as they arrive. A miss may
+mean the row is still loading. Check `Cache.status/1` for state, page count,
+revision and reloads.
+
+The worker registers for deltas first and pulls one page at a time from the
+ordered keys in Rust. Each page is applied in commit order, including when
+objects enter or leave during loading. There is no full snapshot message
+and no dependency on replay history. The default `max_pending` is 1,024
+delta messages. On overflow, the last published generation stays readable
+while a replacement loads. Allow space for both generations during recovery.
+Use complete row subscriptions and omit `since`, `on` and other delivery modes.
+
+Writes always go to Rust. Direct ETS reads can lag a commit. Call
+`Cache.sync/2` after a write to wait for the corresponding revision, even
+if the write only touched another view. `Cache.get_many/2` reads one
+revision and preserves missing rows as `nil`. `Cache.stream/2` enumerates
+live rows lazily and can span revisions. Closing the database, unsubscribing
+or exiting the process that opened the view releases it. Caches are rebuilt
+from the selected rows on each configured open.
+
+### Update an existing ETS view with a callback
+
+Use `EntiaDB.watch/4` inside the GenServer that owns a protected ETS table.
+Register before the first read. EntiaDB sends changes after a successful commit
+and the owner runs the callback in its own mailbox, outside the database lock.
+
+```elixir
+def init({db, sector}) do
+  table = :ets.new(:sectors, [:set, :protected, read_concurrency: true])
+  refresh = fn ->
+    case EntiaDB.get(db, sector) do
+      {:ok, row} -> :ets.insert(table, {sector, row})
+      {:error, %EntiaDB.Error{code: :not_found}} -> :ets.delete(table, sector)
+      {:error, error} -> raise error
+    end
+  end
+
+  watch = EntiaDB.watch(db, sector, [:version], refresh)
+  refresh.()
+  {:ok, %{watch: watch, table: table}}
+end
+
+def handle_info(message, state) do
+  {:noreply, EntiaDB.Watch.handle(message, state)}
+end
+```
+
+For computed views pass `fn change, state -> ... end` and return the new
+GenServer state. The change is a map of selected fields or `:reload` after
+deletion, overflow or reconnection. Make the callback safe to repeat and
+keep gameplay effects in the transaction. A commit can return before ETS
+has caught up. Use `EntiaDB.Watch.close/1` when retiring a view. Exiting the
+owner also releases the subscription.
 
 ## Rules
 
@@ -849,19 +982,102 @@ and backups to that file. Object IDs are relative to the handle. Plans
 and references are bound to an instance. An action cannot span namespaces.
 Applications still control who can open each path.
 
-### Choose durability per type
+### Choose durability by type and group
 
-Set policies with `DB.open(path, persistence: [session: :memory, probe: {:buffered, 100}])`
-or configure a type before creating its objects. Policies persist in the
-catalog.
-
-| Policy | When the write returns | What survives reopening |
-| --- | --- | --- |
-| `:durable` (default) | After the redb commit | Committed state |
-| `{:buffered, ms}` | After the in-memory update | Flushed state. A crash can lose pending writes. |
-| `:memory` | After the in-memory update | No object data of this type |
+Install a plan at startup with one call. EntiaDB validates the declarations
+together, saves them in the catalog and reloads them on reopen. Repeating
+the same plan leaves the revision unchanged.
 
 ```elixir
+{:ok, :ok, _} = DB.execute(db, """
+DEFINE TYPE fleet PERSIST DURABLE
+DEFINE TYPE journey PERSIST BUFFERED 50 MS
+DEFINE TYPE presence PERSIST MEMORY
+DEFINE GROUP fleet PERSIST BUFFERED 50 MS OVERRIDE
+DEFINE GROUP payments PERSIST DURABLE AT LEAST
+""")
+
+{:ok, nil, _} = DB.execute(db, """
+ATOMIC
+  CREATE fleet(42) WITH status = "docked"
+  JOIN fleet(42) TO group fleet(42)
+END
+""")
+
+{:ok, {:buffered, 50}} = DB.persistence(db, DB.object(:fleet, 42))
+```
+
+A type defaults to `DURABLE`. A group declaration applies to all keys of
+an explicit family, such as `fleet(42)` and `fleet(77)`. Dynamic groups
+have no effect. Membership at the end of the action counts, so the example
+above buffers the new fleet immediately. Deletes use the previous membership.
+
+1. If any `OVERRIDE` groups match, the strongest of them replaces the type policy.
+2. Every other group sets a minimum (`AT LEAST`, the default). Joining
+   `payments(9)` makes the example fleet durable even while it belongs to
+   `fleet(42)`. Membership order makes no difference.
+
+| Policy, strongest first | Elixir | When the policy governs the commit |
+| --- | --- | --- |
+| `DURABLE` | `:durable` | Commit to redb before returning, together with earlier buffered writes in the same transaction (one fsync). |
+| `BUFFERED 50 MS` | `{:buffered, 50}` | Return after updating RAM and schedule a flush. A shorter interval wins. |
+| `MEMORY` | `:memory` | Keep the current row in RAM only. It never reaches the disk. |
+
+The flush of buffered writes runs in the background worker (`EntiaDB.Runtime`):
+it takes the pending rows under the lock and writes them after releasing it,
+so reads and buffered commits never wait for the disk. A durable commit
+waits for a flush already in progress, so the file always holds a prefix of
+the commit order. A failed flush puts its rows back in the queue and retries.
+Each flush also reserves a wide range of revision numbers on disk:
+buffered commits then never touch the disk, and after a crash the numbering
+resumes past any revision that was published and lost.
+
+#### Mixed transactions
+
+**`ATOMIC` defaults to `ATOMIC STRONGEST`.** The strongest policy among
+all changed objects, including synchronous rule effects, applies to the
+entire commit. A durable catalog edit such as enqueuing an `AFTER COMMIT`
+job also makes the commit durable. A crash can lose pending buffered
+commits, never one in the middle. `MEMORY` rows stay in RAM even inside a
+durable commit: they do not survive a restart anyway, so saving them would
+add no atomicity.
+
+```sql
+ATOMIC STRONGEST
+  CREATE journey(1) WITH status = "started"
+  CREATE presence(1) WITH online = true
+END
+
+ATOMIC RELAXED
+  CREATE journey(2) WITH status = "started"
+  CREATE presence(2) WITH online = true
+END
+```
+
+After a flush and reopen, both journeys survive and neither presence does.
+`RELAXED` uses each object's own policy. The command still succeeds or
+fails as a unit in RAM, with one revision. **Recovery can contain only
+part of a relaxed command.** The same choice is available through
+`DB.write(db, ops)` and `DB.write(db, ops, atomic: false)`, respectively.
+
+An explicit `JOIN` or `LEAVE` that makes a stored object `MEMORY` removes
+its saved copy. Mailboxes, temporal fields and TTLs require an effective
+`DURABLE` policy.
+
+#### Changing a plan
+
+Changing a declaration applies to existing objects. EntiaDB saves newly
+persistent rows and removes rows that become volatile without changing
+their live versions. Demoting existing rows to `MEMORY` requires explicit
+confirmation on the declaration, for example
+`DEFINE TYPE session PERSIST MEMORY FORCE` or
+`DEFINE GROUP scratch PERSIST MEMORY OVERRIDE FORCE`.
+
+The Elixir helpers use the same catalog. You can also set type policies
+with `DB.open(path, persistence: [session: :memory, probe: {:buffered, 100}])`.
+
+```elixir
+{:ok, :ok, _} = DB.persistence(db, {:group, :fleet}, {:buffered, 50}, mode: :override)
 {:ok, :ok, _} = DB.persistence(db, :session, :memory)
 {:ok, :ok, _} = DB.persistence(db, :probe, {:buffered, 100})
 {:ok, nil, _} = DB.execute(db, "CREATE session(1) WITH online = true")
@@ -878,14 +1094,9 @@ catalog.
 :ok = DB.close(reopened)
 ```
 
-- A write batch must use one persistence policy, including the same buffered
-  interval. Mixed writes return `:mixed_persistence`. Mailboxes, temporal fields,
-  and TTLs require durable objects.
-- Buffered writes coalesce by identity. `DB.flush/1`, `DB.backup/2` and a
-  successful `DB.close/1` save pending changes. Even with volatile objects, the engine
-  may persist catalog entries and revision metadata.
-- The example file remains at `path`. Once closed, remove it with
-  `File.rm!(path)` if you no longer need it.
+Buffered writes coalesce by identity. `DB.flush/1`, `DB.backup/2` and a
+successful `DB.close/1` save pending changes. Even with volatile objects,
+the engine may persist catalog entries and revision metadata.
 
 ### Backup and restore
 
@@ -937,7 +1148,7 @@ Restore only trusted backups, as they contain executable EAL definitions.
   memberships, relations, catalog and any persisted history, services and
   queued rules. Indexes and views rebuild on restore. Timers keep their
   original deadlines and unacknowledged messages can be delivered again.
-- As on reopen, `:memory` objects, RAM-only history, subscriptions, leases,
+- As on reopen, `:memory` objects are absent. RAM-only history, subscriptions, leases,
   prepared plans and instance-local services are absent. Due timers or jobs
   may advance the revision. Start fresh subscriptions after restoring an
   older backup to avoid following cursors from a divergent timeline.
@@ -982,7 +1193,9 @@ log_path = path <> ".replay"
 Only a contiguous suffix ending at the stored revision can be replayed.
 A missing revision requires a fresh snapshot. Buffered entries persist at
 flush and before a following durable commit. A crash can lose buffered
-changes. A `:memory` policy invalidates cursors on reopen, including when
+changes. For a relaxed commit with both durable and buffered writes,
+the replay entry is saved only when the buffered writes reach disk.
+A `:memory` type or group override invalidates cursors on reopen, even when
 persistent history is enabled. Keep volatile types in a separate namespace
 if replay across restarts is required. With disk history off, buffered
 policies also invalidate cursors on reopen. Persisted replay increases
@@ -1057,7 +1270,7 @@ condition is false``.
 The [engine limits](native/entia_db_core/src/value.rs) include 64 KiB of EAL
 text, 256 statements, 256 explicit events, 4,096 modified objects per action,
 1,024 fields per object, 255 bytes per name or string key, and 1 MiB per string
-value. Bind large values as parameters.
+or byte field. Bind large values as parameters.
 
 ## Development
 
@@ -1066,6 +1279,7 @@ Run these commands from the repository root.
 | Command | Purpose |
 | --- | --- |
 | `mix test` | Run the Elixir API and Rustler integration tests. |
+| `MIX_ENV=test mix run bench/reads.exs` | Compare point reads, batches, JSON, ETF and ETS loading with in-memory synthetic data. |
 | `(cd native && cargo test --workspace)` | Exercise the Rust core, storage, and recovery. |
 | `mix check` | Check formatting, run Clippy, and run both test suites. |
 | `(cd native && cargo run --release -p entia_db_core --example memory)` | Measure live Rust allocations with 100,000 objects and a separate history workload. |

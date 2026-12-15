@@ -27,6 +27,7 @@ impl Ord for Scalar {
     fn cmp(&self, b: &Self) -> Cmp {
         match (&self.0, &b.0) {
             (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+            (Value::Bytes(a), Value::Bytes(b)) => a[..].cmp(&b[..]),
             (a, b) => a.lang_cmp(b).unwrap_or_else(|| a.type_name().cmp(b.type_name())),
         }
     }
@@ -131,8 +132,8 @@ impl Views {
             .get(ty)
             .is_some_and(|m| m.iter().any(|(fs, i)| i.unique && fs.iter().any(|f| f == field)))
     }
-    pub fn indexed(&self, ty: &str, fields: &[String]) -> bool {
-        self.indexes.get(ty).is_some_and(|m| m.contains_key(fields))
+    pub fn index_unique(&self, ty: &str, fields: &[String]) -> Option<bool> {
+        self.indexes.get(ty)?.get(fields).map(|index| index.unique)
     }
 
     pub fn check(&self, changes: &[Change]) -> Result<()> {

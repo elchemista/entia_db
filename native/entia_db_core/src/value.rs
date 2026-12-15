@@ -17,6 +17,8 @@ pub enum Value {
     /// Stringa condivisa: copiare un record o una voce dello storico non
     /// duplica il testo.
     Str(#[serde(deserialize_with = "crate::compact::de_text")] Arc<str>),
+    /// Aggiunto in coda per conservare i discriminanti postcard esistenti.
+    Bytes(crate::Bytes),
 }
 
 impl Value {
@@ -32,6 +34,7 @@ impl Value {
             Value::Int(_) => "integer",
             Value::Float(_) => "float",
             Value::Str(_) => "string",
+            Value::Bytes(_) => "bytes",
         }
     }
 
@@ -91,6 +94,7 @@ impl PartialEq for Value {
             (Value::Int(a), Value::Int(b)) => a == b,
             (Value::Float(a), Value::Float(b)) => a.to_bits() == b.to_bits(),
             (Value::Str(a), Value::Str(b)) => a == b,
+            (Value::Bytes(a), Value::Bytes(b)) => a == b,
             _ => false,
         }
     }
@@ -104,6 +108,7 @@ impl fmt::Display for Value {
             Value::Int(i) => write!(f, "{i}"),
             Value::Float(x) => write!(f, "{x}"),
             Value::Str(s) => write!(f, "{s:?}"),
+            Value::Bytes(b) => write!(f, "{b:?}"),
         }
     }
 }
@@ -211,12 +216,15 @@ impl Record {
 pub mod limits {
     pub const MAX_NAME_BYTES: usize = 255;
     pub const MAX_STRING_BYTES: usize = 1 << 20;
+    pub const MAX_BYTES: usize = 1 << 20;
     pub const MAX_TEXT_BYTES: usize = 64 * 1024;
     pub const MAX_STATEMENTS: usize = 256;
     pub const MAX_DEPTH: usize = 32;
     pub const MAX_FIELDS_PER_OBJECT: usize = 1024;
     pub const MAX_EVENTS: usize = 256;
     pub const MAX_TOUCHED_OBJECTS: usize = 4096;
+    /// Explicit bulk writes may import a large, interdependent object graph atomically.
+    pub const MAX_BATCH_OBJECTS: usize = 262_144;
 }
 
 pub fn check_name_len(name: &str, what: &str) -> Result<(), Error> {
@@ -239,6 +247,11 @@ pub fn check_value(value: &Value) -> Result<(), Error> {
             "limit_exceeded",
             Phase::Validate,
             format!("string values are limited to {} bytes", limits::MAX_STRING_BYTES),
+        )),
+        Value::Bytes(b) if b.len() > limits::MAX_BYTES => Err(Error::new(
+            "limit_exceeded",
+            Phase::Validate,
+            format!("byte values are limited to {} bytes", limits::MAX_BYTES),
         )),
         Value::Float(x) if !x.is_finite() => Err(Error::new(
             "type_error",

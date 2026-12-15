@@ -25,6 +25,7 @@ pub enum Slot {
     Composite(String, Vec<String>),
     Service(String),
     Job(u64, u32),
+    GroupPolicy(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +69,7 @@ pub enum Definition {
     Version(u64),
     Service(u64, String),
     Job(Box<Job>),
+    GroupPolicy(Policy, GroupMode),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +104,26 @@ pub enum Policy {
     Buffered(u64),
 }
 
+impl Policy {
+    pub fn strongest(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Durable, _) | (_, Self::Durable) => Self::Durable,
+            (Self::Buffered(a), Self::Buffered(b)) => Self::Buffered(a.min(b)),
+            (Self::Memory, p) | (p, Self::Memory) => p,
+        }
+    }
+
+    fn valid(self) -> bool {
+        !matches!(self, Self::Buffered(ms) if ms == 0 || ms > u32::MAX as u64)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum GroupMode {
+    AtLeast,
+    Override,
+}
+
 impl Definition {
     pub(crate) fn validate_slot(&self, slot: &Slot) -> crate::Result<()> {
         if matches!(
@@ -113,6 +135,7 @@ impl Definition {
                 | (Slot::Temporal(..), Self::Temporal(_))
                 | (Slot::Expires(_), Self::Expires(_))
                 | (Slot::Policy(_), Self::Policy(_))
+                | (Slot::GroupPolicy(_), Self::GroupPolicy(..))
                 | (Slot::Action(_) | Slot::Handler(..), Self::Action(_))
                 | (Slot::Reaction(..), Self::Reaction { .. })
                 | (Slot::Schema(_), Self::Schema(_))
@@ -123,6 +146,7 @@ impl Definition {
                 | (Slot::Service(_), Self::Service(..))
                 | (Slot::Job(..), Self::Job(_))
         ) && !matches!(self, Self::Temporal(clock) if clock.step<=0)
+            && !matches!(self, Self::Policy(p) | Self::GroupPolicy(p, _) if !p.valid())
         {
             Ok(())
         } else {

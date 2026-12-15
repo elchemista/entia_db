@@ -25,6 +25,9 @@ use crate::term::Term;
 use crate::value::{check_name_len, check_value, Group, Identity, Record, Value};
 
 mod actors;
+mod cache;
+pub use cache::{CacheCursor, CachePage};
+pub use persistence::PendingFlush;
 mod after_commit;
 mod metrics;
 mod migration;
@@ -35,6 +38,7 @@ use watchers::Watchers;
 pub mod catalog;
 mod command;
 mod persistence;
+use persistence::CommitKind;
 mod rules;
 pub use rules::{MAX_CASCADE, MAX_FIRINGS, MAX_RULE_STATEMENTS};
 pub(crate) mod views;
@@ -117,6 +121,57 @@ pub struct PendingCommit {
     output: PendingOutput,
 }
 
+/// Operazione di [`Database::write`].
+#[derive(Debug, Clone)]
+pub enum WriteOp {
+    /// L'oggetto deve avere questa versione (`None`: non deve esistere).
+    Expect(Identity, Option<u64>),
+    /// Crea l'oggetto o ne sostituisce tutti i campi. Gruppi e relazioni restano.
+    Put(Identity, crate::value::Fields),
+    /// Aggiorna alcuni campi di un oggetto esistente.
+    Patch(Identity, crate::value::Fields),
+    /// Cancella l'oggetto se esiste.
+    Delete(Identity),
+}
+
+/// Effetti raccolti da una transazione, prima della proposta.
+struct Effects {
+    reads: Vec<(Identity, Option<u64>)>,
+    writes: BTreeMap<Identity, Option<Record>>,
+    jobs: Vec<catalog::Job>,
+    deleted: BTreeSet<Identity>,
+    mail: Vec<(Identity, String, crate::value::Fields, i64)>,
+    events: Vec<Event>,
+    output: PendingOutput,
+    fired: Vec<crate::exec::Fired>,
+}
+
+impl Effects {
+    fn take(mut tx: Tx<'_, HashMap<Identity, Record>>) -> Effects {
+        let reads = tx.take_reads();
+        let Tx {
+            writes,
+            jobs,
+            deleted,
+            mail,
+            events,
+            output,
+            fired,
+            ..
+        } = tx;
+        Effects {
+            reads,
+            writes,
+            jobs,
+            deleted,
+            mail,
+            events,
+            output,
+            fired,
+        }
+    }
+}
+
 /// Esito di [`Database::propose`].
 #[derive(Debug)]
 pub enum Proposal {
@@ -182,14 +237,15 @@ impl Database {
             storage,
             objects: HashMap::with_capacity(loaded.objects.len()),
             groups: HashMap::new(),
-            revision: loaded.revision,
+            // Revisioni pubblicate e perse in un arresto non si riusano.
+            revision: loaded.revision.max(loaded.reserved),
             history: VecDeque::new(),
             subs: BTreeMap::new(),
             views: views::Views::default(),
             actors: actors::Actors::default(),
             behavior: behavior::Behavior::default(),
-            reserved: loaded.revision,
-            persistence: persistence::Persistence::default(),
+            reserved: loaded.reserved.max(loaded.revision),
+            persistence: persistence::Persistence::written(loaded.revision),
             actions: BTreeMap::new(),
             services: BTreeMap::new(),
             schema_versions: BTreeMap::new(),
@@ -243,15 +299,17 @@ impl Database {
         if db
             .persistence
             .policies
-            .values()
-            .any(|p| *p == catalog::Policy::Memory || (!flushed && matches!(p, catalog::Policy::Buffered(_))))
+            .base_policies()
+            .any(|p| p == catalog::Policy::Memory || (!flushed && matches!(p, catalog::Policy::Buffered(_))))
         {
             db.revision = db
                 .revision
                 .checked_add(1)
                 .ok_or_else(|| fail("overflow", "revision exhausted"))?;
-            db.storage.commit(db.revision, &[])?;
+            db.storage
+                .commit_reserved(db.revision, db.revision, &[], &crate::db::catalog::Edits::new())?;
             db.reserved = db.revision;
+            db.persistence.mark_written(db.revision);
         }
         db.load_replay(saved_mode, replay)?;
         Ok(db)
@@ -292,6 +350,11 @@ impl Database {
         self.objects.get(identity)
     }
 
+    /// Lettura puntuale senza prendere il mutex globale dei nomi.
+    pub fn lookup_object(&self, ty: &str, key: crate::Key) -> Option<&Record> {
+        self.object(&Identity::new(crate::compact::Name::temporary(ty), key))
+    }
+
     pub fn object_count(&self) -> usize {
         self.objects.len()
     }
@@ -326,6 +389,12 @@ impl Database {
 
     /// Prepara ed esegue un'azione testuale.
     pub fn execute_text(&mut self, text: &str, params: Params) -> Result<Outcome> {
+        if parser::is_catalog(text) {
+            if !params.is_empty() {
+                return Err(fail("invalid_param", "catalog statements take no parameters"));
+            }
+            return self.catalog_text(text);
+        }
         let plan = self.prepare_text(text)?;
         self.execute(&plan, params)
     }
@@ -409,8 +478,21 @@ impl Database {
         let mut tx = Tx::new(&self.objects, &params);
         tx.run(&plan.action)?;
         self.react(&mut tx)?;
-        let reads = tx.take_reads();
-        let Tx {
+        let effects = Effects::take(tx);
+        self.proposal(effects, params, mode, lease, edits)
+    }
+
+    /// Trasforma gli effetti di una transazione in una proposta di commit.
+    fn proposal(
+        &self,
+        effects: Effects,
+        params: Params,
+        mode: Mode,
+        lease: Option<(&Identity, &str)>,
+        edits: &Edits,
+    ) -> Result<Proposal> {
+        let Effects {
+            reads,
             writes,
             jobs,
             deleted,
@@ -418,8 +500,7 @@ impl Database {
             events,
             output,
             fired,
-            ..
-        } = tx;
+        } = effects;
 
         let mut changes = Vec::new();
         for (identity, after) in writes {
@@ -445,7 +526,7 @@ impl Database {
             let mut edits = edits.clone();
             self.build_edits(&changes, &deleted, mail, &mut edits, lease)?;
             self.schedule_jobs(jobs, &mut edits)?;
-            self.persistence.batch(&changes, &edits)?;
+            self.validate_persistence(&changes, &edits)?;
             self.views.check(&changes)?;
             self.behavior.check(&changes)?;
             let committed = !edits.is_empty() || !changes.is_empty() || !events.is_empty();
@@ -494,6 +575,31 @@ impl Database {
         }))
     }
 
+    /// Applica in un solo commit una scrittura in blocco: controlli di
+    /// versione, oggetti interi o parziali e cancellazioni. Le regole, gli
+    /// indici e le sottoscrizioni reagiscono come per un'azione EAL.
+    ///
+    /// I controlli [`WriteOp::Expect`] valgono sullo stato confermato e
+    /// precedono le scritture, in qualunque ordine compaiano. Un controllo
+    /// fallito restituisce `revision_conflict` e non scrive nulla.
+    pub fn write(&mut self, ops: &[WriteOp]) -> Result<Outcome> {
+        self.write_with(ops, false)
+    }
+
+    /// Con relaxed=true una sola revisione può essere persistita in parti.
+    pub fn write_with(&mut self, ops: &[WriteOp], relaxed: bool) -> Result<Outcome> {
+        let params = Params::new();
+        let mut tx = Tx::new(&self.objects, &params);
+        tx.apply_batch(ops)?;
+        self.react(&mut tx)?;
+        let effects = Effects::take(tx);
+        let edits = Edits::new();
+        match self.proposal(effects, Params::new(), Mode::Execute, None, &edits)? {
+            Proposal::Done(outcome) => Ok(outcome),
+            Proposal::Commit(pending) => self.commit_pending(pending, None, edits, relaxed),
+        }
+    }
+
     /// La proposta è stata calcolata sullo stato attuale?
     fn is_current(&self, pending: &PendingCommit) -> bool {
         pending.epoch == self.catalog_epoch
@@ -508,7 +614,7 @@ impl Database {
         plan: &Plan,
         pending: PendingCommit,
         lease: Option<(&Identity, &str)>,
-        mut edits: Edits,
+        edits: Edits,
     ) -> Result<Outcome> {
         let pending = if self.is_current(&pending) {
             pending
@@ -522,6 +628,17 @@ impl Database {
                 Proposal::Commit(pending) => pending,
             }
         };
+        self.commit_pending(pending, lease, edits, plan.action.relaxed)
+    }
+
+    /// Conferma una proposta già verificata sullo stato corrente.
+    fn commit_pending(
+        &mut self,
+        pending: PendingCommit,
+        lease: Option<(&Identity, &str)>,
+        mut edits: Edits,
+        relaxed: bool,
+    ) -> Result<Outcome> {
         let PendingCommit {
             params,
             mut changes,
@@ -560,7 +677,7 @@ impl Database {
                 notifications: Vec::new(),
             });
         }
-        let result = self.commit(changes, events, edits, output, false)?;
+        let result = self.commit(changes, events, edits, output, CommitKind::transaction(relaxed))?;
         self.persistence.wake |= has_mail;
         for id in deleted {
             self.actors.release(&id);
@@ -652,7 +769,12 @@ impl Database {
             Slot::Action(_) | Slot::Handler(..) | Slot::Reaction(..) | Slot::Rule(_) => {}
             Slot::Policy(ty) => {
                 if let Definition::Policy(policy) = definition {
-                    self.persistence.policies.insert(ty, policy);
+                    self.persistence.policies.types.insert(ty, policy);
+                }
+            }
+            Slot::GroupPolicy(name) => {
+                if let Definition::GroupPolicy(policy, mode) = definition {
+                    self.persistence.policies.groups.insert(name, (policy, mode));
                 }
             }
             _ => self.actors.install(slot, definition),
@@ -665,7 +787,7 @@ impl Database {
         events: Vec<Event>,
         edits: Edits,
         output: Output,
-        virtual_time: bool,
+        kind: CommitKind,
     ) -> Result<Outcome> {
         let started = std::time::Instant::now();
         let new_rev = self
@@ -680,7 +802,7 @@ impl Database {
                 r.version = new_rev;
             }
         }
-        if !virtual_time {
+        if !matches!(kind, CommitKind::Sample) {
             // migrate ha già verificato lo schema sostitutivo su tutti i record.
             if !edits.keys().any(|s| matches!(s, Slot::Schema(_))) {
                 self.behavior.check(&changes)?;
@@ -699,7 +821,7 @@ impl Database {
             self.views.reduce_changes(&mut entry);
         }
         let io = std::time::Instant::now();
-        if let Err(e) = self.persist(&entry, object_count, &edits, virtual_time) {
+        if let Err(e) = self.persist(&entry, object_count, &edits, kind) {
             if derived {
                 self.views.rebuild_totals(&self.objects, &self.groups);
             }
@@ -952,9 +1074,11 @@ impl Database {
     }
 
     /// Serve un passo dei timer prima della prossima operazione? Controllo
-    /// economico, eseguibile sotto un lock di lettura.
+    /// economico, eseguibile sotto un lock di lettura. Il flush delle
+    /// scritture buffered non c'entra: lo esegue il worker con
+    /// [`Database::take_flush`], fuori dal lock, mai chi legge o scrive.
     pub fn needs_advance(&self) -> bool {
-        self.persistence.delay() == Some(0) || self.actors.due(actors::now())
+        self.actors.due(actors::now())
     }
 
     // ---- Sottoscrizioni ----------------------------------------------
@@ -984,10 +1108,9 @@ impl Database {
     }
 
     fn candidates(&self, spec: &WatchSpec) -> Vec<Identity> {
-        let typed = match spec.selector.base() {
-            Selector::Type(ty) | Selector::Region { ty, .. } | Selector::Group { ty: Some(ty), .. } => Some(ty),
-            _ => None,
-        };
+        if let Selector::Object(id) = spec.selector.base() {
+            return vec![id.clone()];
+        }
         if let Selector::Region {
             ty, x, x_field, radius, ..
         } = spec.selector.base()
@@ -996,8 +1119,17 @@ impl Database {
                 return ids;
             }
         }
+        self.candidate_set(spec).into_iter().flatten().cloned().collect()
+    }
+
+    // Insieme ordinato, condiviso con il cursore ETS senza copiare tutte le chiavi.
+    fn candidate_set(&self, spec: &WatchSpec) -> Option<&BTreeSet<Identity>> {
+        let typed = match spec.selector.base() {
+            Selector::Type(ty) | Selector::Region { ty, .. } | Selector::Group { ty: Some(ty), .. } => Some(ty),
+            _ => None,
+        };
         let mut ids = match spec.selector.base() {
-            Selector::Object(id) => return vec![id.clone()],
+            Selector::Object(_) => None,
             Selector::Group { group, .. } => self.groups.get(group),
             Selector::Intersection(groups) => groups
                 .iter()
@@ -1014,7 +1146,7 @@ impl Database {
                 }
             }
         }
-        ids.into_iter().flatten().cloned().collect()
+        ids
     }
 
     fn snapshot_rows(&self, sub: &Subscription) -> Vec<(Identity, Payload)> {

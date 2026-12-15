@@ -3,6 +3,8 @@
 
 pub mod ast;
 pub mod binary;
+mod bytes;
+pub use bytes::Bytes;
 pub mod compact;
 pub mod db;
 pub mod decode;
@@ -18,7 +20,7 @@ pub mod subscription;
 pub mod term;
 pub mod value;
 
-pub use db::{Database, Options, Outcome, Output};
+pub use db::{Database, Options, Outcome, Output, PendingFlush};
 pub use error::{Error, Phase, Pos, Result};
 pub use exec::{Param, Params};
 pub use plan::{ParamUse, Plan};

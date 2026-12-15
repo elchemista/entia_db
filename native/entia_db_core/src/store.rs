@@ -5,12 +5,17 @@
 //!
 //! | Tabella   | Chiave                        | Valore                         |
 //! |-----------|-------------------------------|--------------------------------|
-//! | `meta`    | `format`, `db_id`, `revision` | intero little-endian |
+//! | `meta`    | `format`, `db_id`, `revision`, `reserved` | intero little-endian |
 //! | `objects` | `Identity` in postcard        | `Record` in postcard           |
 //! | `catalog` | `Slot` in postcard            | `Definition` in postcard       |
 //!
 //! Stato corrente e revisione sono scritti nella stessa transazione redb.
 //! Il catalogo può includere la finestra persistente di replay.
+//!
+//! `revision` è l'ultima revisione i cui dati sono su disco. `reserved`, se
+//! presente, è il limite delle revisioni già pubblicate in RAM (scritture
+//! buffered o memory): alla riapertura la numerazione riparte da lì, così una
+//! revisione persa in un arresto non viene mai riusata.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -37,6 +42,8 @@ const LEGACY_LOG: TableDefinition<u64, &[u8]> = TableDefinition::new("log");
 pub struct Loaded {
     pub db_id: u128,
     pub revision: u64,
+    /// Limite delle revisioni pubblicate, almeno `revision`.
+    pub reserved: u64,
     pub objects: Vec<(Identity, Record)>,
 }
 
@@ -66,6 +73,19 @@ pub trait Storage: Send + Sync {
         } else {
             Err(Error::storage("backend does not support a catalog"))
         }
+    }
+    /// Come `commit_all`, annotando nella stessa transazione anche il limite
+    /// `reserved` delle revisioni pubblicate. Un backend senza la chiave
+    /// separata salva il limite come revisione: sicuro, ma interrompe il
+    /// replay alla riapertura.
+    fn commit_reserved(&mut self, revision: u64, reserved: u64, changes: &[Change], edits: &Edits) -> Result<()> {
+        self.commit_all(revision.max(reserved), changes, edits)
+    }
+    /// Un secondo accesso in scrittura allo stesso file, usabile da un altro
+    /// thread fuori dal lock del motore (flush in background). `None` se il
+    /// backend non lo consente: il flush resta sincrono.
+    fn detach(&self) -> Option<Box<dyn Storage>> {
+        None
     }
 }
 
@@ -159,6 +179,10 @@ impl Storage for RedbStorage {
                     let id_bytes = get("db_id")?;
                     loaded.db_id = u128::from_le_bytes(id_bytes.as_slice().try_into().map_err(|_| corrupt("db_id"))?);
                     loaded.revision = read_u64(&get("revision")?).ok_or_else(|| corrupt("revision"))?;
+                    loaded.reserved = match meta.get("reserved").map_err(storage_err)? {
+                        Some(v) => read_u64(v.value()).ok_or_else(|| corrupt("reserved"))?,
+                        None => loaded.revision,
+                    };
                     if version == 1 {
                         // Aggiornamento atomico. Un errore di lettura degli oggetti
                         // annulla anche la rimozione del vecchio registro di replay.
@@ -205,6 +229,24 @@ impl Storage for RedbStorage {
     }
 
     fn commit_all(&mut self, revision: u64, changes: &[Change], edits: &Edits) -> Result<()> {
+        self.write(revision, None, changes, edits)
+    }
+
+    fn commit_reserved(&mut self, revision: u64, reserved: u64, changes: &[Change], edits: &Edits) -> Result<()> {
+        self.write(revision, Some(reserved.max(revision)), changes, edits)
+    }
+
+    fn detach(&self) -> Option<Box<dyn Storage>> {
+        Some(Box::new(RedbStorage {
+            db: Arc::clone(&self.db),
+        }))
+    }
+}
+
+impl RedbStorage {
+    // Una transazione redb, quindi un solo fsync, per dati, catalogo,
+    // revisione e limite delle revisioni pubblicate.
+    fn write(&mut self, revision: u64, reserved: Option<u64>, changes: &[Change], edits: &Edits) -> Result<()> {
         let txn = self.db.begin_write().map_err(storage_err)?;
         {
             if !edits.is_empty() {
@@ -241,6 +283,12 @@ impl Storage for RedbStorage {
             let mut meta = txn.open_table(META).map_err(storage_err)?;
             meta.insert("revision", revision.to_le_bytes().as_slice())
                 .map_err(storage_err)?;
+            // Senza un nuovo limite resta quello già salvato: abbassarlo
+            // potrebbe far riusare revisioni pubblicate prima di un arresto.
+            if let Some(r) = reserved {
+                meta.insert("reserved", r.to_le_bytes().as_slice())
+                    .map_err(storage_err)?;
+            }
         }
         txn.commit().map_err(storage_err)
     }

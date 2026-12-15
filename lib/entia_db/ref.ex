@@ -24,9 +24,16 @@ defmodule EntiaDB.Ref do
   """
   @spec fetch(t(), String.t() | atom()) :: {:ok, term()} | :error | {:error, Error.t()}
   def fetch(ref, field) do
-    case Native.execute(ref, :fetch, to_string(field)) do
+    case read(ref, :fetch, to_string(field)) do
       {:error, details} -> {:error, Error.from_native(details)}
       other -> other
+    end
+  end
+
+  defp read(ref, op, arg) do
+    case Native.try_read(ref, op, nil, arg) do
+      :retry -> Native.execute(ref, op, arg)
+      result -> result
     end
   end
 
@@ -49,7 +56,7 @@ defmodule EntiaDB.Ref do
   @doc "Mappa di tutti i campi inclusi nella proiezione."
   @spec to_map(t()) :: map()
   def to_map(ref) do
-    {:ok, fields} = Native.execute(ref, :fields, nil)
+    {:ok, fields} = read(ref, :fields, nil)
     fields
   end
 

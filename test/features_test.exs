@@ -348,7 +348,7 @@ defmodule EntiaDB.FeaturesTest do
   end
 
   describe "persistenza per tipo" do
-    test "memory si perde, buffered si conserva alla chiusura, i batch misti sono rifiutati",
+    test "memory si perde, buffered si conserva, i batch misti usano la policy più forte",
          %{tmp_dir: dir} do
       path = Path.join(dir, "modes.redb")
       opts = [persistence: [session: :memory, probe: {:buffered, 60_000}]]
@@ -357,14 +357,19 @@ defmodule EntiaDB.FeaturesTest do
       {:ok, _, _} = EntiaDB.execute(db, "CREATE probe(1) WITH v = 1")
       {:ok, _, _} = EntiaDB.execute(db, "CREATE fleet(1) WITH v = 1")
 
-      assert {:error, %Error{code: :mixed_persistence}} =
-               EntiaDB.execute(db, "ATOMIC SET fleet(1).v TO 2 SET session(1).user TO 2 END")
+      assert {:ok, _, _} =
+               EntiaDB.execute(
+                 db,
+                 "ATOMIC SET fleet(1).v TO 2 CREATE session(2) WITH user = 2 END"
+               )
 
       :ok = EntiaDB.close(db)
       {:ok, db} = EntiaDB.open(path, opts)
       assert {:error, %Error{code: :not_found}} = EntiaDB.get(db, {:object, "session", 1})
       assert {:ok, %{"v" => 1}} = EntiaDB.get(db, {:object, "probe", 1})
-      assert {:ok, %{"v" => 1}} = EntiaDB.get(db, {:object, "fleet", 1})
+      assert {:ok, %{"v" => 2}} = EntiaDB.get(db, {:object, "fleet", 1})
+      # MEMORY non va su disco nemmeno dentro un commit durevole.
+      assert {:error, %Error{code: :not_found}} = EntiaDB.get(db, {:object, "session", 2})
       EntiaDB.close(db)
     end
   end

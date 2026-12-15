@@ -91,7 +91,7 @@ impl Database {
                 job.due = actors::now() + 100 * (1i64 << job.attempts);
                 job.error = Some(e.to_string());
                 let edits = Edits::from([(slot, Some(Definition::Job(job)))]);
-                self.commit(vec![], vec![], edits, Output::None, false)?
+                self.commit(vec![], vec![], edits, Output::None, CommitKind::Strongest)?
             }
         };
         Ok((Reply::Pending(self.delay()), out.notifications))

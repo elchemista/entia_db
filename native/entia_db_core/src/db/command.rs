@@ -7,6 +7,9 @@ use std::time::Instant;
 
 pub enum Reply {
     Done,
+    Policy(catalog::Policy),
+    /// Oggetti letti in blocco: `None` per un'identità assente.
+    Records(Vec<Option<(Identity, u64, Arc<Fields>)>>),
     Result(Output),
     Identities(Vec<Identity>),
     Rows(Vec<(Identity, Payload)>),
@@ -29,6 +32,22 @@ fn name(t: &Term) -> Result<String> {
     check_name_len(s, "name")?;
     Ok(s.into())
 }
+fn policy(mode: &Term) -> Result<catalog::Policy> {
+    use catalog::Policy;
+    match mode {
+        Term::Atom(m) if m == "memory" => Ok(Policy::Memory),
+        Term::Atom(m) if m == "durable" => Ok(Policy::Durable),
+        Term::Tuple(pair) if pair.len() == 2 && pair[0].is_atom("buffered") => {
+            let ms = positive(&pair[1])?;
+            if ms > u32::MAX as i64 {
+                return Err(invalid("buffer interval too large"));
+            }
+            Ok(Policy::Buffered(ms as u64))
+        }
+        _ => Err(invalid("expected :memory, :durable or {:buffered, ms}")),
+    }
+}
+
 fn index_fields(t: &Term) -> Result<Vec<String>> {
     let list = if let Term::List(items) = t {
         items.iter().map(name).collect::<Result<Vec<_>>>()?
@@ -87,10 +106,12 @@ fn names(t: &Term) -> Result<BTreeMap<String, String>> {
 }
 fn schema_fields(t: &Term) -> Result<migration::Schema> {
     let schema = names(t)?;
-    if schema
-        .values()
-        .any(|kind| !matches!(kind.as_str(), "integer" | "float" | "number" | "boolean" | "string"))
-    {
+    if schema.values().any(|kind| {
+        !matches!(
+            kind.as_str(),
+            "integer" | "float" | "number" | "boolean" | "string" | "bytes"
+        )
+    }) {
         return Err(invalid("unsupported field type"));
     }
     Ok(schema)
@@ -111,7 +132,121 @@ fn fields(t: &Term) -> Result<Fields> {
     Ok(m)
 }
 
+fn write_op(t: &Term, db: &Database, appended: &mut BTreeSet<Identity>) -> Result<super::WriteOp> {
+    use super::WriteOp;
+    let Term::Tuple(items) = t else {
+        return Err(invalid("expected a write operation tuple"));
+    };
+    let Some((kind, args)) = items.split_first() else {
+        return Err(invalid("empty write operation"));
+    };
+    match (kind.as_name(), args) {
+        (Some("append"), [ty, map]) => {
+            let seq = i64::try_from(db.revision).ok().and_then(|n| n.checked_add(1))
+                .ok_or_else(|| fail("overflow", "sequence exhausted"))?;
+            let id = Identity::new(name(ty)?, crate::value::Key::Int(seq));
+            if db.objects.contains_key(&id) || !appended.insert(id.clone()) {
+                return Err(fail("revision_conflict", "append key already exists"));
+            }
+            Ok(WriteOp::Put(id, fields(map)?))
+        }
+        (Some("expect"), [id, Term::Nil]) => Ok(WriteOp::Expect(decode::identity(id)?, None)),
+        (Some("expect"), [id, version]) => {
+            let v = u64::try_from(integer(version)?).map_err(|_| invalid("negative version"))?;
+            Ok(WriteOp::Expect(decode::identity(id)?, Some(v)))
+        }
+        (Some("put"), [id, map]) => Ok(WriteOp::Put(decode::identity(id)?, fields(map)?)),
+        (Some("patch"), [id, map]) => Ok(WriteOp::Patch(decode::identity(id)?, fields(map)?)),
+        (Some("delete"), [id]) => Ok(WriteOp::Delete(decode::identity(id)?)),
+        _ => Err(invalid(
+            "expected {:append, type, fields}, {:expect, id, version}, {:put, id, fields}, {:patch, id, fields} or {:delete, id}",
+        )),
+    }
+}
+
 impl Database {
+    fn record_row(&self, id: Identity) -> Option<(Identity, u64, Arc<Fields>)> {
+        let record = self.objects.get(&id)?;
+        let fields = Arc::clone(&record.fields);
+        Some((id, record.version, fields))
+    }
+
+    /// Letture in blocco che non modificano lo stato: si eseguono in
+    /// parallelo sotto un lock di lettura.
+    ///
+    /// * `{:fetch, [identity]}` restituisce una riga per identità, `nil` se assente;
+    /// * `{:find, type, fields, values}` legge gli oggetti trovati da un indice;
+    /// * `{:scan, type}` legge tutti gli oggetti di un tipo.
+    pub fn read_command(&self, cmd: &Term) -> Result<Reply> {
+        let Term::Tuple(items) = cmd else {
+            return Err(invalid("expected command tuple"));
+        };
+        let Some((tag, args)) = items.split_first() else {
+            return Err(invalid("empty command"));
+        };
+        match (tag.as_name(), args) {
+            (Some("fetch"), [ty, Term::List(keys)]) => {
+                let ty = crate::compact::Name::intern(&name(ty)?);
+                let rows = keys
+                    .iter()
+                    .map(|t| {
+                        let key = crate::Key::from_value(&scalar(t)?)?;
+                        Ok(self.record_row(Identity::new(&ty, key)))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Reply::Records(rows))
+            }
+            (Some("fetch"), [Term::List(ids)]) => {
+                let rows = ids
+                    .iter()
+                    .map(|t| Ok(self.record_row(decode::identity(t)?)))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Reply::Records(rows))
+            }
+            (Some("find_many"), [ty, field, Term::List(values)]) => {
+                let ty = name(ty)?;
+                let fields = index_fields(field)?;
+                if self.views.index_unique(&ty, &fields).is_none() {
+                    return Err(fail("not_found", "index does not exist"));
+                }
+                let mut rows = Vec::new();
+                let mut seen = BTreeSet::new();
+                for value in values {
+                    let key = index_values(value, fields.len())?;
+                    if seen.insert(key.clone()) {
+                        let ids = self.views.lookup(&ty, &fields, &key).unwrap_or_default();
+                        rows.extend(ids.into_iter().map(|id| self.record_row(id)));
+                    }
+                }
+                Ok(Reply::Records(rows))
+            }
+            (Some("find"), [ty, field, value]) => {
+                let fields = index_fields(field)?;
+                let ids = self
+                    .views
+                    .lookup(&name(ty)?, &fields, &index_values(value, fields.len())?)
+                    .ok_or_else(|| fail("not_found", "index does not exist"))?;
+                Ok(Reply::Records(ids.into_iter().map(|id| self.record_row(id)).collect()))
+            }
+            (Some("scan"), [ty] | [ty, _]) => {
+                let limit = match args.get(1) {
+                    None => usize::MAX,
+                    Some(n) => usize::try_from(integer(n)?).map_err(|_| invalid("negative limit"))?,
+                };
+                let ids = self
+                    .views
+                    .types
+                    .get(&name(ty)?)
+                    .into_iter()
+                    .flatten()
+                    .take(limit)
+                    .cloned();
+                Ok(Reply::Records(ids.map(|id| self.record_row(id)).collect()))
+            }
+            _ => Err(invalid("invalid read command")),
+        }
+    }
+
     fn existing(&self, id: &Identity) -> Result<&Record> {
         self.objects
             .get(id)
@@ -150,36 +285,44 @@ impl Database {
         let mut prepared = None;
         match (tag.as_name(), args) {
             (Some("policies"), [pairs]) => {
-                let mut seen = BTreeSet::new();
-                for (ty, mode) in decode::pairs(pairs, "persistence")? {
-                    let ty = name(ty)?;
-                    if !seen.insert(ty.clone()) {
-                        return Err(fail("duplicate_argument", "duplicate type policy"));
+                let declarations = decode::pairs(pairs, "persistence")?
+                    .into_iter()
+                    .map(|(ty, p)| {
+                        Ok(crate::ast::PolicyDecl {
+                            name: name(ty)?,
+                            group: None,
+                            policy: policy(p)?,
+                            force: false,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let outcome = self.define_policies(declarations)?;
+                return Ok((Reply::Done, outcome.notifications));
+            }
+            (Some("persistence"), [target]) => {
+                return read(Reply::Policy(self.object_policy(&decode::identity(target)?)?));
+            }
+            (Some("persistence"), [target, p, mode, Term::Bool(force)]) => {
+                let (name, group) = match target {
+                    Term::Tuple(parts) if parts.len() == 2 && parts[0].is_atom("group") => {
+                        let group = match mode.as_name() {
+                            Some("override") => catalog::GroupMode::Override,
+                            Some("at_least") => catalog::GroupMode::AtLeast,
+                            _ => return Err(invalid("expected :at_least or :override")),
+                        };
+                        (name(&parts[1])?, Some(group))
                     }
-                    let policy = match mode {
-                        Term::Atom(m) if m == "memory" => catalog::Policy::Memory,
-                        Term::Atom(m) if m == "durable" => catalog::Policy::Durable,
-                        Term::Tuple(pair) if pair.len() == 2 && pair[0].is_atom("buffered") => {
-                            let ms = positive(&pair[1])?;
-                            if ms > u32::MAX as i64 {
-                                return Err(invalid("buffer interval too large"));
-                            }
-                            catalog::Policy::Buffered(ms as u64)
-                        }
-                        _ => return Err(invalid("expected :memory, :durable or {:buffered, ms}")),
-                    };
-                    if self.persistence.policy(&ty) == policy {
-                        continue;
-                    }
-                    if self.views.types.contains_key(&ty) {
-                        return Err(invalid("set the policy before creating objects of this type"));
-                    }
-                    edits.insert(Slot::Policy(ty), Some(Definition::Policy(policy)));
-                }
-                if edits.is_empty() {
-                    return read(Reply::Done);
-                }
-                self.flush()?;
+                    _ if *mode == Term::Nil => (name(target)?, None),
+                    _ => return Err(invalid("only explicit group families accept a mode")),
+                };
+                let declaration = crate::ast::PolicyDecl {
+                    name,
+                    group,
+                    policy: policy(p)?,
+                    force: *force,
+                };
+                let outcome = self.define_policies(vec![declaration])?;
+                return Ok((Reply::Done, outcome.notifications));
             }
             (Some("flush"), []) => {
                 self.flush()?;
@@ -267,6 +410,28 @@ impl Database {
             (Some("after_commit"), []) => return self.process_job(),
             (Some("jobs"), []) => return read(Reply::Jobs(self.job_info())),
             (Some("actions"), []) => return read(Reply::Actions(self.actions.keys().cloned().collect())),
+            (Some("write"), [Term::List(ops)] | [Term::List(ops), Term::Bool(_)]) => {
+                let relaxed = matches!(args.get(1), Some(Term::Bool(false)));
+                let mut appended = BTreeSet::new();
+                let ops = ops
+                    .iter()
+                    .map(|t| write_op(t, self, &mut appended))
+                    .collect::<Result<Vec<_>>>()?;
+                if !appended.is_empty() {
+                    let mut writes = BTreeSet::new();
+                    for op in &ops {
+                        use super::WriteOp::*;
+                        match op {
+                            Put(id, _) | Patch(id, _) | Delete(id) if appended.contains(id) && !writes.insert(id) => {
+                                return Err(invalid("append key cannot be modified in the same commit"));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let outcome = self.write_with(&ops, relaxed)?;
+                return Ok((Reply::Number(outcome.revision), outcome.notifications));
+            }
             (Some("rules"), []) => return read(Reply::Actions(self.rules())),
             (Some("tick"), []) => {
                 self.actors.leases.retain(|_, l| l.deadline > Instant::now());
@@ -327,9 +492,12 @@ impl Database {
                 )?;
                 return read(Reply::Identities(ids));
             }
-            (Some("index"), [ty, field, Term::Bool(unique)]) => {
+            (Some(action @ ("index" | "ensure_index")), [ty, field, Term::Bool(unique)]) => {
                 let (ty, field) = (name(ty)?, index_fields(field)?);
-                if self.views.indexed(&ty, &field) {
+                if let Some(existing) = self.views.index_unique(&ty, &field) {
+                    if action == "ensure_index" && existing == *unique {
+                        return read(Reply::Done);
+                    }
                     return Err(fail("already_exists", "index exists"));
                 }
                 if *unique {
@@ -465,6 +633,7 @@ impl Database {
                             key.len()
                                 + match v {
                                     Value::Str(s) => s.len(),
+                                    Value::Bytes(b) => b.len(),
                                     _ => 8,
                                 }
                         })
@@ -549,7 +718,7 @@ impl Database {
                 prepared = Some(self.compile_program(slot, def)?);
             }
         }
-        let outcome = self.commit(changes, vec![], edits, Output::None, false)?;
+        let outcome = self.commit(changes, vec![], edits, Output::None, CommitKind::Strongest)?;
         if let Some(program) = prepared {
             self.install_program(program);
         }

@@ -40,6 +40,11 @@ fn interner() -> &'static Mutex<HashSet<Arc<str>>> {
 }
 
 impl Name {
+    /// Una chiave di ricerca temporanea non richiede accesso all'interner.
+    pub(crate) fn temporary(s: &str) -> Name {
+        Name(Arc::from(s))
+    }
+
     /// Restituisce l'istanza condivisa del nome, creandola se serve.
     ///
     /// Quando la tabella raddoppia rispetto all'ultima pulizia, rimuove i nomi

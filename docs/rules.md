@@ -128,8 +128,10 @@ original commit intact. The two further attempts happen after 200 and
 400 ms. `EntiaDB.after_commit_jobs/1` shows pending jobs and those that
 failed permanently. A persistence error leaves the job in the queue. The
 asynchronous cascade has at most 8 levels and a budget of 1,024 activations
-per origin, shared among child jobs. Writes that include the queue require
-the `:durable` policy.
+per origin, shared among child jobs. Queue edits are durable. With the
+default `ATOMIC STRONGEST` policy they make the entire commit durable,
+including synchronous rule effects. With `ATOMIC RELAXED` the job may
+survive a crash even if some of the data that triggered it is lost.
 
 ## Current limits and next steps
 

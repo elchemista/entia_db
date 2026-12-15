@@ -1,6 +1,6 @@
 //! Adattatore Rustler di EntiaDB.
 //!
-//! Espone sei operazioni: `open`, `prepare`, `execute`, `subscribe`,
+//! Espone `open`, `prepare`, `execute`, `try_read`, `subscribe`,
 //! `unsubscribe` e `close`. Il linguaggio e l'esecutore vivono in
 //! `entia_db_core`; qui si convertono solo termini, risorse ed errori.
 //! I nomi forniti dagli utenti restano binary: l'adattatore crea atomi solo
@@ -14,13 +14,17 @@ use entia_db_core as core;
 use rustler::types::tuple::{get_tuple, make_tuple};
 use rustler::{Atom, Encoder, Env, LocalPid, MapIterator, Monitor, Resource, ResourceArc, Term, TermType};
 
+mod raw;
+mod read;
+use read::{short_read, BatchMaps};
+
 mod atoms {
     rustler::atoms! {
         ok, error, nil, object, snapshot, delta, resync_required, enter, change, exit, event,
-        registered, wake, command, leased, pending, mail, binary, demand, aggregate, backup, restore,
-        metrics, verify_backup, namespace, persistent_history, compressed,
+        registered, wake, command, leased, pending, mail, binary, bytes, demand, aggregate, backup, restore,
+        metrics, verify_backup, namespace, persistent_history, compressed, cache, cache_page, cache_sync, retry, durable, buffered, memory,
         delta_mode = "delta", reference, materialized,
-        fetch, fields, info, id, identity, revision, version, projection, instance, db_id,
+        get, fetch, fields, info, read, id, identity, revision, version, projection, instance, db_id,
         log_start, history_capacity, history_count, objects, subscriptions, closed, result, changes, events, before, after,
         params, value, all, unknown, group, groups, mode, validate, simulate, rule, depth, fired,
         execute_mode = "execute"
@@ -34,6 +38,7 @@ struct Subscriber {
     monitor: Option<Monitor>,
     window: Option<u64>,
     unacked: u64,
+    cursor: Option<Box<core::db::CacheCursor>>,
 }
 
 /// Contabilità dei sottoscrittori, separata dal database: `demand` e `info`
@@ -155,6 +160,17 @@ impl DbResource {
                     database.unsubscribe(id);
                 }
             }
+        }
+    }
+}
+
+impl Drop for DbResource {
+    /// Una risorsa raccolta senza `close/1` salva comunque le scritture
+    /// buffered ancora in attesa.
+    fn drop(&mut self) {
+        let slot = self.db.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let Some(database) = slot.as_mut() {
+            let _ = database.flush();
         }
     }
 }
@@ -281,6 +297,11 @@ fn to_core(term: Term, depth: usize) -> Res<core::Term> {
         }
         TermType::Tuple => {
             let items = get_tuple(term).map_err(|_| arg_error("invalid tuple"))?;
+            if let [tag, data] = items.as_slice() {
+                if tag.decode::<Atom>().is_ok_and(|t| t == atoms::bytes()) {
+                    return Ok(core::Term::Bytes(raw::decode(*data)?));
+                }
+            }
             core::Term::Tuple(items.into_iter().map(|t| to_core(t, depth + 1)).collect::<Res<_>>()?)
         }
         TermType::Map => {
@@ -305,7 +326,7 @@ fn to_value(term: Term) -> Res<core::Value> {
         core::Error::new(
             "type_error",
             core::Phase::Validate,
-            "values must be nil, booleans, numbers or strings",
+            "values must be nil, booleans, numbers, strings or {:bytes, binary}",
         )
     })
 }
@@ -379,6 +400,7 @@ fn encode_value<'a>(env: Env<'a>, v: &core::Value) -> Term<'a> {
         core::Value::Int(i) => i.encode(env),
         core::Value::Float(x) => x.encode(env),
         core::Value::Str(s) => (**s).encode(env),
+        core::Value::Bytes(bytes) => raw::encode(env, bytes),
     }
 }
 
@@ -406,13 +428,17 @@ fn encode_pairs<'a, 'b, K: AsRef<str> + ?Sized + 'b>(
     env: Env<'a>,
     pairs: impl Iterator<Item = (&'b K, &'b core::Value)>,
 ) -> Term<'a> {
-    let mut map = Term::map_new(env);
-    for (k, v) in pairs {
-        map = map
-            .map_put(k.as_ref().encode(env), encode_value(env, v))
-            .expect("map_put on a map");
-    }
-    map
+    let (keys, values): (Vec<_>, Vec<_>) = pairs
+        .map(|(k, v)| (k.as_ref().encode(env), encode_value(env, v)))
+        .unzip();
+    Term::map_from_term_arrays(env, &keys, &values).unwrap_or_else(|_| {
+        // Un risultato EAL con nomi duplicati mantiene l'ultimo valore.
+        keys.into_iter()
+            .zip(values)
+            .fold(Term::map_new(env), |map, (key, value)| {
+                map.map_put(key, value).expect("map_put on a map")
+            })
+    })
 }
 
 fn encode_ref<'a>(env: Env<'a>, snapshot: &Arc<core::ObjectSnapshot>) -> Term<'a> {
@@ -682,6 +708,26 @@ fn encode_reply<'a>(env: Env<'a>, reply: core::db::Reply) -> Term<'a> {
             .collect::<Vec<_>>()
             .encode(env),
         Reply::Done => atoms::ok().encode(env),
+        Reply::Policy(policy) => {
+            use core::db::catalog::Policy;
+            match policy {
+                Policy::Memory => atoms::memory().encode(env),
+                Policy::Buffered(ms) => (atoms::buffered(), ms).encode(env),
+                Policy::Durable => atoms::durable().encode(env),
+            }
+        }
+        Reply::Records(rows) => {
+            let mut maps = BatchMaps::default();
+            rows.iter()
+                .map(|row| match row {
+                    Some((id, version, fields)) => {
+                        (encode_key(env, &id.id), version, maps.encode(env, fields)).encode(env)
+                    }
+                    None => atoms::nil().encode(env),
+                })
+                .collect::<Vec<_>>()
+                .encode(env)
+        }
         Reply::Identities(ids) => ids
             .iter()
             .map(|id| encode_identity(env, id))
@@ -824,6 +870,11 @@ fn prepare<'a>(env: Env<'a>, db: ResourceArc<DbResource>, action: Term<'a>) -> T
     reply(env, result)
 }
 
+#[rustler::nif]
+fn try_read<'a>(env: Env<'a>, target: Term<'a>, op: Atom, ty: Term<'a>, key: Term<'a>) -> Term<'a> {
+    short_read(env, target, op, ty, key).unwrap_or_else(|| atoms::retry().encode(env))
+}
+
 #[rustler::nif(schedule = "DirtyIo")]
 fn execute<'a>(env: Env<'a>, target: Term<'a>, action: Term<'a>, params: Term<'a>) -> Term<'a> {
     let result = if action.decode::<Atom>().is_ok_and(|a| a == atoms::verify_backup()) {
@@ -944,6 +995,17 @@ fn execute_db<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, action: Term<'a>, 
         }
         return Ok((atoms::ok(), map).encode(env));
     }
+    if action.decode::<Atom>().is_ok_and(|a| a == atoms::read()) {
+        let cmd = to_core(params, 0)?;
+        advance_if_due(env, db)?;
+        let guard = db.read_db();
+        let database = guard.as_ref().ok_or_else(closed)?;
+        let reply = database.read_command(&cmd)?;
+        let rev = database.revision();
+        // La risposta conserva Arc immutabili alla revisione appena letta.
+        drop(guard);
+        return Ok((atoms::ok(), encode_reply(env, reply), rev).encode(env));
+    }
     if action.decode::<Atom>().is_ok_and(|a| a == atoms::info()) {
         advance_if_due(env, db)?;
         let guard = db.read_db();
@@ -995,10 +1057,29 @@ fn execute_db<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, action: Term<'a>, 
         let (slot, subs) = state.parts();
         let database = slot.as_mut().ok_or_else(closed)?;
         let (reply, events) = database.command(&cmd)?;
+        // Solo il worker di EntiaDB.Runtime esegue il flush delle scritture
+        // buffered: lo prepara qui e lo scrive dopo aver rilasciato il lock,
+        // così letture e commit buffered non attendono l'fsync.
+        let flush = if matches!(&cmd, core::Term::Tuple(parts) if parts.first().is_some_and(|tag| tag.is_atom("after_commit")))
+        {
+            database.take_flush()?
+        } else {
+            None
+        };
         let rev = database.revision();
+        let wake = matches!(&cmd, core::Term::Tuple(parts) if parts.first().is_some_and(|tag| tag.is_atom("write")))
+            && database.take_wakeup();
         deliver(env, db, slot, subs, events);
         drop(state);
-        return Ok((atoms::ok(), encode_reply(env, reply), rev).encode(env));
+        if let Some(flush) = flush {
+            // In caso di errore le scritture tornano in coda per il prossimo tentativo.
+            flush.write()?;
+        }
+        let reply = encode_reply(env, reply);
+        if wake {
+            return Ok((atoms::ok(), reply, rev, atoms::wake()).encode(env));
+        }
+        return Ok((atoms::ok(), reply, rev).encode(env));
     }
     let mut lease = None;
     let mut action = action;
@@ -1013,14 +1094,14 @@ fn execute_db<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, action: Term<'a>, 
             }
         }
     }
-    // `DEFINE RULE` e `DROP RULE` vanno al catalogo, non all'esecutore.
+    // Le dichiarazioni del catalogo sono serializzate insieme ai commit.
     if lease.is_none() && action.is_binary() {
         let text: String = action
             .decode()
             .map_err(|_| core::Error::new("type_error", core::Phase::Parse, "action text must be valid UTF-8"))?;
         if core::parser::is_catalog(&text) {
             if !to_params(params)?.is_empty() {
-                return Err(arg_error("DEFINE RULE and DROP RULE take no parameters"));
+                return Err(arg_error("catalog statements take no parameters"));
             }
             let mut state = Session::new(env, db);
             advance(env, db, &mut state)?;
@@ -1144,10 +1225,59 @@ fn execute_ref<'a>(env: Env<'a>, resource: &RefResource, action: Term<'a>, param
     }
 }
 
+// Il marcatore occupa la stessa coda ordinata dei delta. Il worker applica
+// la pagina al marcatore, dopo i commit inclusi nella lettura e prima dei
+// successivi. La pagina stessa torna come risultato della NIF, senza una
+// seconda copia nella mailbox. La codifica avviene fuori da tutti i lock.
+fn cache_read<'a>(env: Env<'a>, sub: &SubResource, op: Atom, params: Term<'a>) -> Res<Term<'a>> {
+    let page = {
+        let guard = sub.db.read_db();
+        let db = guard.as_ref().ok_or_else(closed)?;
+        let mut state = sub.db.subs();
+        let owner = state.subscribers.get_mut(&sub.id).ok_or_else(closed)?;
+        if owner.pid != env.pid() {
+            return Err(arg_error("only the cache worker can advance its cursor"));
+        }
+        let (page, marker) = if op == atoms::cache_page() {
+            let limit = params
+                .decode::<usize>()
+                .map_err(|_| arg_error("invalid cache batch_size"))?;
+            let mut cursor = owner.cursor.take().ok_or_else(|| arg_error("no active cache cursor"))?;
+            // Il lock di lettura stabilizza la sottoscrizione. Le altre
+            // cache possono avanzare e confermare delta in parallelo.
+            drop(state);
+            let page = db.cache_page(&mut cursor, limit)?;
+            if !page.done {
+                sub.db.subs().subscribers.get_mut(&sub.id).ok_or_else(closed)?.cursor = Some(cursor);
+            }
+            (Some(page), (op, sub.id).encode(env))
+        } else {
+            drop(state);
+            (None, (op, sub.id, db.revision(), params).encode(env))
+        };
+        let _order = sub.db.delivery.lock().unwrap_or_else(|e| e.into_inner());
+        env.send(&env.pid(), marker).map_err(|_| closed())?;
+        page
+    };
+    let Some(page) = page else {
+        return Ok(atoms::ok().encode(env));
+    };
+    let mut maps = BatchMaps::default();
+    let rows = page
+        .rows
+        .iter()
+        .map(|(id, fields)| ((sub.id, encode_identity(env, id)), maps.encode(env, fields)).encode(env))
+        .collect::<Vec<_>>();
+    Ok((atoms::ok(), (page.revision, rows, page.done)).encode(env))
+}
+
 fn execute_sub<'a>(env: Env<'a>, sub: &ResourceArc<SubResource>, action: Term<'a>, params: Term<'a>) -> Res<Term<'a>> {
     let op: Atom = action
         .decode()
         .map_err(|_| arg_error("subscription operations are :info"))?;
+    if op == atoms::cache_page() || op == atoms::cache_sync() {
+        return cache_read(env, sub, op, params);
+    }
     if op == atoms::demand() {
         let n = params
             .decode::<u64>()
@@ -1175,6 +1305,10 @@ fn execute_sub<'a>(env: Env<'a>, sub: &ResourceArc<SubResource>, action: Term<'a
 #[rustler::nif(schedule = "DirtyIo")]
 fn subscribe<'a>(env: Env<'a>, db: ResourceArc<DbResource>, selector: Term<'a>, opts: Term<'a>) -> Term<'a> {
     let result = (|| {
+        let (cache, opts) = match opts.decode::<(Atom, Term)>() {
+            Ok((tag, opts)) if tag == atoms::cache() => (true, opts),
+            _ => (false, opts),
+        };
         let mut opts = decode_opts(opts)?;
         let window = opts
             .remove("max_pending")
@@ -1230,7 +1364,16 @@ fn subscribe<'a>(env: Env<'a>, db: ResourceArc<DbResource>, selector: Term<'a>, 
         advance(env, &db, &mut state)?;
         let (slot, subs) = state.parts();
         let database = slot.as_mut().ok_or_else(closed)?;
-        let (id, messages) = database.subscribe(spec, delivery, since)?;
+        let (id, messages, cursor) = if cache {
+            if since.is_some() || delivery != core::Delivery::Delta {
+                return Err(arg_error("cache requires a complete delta stream"));
+            }
+            let (id, cursor) = database.subscribe_cache(spec)?;
+            (id, Vec::new(), Some(Box::new(cursor)))
+        } else {
+            let (id, messages) = database.subscribe(spec, delivery, since)?;
+            (id, messages, None)
+        };
         let registered = !matches!(
             messages.first(),
             Some(core::Notification {
@@ -1247,6 +1390,7 @@ fn subscribe<'a>(env: Env<'a>, db: ResourceArc<DbResource>, selector: Term<'a>, 
                     monitor,
                     window,
                     unacked: 0,
+                    cursor,
                 },
             );
             deliver(env, &db, slot, subs, messages);

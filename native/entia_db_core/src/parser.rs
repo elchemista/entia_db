@@ -18,6 +18,10 @@ pub fn parse_action(src: &str) -> Result<Action> {
         Mode::Execute
     };
     let action = if p.eat_kw("ATOMIC") {
+        let relaxed = p.eat_kw("RELAXED");
+        if !relaxed {
+            p.eat_kw("STRONGEST");
+        }
         let mut stmts = Vec::new();
         p.skip_semis();
         while !p.at_kw("END") {
@@ -31,6 +35,7 @@ pub fn parse_action(src: &str) -> Result<Action> {
         Action {
             mode,
             atomic: true,
+            relaxed,
             stmts,
         }
     } else {
@@ -38,6 +43,7 @@ pub fn parse_action(src: &str) -> Result<Action> {
         Action {
             mode,
             atomic: false,
+            relaxed: false,
             stmts: vec![stmt],
         }
     };
@@ -186,17 +192,30 @@ pub fn parse_watch(src: &str) -> Result<WatchSpec> {
     Ok(spec)
 }
 
-/// Riconosce un'istruzione di catalogo (`DEFINE RULE`, `DROP RULE`) senza
-/// analizzarla tutta: la NIF la instrada al catalogo invece che all'esecutore.
+/// Riconosce il catalogo anche dopo commenti iniziali, senza tokenizzare
+/// ogni azione due volte.
 pub fn is_catalog(src: &str) -> bool {
-    let mut words = src.split_whitespace().map(|w| w.to_ascii_uppercase());
-    matches!(
-        (words.next().as_deref(), words.next().as_deref()),
-        (Some("DEFINE") | Some("DROP"), Some("RULE"))
-    )
+    fn word(mut src: &str) -> (&str, &str) {
+        src = src.trim_start();
+        while src.starts_with("--") {
+            src = src.split_once('\n').map_or("", |(_, tail)| tail.trim_start());
+        }
+        let end = src
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(src.len());
+        src.split_at(end)
+    }
+    let (verb, rest) = word(src);
+    let define = verb.eq_ignore_ascii_case("DEFINE");
+    if !define && !verb.eq_ignore_ascii_case("DROP") {
+        return false;
+    }
+    let (kind, _) = word(rest);
+    kind.eq_ignore_ascii_case("RULE")
+        || (define && (kind.eq_ignore_ascii_case("TYPE") || kind.eq_ignore_ascii_case("GROUP")))
 }
 
-/// Analizza `DEFINE RULE …` o `DROP RULE nome`.
+/// Analizza le dichiarazioni di persistenza, `DEFINE RULE …` o `DROP RULE nome`.
 ///
 /// ```text
 /// DEFINE RULE nome
@@ -219,6 +238,21 @@ pub fn parse_catalog(src: &str) -> Result<CatalogStmt> {
         return Ok(CatalogStmt::DropRule(name));
     }
     p.expect_kw("DEFINE")?;
+    if p.at_kw("TYPE") || p.at_kw("GROUP") {
+        let mut policies = Vec::new();
+        loop {
+            if policies.len() >= limits::MAX_STATEMENTS {
+                return Err(Error::new("limit_exceeded", Phase::Parse, "too many policy declarations").at(p.pos()));
+            }
+            policies.push(p.policy()?);
+            p.skip_semis();
+            if !p.eat_kw("DEFINE") {
+                break;
+            }
+        }
+        p.expect_eof()?;
+        return Ok(CatalogStmt::Policies(policies));
+    }
     p.expect_kw("RULE")?;
     let name = p.name("a rule name")?;
     let mut after_commit = p.eat_kw("AFTER");
@@ -422,6 +456,48 @@ impl Parser {
             }
             _ => Err(self.err(format!("expected {what}"))),
         }
+    }
+
+    fn policy(&mut self) -> Result<PolicyDecl> {
+        use crate::db::catalog::{GroupMode, Policy};
+        let group = self.eat_kw("GROUP");
+        if !group {
+            self.expect_kw("TYPE")?;
+        }
+        let name = self.name("a type or group family name")?;
+        self.expect_kw("PERSIST")?;
+        let policy = if self.eat_kw("DURABLE") {
+            Policy::Durable
+        } else if self.eat_kw("MEMORY") {
+            Policy::Memory
+        } else if self.eat_kw("BUFFERED") {
+            let ms = match self.peek() {
+                Tok::Int(n) if (1..=u32::MAX as u64).contains(n) => *n,
+                _ => return Err(self.err("expected a positive 32-bit millisecond interval")),
+            };
+            self.next();
+            self.expect_kw("MS")?;
+            Policy::Buffered(ms)
+        } else {
+            return Err(self.err("expected DURABLE, MEMORY or BUFFERED <n> MS"));
+        };
+        let group = if !group {
+            None
+        } else if self.eat_kw("OVERRIDE") {
+            Some(GroupMode::Override)
+        } else {
+            if self.eat_kw("AT") {
+                self.expect_kw("LEAST")?;
+            }
+            Some(GroupMode::AtLeast)
+        };
+        let force = policy == Policy::Memory && self.eat_kw("FORCE");
+        Ok(PolicyDecl {
+            name,
+            policy,
+            group,
+            force,
+        })
     }
 
     fn name_list(&mut self) -> Result<Vec<String>> {

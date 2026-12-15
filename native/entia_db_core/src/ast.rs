@@ -48,6 +48,8 @@ pub struct Action {
     /// `true` per un blocco `ATOMIC … END`, `false` per una singola istruzione.
     /// Anche una singola istruzione è eseguita in modo atomico.
     pub atomic: bool,
+    /// Solo la persistenza può essere separata. In RAM il commit resta unico.
+    pub relaxed: bool,
     pub stmts: Vec<Stmt>,
 }
 
@@ -298,4 +300,14 @@ pub struct RuleDef {
 pub enum CatalogStmt {
     DefineRule(Box<RuleDef>),
     DropRule(String),
+    Policies(Vec<PolicyDecl>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PolicyDecl {
+    pub name: String,
+    /// None indica un tipo, Some una famiglia di gruppi espliciti.
+    pub group: Option<crate::db::catalog::GroupMode>,
+    pub policy: crate::db::catalog::Policy,
+    pub force: bool,
 }

@@ -113,6 +113,29 @@ An action is an `ATOMIC … END` block or a single statement, which is also
 atomic. `VALIDATE` or `SIMULATE` at the start changes the mode. The `;`
 between statements is optional and `--` starts a comment.
 
+Use a separate catalog command to declare policies. Multiple declarations
+can share one call to `EntiaDB.execute/2`. Each target can occur once.
+
+```text
+DEFINE TYPE <type> PERSIST <policy> [FORCE]
+DEFINE GROUP <family> PERSIST <policy> [AT LEAST | OVERRIDE] [FORCE]
+<policy> = DURABLE | BUFFERED <positive integer> MS | MEMORY
+```
+
+`FORCE` is valid only for `MEMORY` and is required when a declaration
+makes existing persistent objects volatile. A group family covers all
+explicit keys. The strongest `OVERRIDE` replaces the type default, then
+the `AT LEAST` groups set the minimum. The default group mode is `AT LEAST`.
+
+`ATOMIC [STRONGEST | RELAXED] … END` selects persistence for one command.
+The default `STRONGEST` saves all persistent changes with the strongest
+policy among them; `MEMORY` rows always stay in RAM. `RELAXED` saves each object according
+to its own policy, so a crash can leave only part of the command on disk.
+Both modes validate and publish one revision in memory. The Elixir AST
+accepts `{:atomic, statements}`, `{:atomic, :strongest, statements}` and
+`{:atomic, :relaxed, statements}`. See the
+[recovery example](../README.md#mixed-transactions).
+
 | Statement | Form |
 | --- | --- |
 | Identity | `CREATE fleet("F6") WITH fuel = 500, status = "idle"` · `DELETE $ship` |

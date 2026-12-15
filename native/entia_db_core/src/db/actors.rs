@@ -90,6 +90,10 @@ impl Actors {
         self.leases.remove(id);
     }
 
+    pub fn has_persistent_state(&self, id: &Identity) -> bool {
+        self.queues.contains_key(id) || self.clocks.contains_key(id) || self.expires.contains_key(id)
+    }
+
     pub fn cleanup(&self, id: &Identity, edits: &mut Edits) {
         if let Some(queue) = self.queues.get(id) {
             for (_, n) in queue.keys() {
@@ -256,9 +260,6 @@ impl Database {
     }
 
     pub fn advance(&mut self) -> Result<Vec<Notification>> {
-        if self.persistence.delay() == Some(0) {
-            self.flush()?;
-        }
         let t = now();
         if self.actors.expiry.first().is_none_or(|(due, _)| *due > t)
             && self.actors.ticks.first().is_none_or(|(due, _, _)| *due > t)
@@ -316,8 +317,18 @@ impl Database {
         let messages = if changes.is_empty() {
             Vec::new()
         } else {
-            self.commit(changes, Vec::new(), edits, Output::None, deleted.is_empty())?
-                .notifications
+            self.commit(
+                changes,
+                Vec::new(),
+                edits,
+                Output::None,
+                if deleted.is_empty() {
+                    CommitKind::Sample
+                } else {
+                    CommitKind::Strongest
+                },
+            )?
+            .notifications
         };
         for id in deleted {
             self.actors.release(&id);

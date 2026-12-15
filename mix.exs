@@ -39,7 +39,9 @@ defmodule EntiaDB.MixProject do
 
   defp deps do
     [
-      {:rustler, "~> 0.38.0", runtime: false}
+      {:rustler, "~> 0.38.0", runtime: false},
+      # EntiaDB.Ecto: Ecto schemas as EntiaDB objects (optional).
+      {:ecto, "~> 3.12", optional: true}
     ]
   end
 end

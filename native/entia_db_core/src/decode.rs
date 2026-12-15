@@ -112,6 +112,7 @@ pub fn scalar(term: &Term) -> Option<Value> {
         Term::Int(i) => Value::Int(*i),
         Term::Float(x) => Value::Float(*x),
         Term::Str(s) => Value::str(s),
+        Term::Bytes(b) => Value::Bytes(b.clone()),
         _ => return None,
     })
 }
@@ -135,18 +136,32 @@ impl Decoder {
                     };
                     return self.action(inner, &format!("{path}[1]"), mode);
                 }
-                [tag, Term::List(stmts)] if tag.is_atom("atomic") => {
+                [tag, tail @ ..] if tag.is_atom("atomic") => {
+                    let (stmts, relaxed) = match tail {
+                        [Term::List(stmts)] => (stmts, false),
+                        [flag, Term::List(stmts)] if flag.is_atom("relaxed") || flag.is_atom("strongest") => {
+                            (stmts, flag.is_atom("relaxed"))
+                        }
+                        _ => {
+                            return Err(invalid(
+                                path,
+                                "expected {:atomic, [statements]} or {:atomic, mode, [statements]}",
+                            ))
+                        }
+                    };
+                    let index = tail.len();
                     if stmts.len() > limits::MAX_STATEMENTS {
                         return Err(Error::new("limit_exceeded", Phase::Parse, "too many statements").at_path(path));
                     }
                     let stmts = stmts
                         .iter()
                         .enumerate()
-                        .map(|(i, s)| self.stmt(s, &format!("{path}[1][{i}]")))
+                        .map(|(i, s)| self.stmt(s, &format!("{path}[{index}][{i}]")))
                         .collect::<Result<Vec<_>>>()?;
                     return Ok(Action {
                         mode,
                         atomic: true,
+                        relaxed,
                         stmts,
                     });
                 }
@@ -157,6 +172,7 @@ impl Decoder {
         Ok(Action {
             mode,
             atomic: false,
+            relaxed: false,
             stmts: vec![stmt],
         })
     }

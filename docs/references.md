@@ -6,13 +6,14 @@ binary. To update ten objects, a single action can be sent with ten
 identities and the parameters. The number of objects the engine reads stays
 distinct from the number of terms transferred to the BEAM.
 
-## Six native operations
+## Native operations
 
 | Proposed operation | Task |
 | --- | --- |
 | `open(path, options)` | Opens an instance and returns a database resource. |
 | `prepare(db, action)` | Accepts text or AST and returns a plan reusable within the instance. |
 | `execute(target, action, params)` | On the database, runs text, AST, a prepared plan, or a registered action. On a snapshot, reads the included fields. On a subscription, manages credits. |
+| `try_read(target, op, type, key)` | Attempts a bounded point read without waiting on the normal scheduler. |
 | `subscribe(db, selector, options)` | Accepts `WATCH` or an equivalent selector. Returns a subscription resource and starts the stream. |
 | `unsubscribe(subscription)` | Stops deliveries and releases the cursor. |
 | `close(db)` | Closes the instance, ends subscriptions, and invalidates local plans. |
@@ -26,8 +27,8 @@ adapter knows about Rustler resources and BEAM terms.
 
 ### State of the first version
 
-The [`entia_db_nif`](../native/entia_db_nif/src/lib.rs) adapter exposes the
-six operations in these forms.
+The [`entia_db_nif`](../native/entia_db_nif/src/lib.rs) adapter uses these
+forms of `execute`.
 
 | `execute` target | Action | Response |
 | --- | --- | --- |
@@ -46,10 +47,12 @@ new instance's resource after verifying and copying the backup.
 
 Errors arrive as `{:error, {code, phase, message, position, path}}`.
 `EntiaDB` turns them into `%EntiaDB.Error{}`. `execute` and `subscribe` run on
-dirty I/O schedulers, because the commit waits for the disk sync. For this
-reason, reading a reference also goes through a dirty scheduler. A NIF
-dedicated to reads is still to be evaluated with benchmarks. `unsubscribe`
-and `close` also run on dirty schedulers. `prepare` does not acquire the
+dirty I/O schedulers because a commit can wait for disk sync. Plain
+`get`, single-object `fetch` and small reference reads first call
+`try_read` on a normal scheduler. It bounds work to 64 fields and 16 KiB
+of text, uses nonblocking locks, and returns `:retry` if a timer is due,
+a lock is busy, or a request needs the full path. The Elixir wrapper then
+calls `execute`. `unsubscribe` and `close` also run on dirty schedulers. `prepare` does not acquire the
 database lock. When a subscriber dies, the `down` callback removes the
 subscription only if the lock is free. Otherwise the removal happens at the
 next acquisition: a normal scheduler never waits for a commit in progress.
@@ -182,13 +185,15 @@ recovered. The [history capacity](../README.md#size-the-history-ring) limits
 the instance's commits. Resources kept by clients and messages already sent
 to the BEAM have an independent lifecycle.
 
-**Optional ETS cache.** An OTP process maintains a projection per database,
-selector, and field set, with `:delta` and all events enabled. It applies
-complete batches in order, ignores duplicates, and publishes the new cursor
-only after applying the whole revision. For consistent reads, use a stable
-generation or reread if an update is in progress. On exit, remove the row
-from the affected view only. After `resync_required`, mark the view as stale
-and replace it only when the new snapshot is complete. Writes always go
-through the Rust core.
+**[Optional ETS cache](../README.md#stream-a-view-into-ets).** The worker
+subscribes at the current revision and scans ordered candidates up to an
+initial upper bound, resuming after the last key on each page. It holds
+one page at a time. Rust enqueues a marker under the delivery lock and
+encodes the captured rows after releasing the read lock. The worker applies
+the page when it sees that marker. Earlier patches for rows it has yet to
+visit are already reflected in that page. A sync marker follows the same
+ordering and carries the current revision. On overflow the worker builds
+a new generation, publishes it and then deletes the old rows. All writes
+go through the Rust core.
 
 [Back to the README](../README.md)

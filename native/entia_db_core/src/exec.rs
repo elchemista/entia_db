@@ -89,6 +89,7 @@ pub struct Tx<'a, S: ReadState> {
     pub fired: Vec<Fired>,
     pub(crate) jobs: Vec<crate::db::catalog::Job>,
     pub writes: BTreeMap<Identity, Option<Record>>,
+    touch_budget: usize,
     /// Identità cancellate nella transazione. Se l'oggetto viene ricreato,
     /// il commit lo tratta come nuovo anche quando i dati coincidono.
     pub deleted: BTreeSet<Identity>,
@@ -112,6 +113,7 @@ impl<'a, S: ReadState> Tx<'a, S> {
             fired: Vec::new(),
             jobs: Vec::new(),
             writes: BTreeMap::new(),
+            touch_budget: limits::MAX_TOUCHED_OBJECTS,
             deleted: BTreeSet::new(),
             events: Vec::new(),
             mail: Vec::new(),
@@ -178,8 +180,22 @@ impl<'a, S: ReadState> Tx<'a, S> {
             .ok_or_else(|| exec_err("not_found", format!("object {identity} does not exist")))
     }
 
+    /// Allow one atomic native batch while keeping EAL actions and rule cascades bounded.
+    pub(crate) fn apply_batch(&mut self, ops: &[crate::db::WriteOp]) -> Result<()> {
+        use crate::db::WriteOp;
+        for op in ops.iter().filter(|op| matches!(op, WriteOp::Expect(..))) {
+            self.apply(op)?;
+        }
+        self.touch_budget = limits::MAX_BATCH_OBJECTS;
+        for op in ops.iter().filter(|op| !matches!(op, WriteOp::Expect(..))) {
+            self.apply(op)?;
+        }
+        self.touch_budget = self.writes.len() + limits::MAX_TOUCHED_OBJECTS;
+        Ok(())
+    }
+
     fn touch_limit(&self, identity: &Identity) -> Result<()> {
-        if !self.writes.contains_key(identity) && self.writes.len() >= limits::MAX_TOUCHED_OBJECTS {
+        if !self.writes.contains_key(identity) && self.writes.len() >= self.touch_budget {
             return Err(exec_err("limit_exceeded", "too many objects modified in one action"));
         }
         Ok(())
@@ -193,6 +209,74 @@ impl<'a, S: ReadState> Tx<'a, S> {
             *slot = Some(current);
         }
         Ok(slot.as_mut().expect("record present"))
+    }
+
+    /// Cancella un oggetto esistente e le relazioni inverse che lo nominano.
+    fn delete_object(&mut self, identity: Identity) -> Result<()> {
+        let reverse: Vec<_> = self
+            .read_existing(&identity)?
+            .groups
+            .iter()
+            .filter_map(|g| crate::relation::reverse(g, &identity))
+            .collect();
+        for (other, group) in reverse {
+            if other != identity {
+                self.write(&other)?.groups.remove(&group);
+            }
+        }
+        self.touch_limit(&identity)?;
+        self.mail.retain(|(id, ..)| id != &identity);
+        self.deleted.insert(identity.clone());
+        self.writes.insert(identity, None);
+        Ok(())
+    }
+
+    /// Applica un'operazione di una scrittura in blocco ([`crate::db::WriteOp`]).
+    pub(crate) fn apply(&mut self, op: &crate::db::WriteOp) -> Result<()> {
+        use crate::db::WriteOp;
+        match op {
+            WriteOp::Expect(identity, version) => {
+                let seen = self.read(identity).map(|r| r.version);
+                if seen != *version {
+                    return Err(exec_err(
+                        "revision_conflict",
+                        format!("object {identity} changed after it was read"),
+                    ));
+                }
+                Ok(())
+            }
+            WriteOp::Put(identity, fields) => {
+                check_field_count(fields)?;
+                match self.read(identity) {
+                    Some(_) => {
+                        let record = self.write(identity)?;
+                        record.fields = Arc::new(fields.clone());
+                    }
+                    None => {
+                        self.touch_limit(identity)?;
+                        let record = Record {
+                            fields: Arc::new(fields.clone()),
+                            groups: Default::default(),
+                            version: 0,
+                        };
+                        self.writes.insert(identity.clone(), Some(record));
+                    }
+                }
+                Ok(())
+            }
+            WriteOp::Patch(identity, fields) => {
+                let record = self.write(identity)?;
+                let map = Arc::make_mut(&mut record.fields);
+                for (name, value) in fields.iter() {
+                    map.insert(name.clone(), value.clone());
+                }
+                check_field_count(map)
+            }
+            WriteOp::Delete(identity) => match self.read(identity) {
+                Some(_) => self.delete_object(identity.clone()),
+                None => Ok(()),
+            },
+        }
     }
 
     fn stmt(&mut self, kind: &StmtKind) -> Result<()> {
@@ -256,22 +340,7 @@ impl<'a, S: ReadState> Tx<'a, S> {
             }
             StmtKind::Delete(target) => {
                 let identity = self.target(target)?;
-                let reverse: Vec<_> = self
-                    .read_existing(&identity)?
-                    .groups
-                    .iter()
-                    .filter_map(|g| crate::relation::reverse(g, &identity))
-                    .collect();
-                for (other, group) in reverse {
-                    if other != identity {
-                        self.write(&other)?.groups.remove(&group);
-                    }
-                }
-                self.touch_limit(&identity)?;
-                self.mail.retain(|(id, ..)| id != &identity);
-                self.deleted.insert(identity.clone());
-                self.writes.insert(identity, None);
-                Ok(())
+                self.delete_object(identity)
             }
             StmtKind::Set { field, value } => {
                 let identity = self.target(&field.target)?;

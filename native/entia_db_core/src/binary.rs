@@ -3,16 +3,16 @@
 use crate::{Fields, Value};
 
 pub fn encode(fields: &Fields, projection: Option<&[String]>) -> Vec<u8> {
-    fn string(out: &mut Vec<u8>, s: &str) {
+    fn binary(out: &mut Vec<u8>, s: &[u8]) {
         out.push(109);
         out.extend_from_slice(&(s.len() as u32).to_be_bytes());
-        out.extend_from_slice(s.as_bytes());
+        out.extend_from_slice(s);
     }
     let mut out = vec![131, 116, 0, 0, 0, 0];
     let mut count = 0u32;
     let mut pair = |k: &str, v: &Value| {
         count += 1;
-        string(&mut out, k);
+        binary(&mut out, k.as_bytes());
         match v {
             Value::Null => out.extend_from_slice(b"w\x03nil"),
             Value::Bool(true) => out.extend_from_slice(b"w\x04true"),
@@ -29,7 +29,8 @@ pub fn encode(fields: &Fields, projection: Option<&[String]>) -> Vec<u8> {
                 out.push(70);
                 out.extend_from_slice(&f.to_be_bytes());
             }
-            Value::Str(s) => string(&mut out, s),
+            Value::Str(s) => binary(&mut out, s.as_bytes()),
+            Value::Bytes(b) => binary(&mut out, b),
         }
     };
     if let Some(keys) = projection {

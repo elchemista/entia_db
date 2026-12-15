@@ -1,18 +1,105 @@
 use super::*;
-use catalog::Policy;
+use crate::ast::PolicyDecl;
+use catalog::{GroupMode, Policy};
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
+
+pub(super) enum CommitKind {
+    Strongest,
+    Relaxed,
+    Sample,
+    // Migrazione solo su disco. Gli oggetti in RAM conservano la versione.
+    Policies(Vec<Change>),
+}
+
+impl CommitKind {
+    pub fn transaction(relaxed: bool) -> Self {
+        if relaxed {
+            Self::Relaxed
+        } else {
+            Self::Strongest
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+pub(super) struct Policies {
+    pub types: HashMap<String, Policy>,
+    pub groups: HashMap<String, (Policy, GroupMode)>,
+}
+
+impl Policies {
+    fn effective(&self, id: &Identity, row: &Record) -> Policy {
+        let mut replacement: Option<Policy> = None;
+        let mut floor = Policy::Memory;
+        if !self.groups.is_empty() {
+            for group in &row.groups {
+                // Relazioni, aggregati e gruppi dinamici usano nomi riservati.
+                if group.name.starts_with('\0') {
+                    continue;
+                }
+                match self.groups.get(group.name.as_str()) {
+                    Some((p, GroupMode::Override)) => {
+                        replacement = Some(replacement.map_or(*p, |old| old.strongest(*p)));
+                    }
+                    Some((p, GroupMode::AtLeast)) => floor = floor.strongest(*p),
+                    None => {}
+                }
+            }
+        }
+        let base = replacement.unwrap_or_else(|| self.types.get(id.ty.as_str()).copied().unwrap_or(Policy::Durable));
+        base.strongest(floor)
+    }
+
+    fn for_change(&self, change: &Change) -> Policy {
+        // Per DELETE vale l'ultima appartenenza confermata.
+        change
+            .after
+            .as_ref()
+            .or(change.before.as_ref())
+            .map_or(Policy::Durable, |row| self.effective(&change.identity, row))
+    }
+
+    // AT LEAST può solo rafforzare una di queste policy di partenza.
+    pub fn base_policies(&self) -> impl Iterator<Item = Policy> + '_ {
+        self.types.values().copied().chain(
+            self.groups
+                .values()
+                .filter_map(|(p, mode)| (*mode == GroupMode::Override).then_some(*p)),
+        )
+    }
+}
+
+/// Numeri di revisione riservati su disco a ogni flush: le scritture
+/// buffered e memory successive li usano senza toccare il disco. Saltarne
+/// fino a tanti dopo un arresto è innocuo.
+const RESERVE_WINDOW: u64 = 1 << 20;
 
 #[derive(Default)]
 pub(super) struct Persistence {
-    pub policies: HashMap<String, Policy>,
+    pub policies: Policies,
     pending: BTreeMap<Identity, Option<Record>>,
     buffered_history: Edits,
     replay_len: u64,
     due: Option<Instant>,
     pub wake: bool,
+    /// Ultima revisione i cui dati sono su disco (chiave `revision`).
+    written: u64,
+    /// Flush in background in corso e suoi esiti, condivisi con il thread
+    /// che scrive fuori dal lock del motore.
+    gate: Arc<Gate>,
 }
 
 impl Persistence {
+    pub(super) fn written(revision: u64) -> Self {
+        Persistence {
+            written: revision,
+            ..Default::default()
+        }
+    }
+    pub(super) fn mark_written(&mut self, revision: u64) {
+        self.written = revision;
+    }
     pub fn pending_count(&self) -> usize {
         self.pending.len()
     }
@@ -21,23 +108,174 @@ impl Persistence {
             .map(|due| due.saturating_duration_since(Instant::now()).as_millis() as u64)
     }
 
-    pub fn policy(&self, ty: &str) -> Policy {
-        self.policies.get(ty).copied().unwrap_or(Policy::Durable)
+    // Chiamato solo per righe la cui policy finale è MEMORY: la sola copia
+    // su disco possibile viene da una policy precedente più forte, cambiata
+    // da JOIN o LEAVE in questa stessa azione.
+    fn was_stored(&self, change: &Change) -> bool {
+        let (Some(before), Some(after)) = (&change.before, &change.after) else {
+            return false;
+        };
+        !self.policies.groups.is_empty()
+            && before.groups != after.groups
+            && self.policies.effective(&change.identity, before) != Policy::Memory
+    }
+}
+
+/// Scritture tolte dal buffer per un flush che non è riuscito: tornano in
+/// coda, più vecchie di quelle arrivate nel frattempo.
+type Orphan = (BTreeMap<Identity, Option<Record>>, Edits);
+
+#[derive(Default)]
+struct GateState {
+    busy: bool,
+    /// Limite `reserved` confermato su disco dall'ultimo flush riuscito.
+    confirmed: u64,
+    orphan: Option<Orphan>,
+}
+
+/// Coordina il flush in background con le scritture sotto lock: finché un
+/// flush è in volo nessun'altra scrittura su disco può partire, così l'ordine
+/// delle revisioni sul file resta quello dei commit.
+#[derive(Default)]
+pub struct Gate {
+    state: std::sync::Mutex<GateState>,
+    idle: std::sync::Condvar,
+}
+
+impl Gate {
+    fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn begin(&self) -> bool {
+        let mut st = self.lock();
+        !std::mem::replace(&mut st.busy, true)
+    }
+    fn wait(&self) {
+        let mut st = self.lock();
+        while st.busy {
+            st = self.idle.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    fn busy(&self) -> bool {
+        self.lock().busy
+    }
+    fn finish(&self, confirmed: Option<u64>, orphan: Option<Orphan>) {
+        let mut st = self.lock();
+        if let Some(r) = confirmed {
+            st.confirmed = st.confirmed.max(r);
+        }
+        if let Some((pending, edits)) = orphan {
+            // Un orfano precedente non ancora ripreso è ancora più vecchio.
+            st.orphan = Some(match st.orphan.take() {
+                Some((mut older, mut older_edits)) => {
+                    older.extend(pending);
+                    older_edits.extend(edits);
+                    (older, older_edits)
+                }
+                None => (pending, edits),
+            });
+        }
+        st.busy = false;
+        self.idle.notify_all();
+    }
+    fn take(&self) -> (u64, Option<Orphan>) {
+        let mut st = self.lock();
+        (st.confirmed, st.orphan.take())
+    }
+}
+
+/// Un flush preparato sotto il lock del motore, da scrivere fuori dal lock
+/// con [`PendingFlush::write`]. Finché esiste, le altre scritture su disco
+/// attendono; se viene scartato senza scrittura i dati tornano in coda.
+pub struct PendingFlush {
+    storage: Box<dyn Storage>,
+    revision: u64,
+    reserved: u64,
+    changes: Vec<Change>,
+    edits: Edits,
+    gate: Arc<Gate>,
+    done: bool,
+}
+
+impl PendingFlush {
+    /// Scrive su disco, in una transazione e un fsync. In caso di errore le
+    /// scritture tornano in coda per il flush successivo.
+    pub fn write(mut self) -> Result<()> {
+        let result = self
+            .storage
+            .commit_reserved(self.revision, self.reserved, &self.changes, &self.edits);
+        self.done = true;
+        match result {
+            Ok(()) => {
+                self.gate.finish(Some(self.reserved), None);
+                Ok(())
+            }
+            Err(e) => {
+                let orphan = self.orphan();
+                self.gate.finish(None, Some(orphan));
+                Err(e)
+            }
+        }
     }
 
-    pub fn batch(&self, changes: &[Change], edits: &Edits) -> Result<Policy> {
-        let policy = changes.first().map_or(Policy::Durable, |c| self.policy(&c.identity.ty));
-        if changes.iter().any(|c| self.policy(&c.identity.ty) != policy)
-            || (!edits.is_empty() && policy != Policy::Durable)
-        {
+    fn orphan(&mut self) -> Orphan {
+        (
+            std::mem::take(&mut self.changes)
+                .into_iter()
+                .map(|c| (c.identity, c.after))
+                .collect(),
+            std::mem::take(&mut self.edits),
+        )
+    }
+}
+
+impl Drop for PendingFlush {
+    fn drop(&mut self) {
+        if !self.done {
+            let orphan = self.orphan();
+            self.gate.finish(None, Some(orphan));
+        }
+    }
+}
+
+impl Database {
+    pub fn object_policy(&self, id: &Identity) -> Result<Policy> {
+        self.objects
+            .get(id)
+            .map(|r| self.persistence.policies.effective(id, r))
+            .ok_or_else(|| fail("not_found", format!("missing object {id}")))
+    }
+
+    fn check_downgrade(&self, id: &Identity, policy: Policy) -> Result<()> {
+        if policy != Policy::Durable && self.actors.has_persistent_state(id) {
             return Err(fail(
                 "mixed_persistence",
-                "a transaction requires one persistence policy",
+                format!("{id} has persistent mail or timers and requires DURABLE"),
             ));
         }
-        for slot in edits.keys() {
+        Ok(())
+    }
+
+    pub(super) fn validate_persistence(&self, changes: &[Change], edits: &Edits) -> Result<()> {
+        if !self.persistence.policies.groups.is_empty() {
+            for ch in changes {
+                if let (Some(before), Some(after)) = (&ch.before, &ch.after) {
+                    if before.groups != after.groups {
+                        self.check_downgrade(&ch.identity, self.persistence.policies.effective(&ch.identity, after))?;
+                    }
+                }
+            }
+        }
+        for (slot, value) in edits {
+            if value.is_none() {
+                continue;
+            }
             if let Slot::Temporal(id, _) | Slot::Expires(id) | Slot::Message(id, _) = slot {
-                if self.policy(&id.ty) != Policy::Durable {
+                let row = changes
+                    .iter()
+                    .find(|c| &c.identity == id)
+                    .map_or_else(|| self.objects.get(id), |c| c.after.as_ref());
+                if !row.is_some_and(|r| self.persistence.policies.effective(id, r) == Policy::Durable) {
                     return Err(fail(
                         "mixed_persistence",
                         "persistent timers and mail require durable objects",
@@ -45,7 +283,84 @@ impl Persistence {
                 }
             }
         }
-        Ok(policy)
+        Ok(())
+    }
+
+    /// Valida l'intero piano prima di modificare il catalogo. Confronta le
+    /// policy finali, così l'ordine delle dichiarazioni non cambia il risultato.
+    pub(super) fn define_policies(&mut self, declarations: Vec<PolicyDecl>) -> Result<Outcome> {
+        let mut next = self.persistence.policies.clone();
+        let mut seen = BTreeSet::new();
+        // Una FORCE su una famiglia estranea non autorizza altre rimozioni.
+        let mut unconfirmed = next.clone();
+        let mut edits = Edits::new();
+        for PolicyDecl {
+            name,
+            policy,
+            group,
+            force,
+        } in declarations
+        {
+            if !seen.insert((group.is_some(), name.clone())) {
+                return Err(fail("duplicate_argument", format!("duplicate policy for {name}")));
+            }
+            if force && policy != Policy::Memory {
+                return Err(fail("invalid_param", "FORCE is valid only for MEMORY"));
+            }
+            if let Some(mode) = group {
+                if !force {
+                    unconfirmed.groups.insert(name.clone(), (policy, mode));
+                }
+                if next.groups.insert(name.clone(), (policy, mode)) != Some((policy, mode)) {
+                    edits.insert(Slot::GroupPolicy(name), Some(Definition::GroupPolicy(policy, mode)));
+                }
+            } else {
+                if !force {
+                    unconfirmed.types.insert(name.clone(), policy);
+                }
+                if next.types.insert(name.clone(), policy) != Some(policy) {
+                    edits.insert(Slot::Policy(name), Some(Definition::Policy(policy)));
+                }
+            }
+        }
+        if edits.is_empty() {
+            return Ok(Outcome {
+                output: Output::None,
+                revision: self.revision,
+                committed: false,
+                notifications: Vec::new(),
+            });
+        }
+        let mut disk = Vec::new();
+        for (id, row) in &self.objects {
+            let from = self.persistence.policies.effective(id, row);
+            let to = next.effective(id, row);
+            if from == to {
+                continue;
+            }
+            self.check_downgrade(id, to)?;
+            if to == Policy::Memory {
+                if unconfirmed.effective(id, row) == Policy::Memory {
+                    return Err(fail("invalid_param", format!("demoting {id} to MEMORY requires FORCE")));
+                }
+                disk.push(removal(id));
+            } else if from == Policy::Memory {
+                disk.push(Change {
+                    identity: id.clone(),
+                    before: None,
+                    after: Some(row.clone()),
+                });
+            }
+        }
+        self.commit(Vec::new(), Vec::new(), edits, Output::None, CommitKind::Policies(disk))
+    }
+}
+
+fn removal(id: &Identity) -> Change {
+    Change {
+        identity: id.clone(),
+        before: None,
+        after: None,
     }
 }
 
@@ -144,16 +459,47 @@ impl Database {
         std::mem::take(&mut self.persistence.wake)
     }
 
-    pub fn flush(&mut self) -> Result<()> {
-        if self.persistence.pending.is_empty()
-            && self.persistence.buffered_history.is_empty()
-            && self.reserved == self.revision
-        {
-            return Ok(());
+    /// Riprende senza attendere l'esito dei flush in background: il limite
+    /// confermato e le scritture di un flush fallito, di nuovo in coda.
+    fn reclaim(&mut self) {
+        let (confirmed, orphan) = self.persistence.gate.take();
+        self.reserved = self.reserved.max(confirmed);
+        if let Some((pending, edits)) = orphan {
+            for (id, after) in pending {
+                self.persistence.pending.entry(id).or_insert(after);
+            }
+            let newer = std::mem::replace(&mut self.persistence.buffered_history, edits);
+            self.persistence.buffered_history.extend(newer);
+            // Riprova presto, ma senza un ciclo stretto su un disco in errore.
+            let retry = Instant::now() + Duration::from_millis(100);
+            self.persistence.due = Some(self.persistence.due.map_or(retry, |d| d.min(retry)));
+            self.persistence.wake = true;
         }
-        // Solo l'ultima versione per identità, anche dopo molte scritture.
-        let batch: Vec<_> = self
-            .persistence
+    }
+
+    /// Attende il flush in volo prima di una scrittura su disco sotto lock.
+    fn settle(&mut self) {
+        self.persistence.gate.wait();
+        self.reclaim();
+    }
+
+    // La chiave `reserved` si riscrive solo per abbassarla: un valore uguale
+    // o già superato dalla revisione resta valido così com'è su disco.
+    fn write_at(&mut self, revision: u64, reserved: u64, changes: &[Change], edits: &Edits) -> Result<()> {
+        if reserved < self.reserved {
+            self.storage.commit_reserved(revision, reserved, changes, edits)
+        } else {
+            self.storage.commit_all(revision, changes, edits)
+        }
+    }
+
+    fn buffer_empty(&self) -> bool {
+        self.persistence.pending.is_empty() && self.persistence.buffered_history.is_empty()
+    }
+
+    // Le scritture buffered in attesa, solo l'ultima versione per identità.
+    fn pending_changes(&self) -> Vec<Change> {
+        self.persistence
             .pending
             .iter()
             .map(|(id, r)| Change {
@@ -161,14 +507,78 @@ impl Database {
                 before: None,
                 after: r.clone(),
             })
-            .collect();
+            .collect()
+    }
+
+    /// Scrive subito le modifiche in attesa e chiude la riserva di revisioni:
+    /// alla riapertura numerazione e replay persistente proseguono senza
+    /// salti. Lo usano close, backup e il comando esplicito.
+    pub fn flush(&mut self) -> Result<()> {
+        self.flush_with(true)
+    }
+
+    fn flush_with(&mut self, exact: bool) -> Result<()> {
+        self.settle();
+        let reserved = if exact {
+            self.revision
+        } else {
+            self.reserved.max(self.revision.saturating_add(RESERVE_WINDOW))
+        };
+        if self.buffer_empty()
+            && self.persistence.written == self.revision
+            && (!exact || self.reserved == self.revision)
+        {
+            return Ok(());
+        }
+        let batch = self.pending_changes();
         self.storage
-            .commit_all(self.revision, &batch, &self.persistence.buffered_history)?;
+            .commit_reserved(self.revision, reserved, &batch, &self.persistence.buffered_history)?;
         self.persistence.buffered_history.clear();
-        self.reserved = self.revision;
         self.persistence.pending.clear();
         self.persistence.due = None;
+        self.persistence.written = self.revision;
+        self.reserved = reserved;
         Ok(())
+    }
+
+    /// Se il flush è dovuto, toglie dal buffer le modifiche e le prepara per
+    /// una scrittura fuori dal lock (vedi [`PendingFlush`]). I commit buffered
+    /// proseguono intanto senza attendere; quelli durevoli attendono la fine.
+    /// Senza un backend separabile il flush avviene qui, in modo sincrono.
+    pub fn take_flush(&mut self) -> Result<Option<PendingFlush>> {
+        self.reclaim();
+        if self.persistence.delay() != Some(0) {
+            return Ok(None);
+        }
+        if self.buffer_empty() {
+            self.persistence.due = None;
+            return Ok(None);
+        }
+        let Some(storage) = self.storage.detach() else {
+            self.flush()?;
+            return Ok(None);
+        };
+        if !self.persistence.gate.begin() {
+            return Ok(None);
+        }
+        let flush = PendingFlush {
+            storage,
+            revision: self.revision,
+            reserved: self.reserved.max(self.revision.saturating_add(RESERVE_WINDOW)),
+            changes: self.pending_changes(),
+            edits: std::mem::take(&mut self.persistence.buffered_history),
+            gate: Arc::clone(&self.persistence.gate),
+            done: false,
+        };
+        self.persistence.pending.clear();
+        self.persistence.due = None;
+        self.persistence.written = self.revision;
+        Ok(Some(flush))
+    }
+
+    /// Se un flush è dovuto (per il worker che lo esegue fuori dal lock).
+    pub fn flush_due(&self) -> bool {
+        self.persistence.delay() == Some(0) && !self.persistence.gate.busy()
     }
 
     pub(super) fn persist(
@@ -176,73 +586,214 @@ impl Database {
         entry: &LogEntry,
         object_count: usize,
         edits: &Edits,
-        virtual_time: bool,
+        kind: CommitKind,
     ) -> Result<()> {
-        let revision = entry.revision;
+        self.reclaim();
         let changes = &entry.changes[..object_count];
-        // Con replay durevole anche i campioni temporali devono restare
-        // ricostruibili. Gli oggetti memory non vanno mai nel registro.
-        let policy = if virtual_time && !self.persistent_history() {
-            Policy::Memory
-        } else {
-            self.persistence.batch(changes, edits)?
+        self.validate_persistence(changes, edits)?;
+        let revision = entry.revision;
+        let logging = self.persistent_history();
+        let batch = match &kind {
+            CommitKind::Policies(rows) => Batch {
+                durable: Cow::Borrowed(rows),
+                volatile: rows.iter().any(|c| c.after.is_none()),
+                ..Default::default()
+            },
+            CommitKind::Sample if !logging => Batch {
+                volatile: true,
+                ..Default::default()
+            },
+            _ => self
+                .persistence
+                .batch(changes, !edits.is_empty(), matches!(kind, CommitKind::Relaxed)),
         };
-        if policy == Policy::Durable {
-            if self.persistent_history() {
-                self.flush()?;
-                let mut logged = edits.clone();
-                Self::log_edits(entry, self.history_capacity(), &mut logged);
-                for slot in edits.keys() {
-                    let group = match slot {
-                        Slot::Dynamic(name) => views::named(views::DYNAMIC, name),
-                        Slot::Aggregate(name) => views::named(views::TOTAL, name),
-                        _ => continue,
-                    };
-                    logged.insert(Slot::ViewSince(group), Some(Definition::Version(revision)));
-                }
-                self.storage.commit_all(revision, changes, &logged)?;
-                self.persistence.replay_len = self.history_capacity().min(self.persistence.replay_len + 1);
-            } else {
-                self.storage.commit_all(revision, changes, edits)?;
-            }
-            self.reserved = revision;
-            return Ok(());
-        }
-        if self.persistent_history()
-            && !self.persistence.pending.is_empty()
+        // Senza replay persistente un commit di soli eventi non ha nulla da
+        // salvare se la sua revisione è già riservata su disco.
+        let immediate = !batch.durable.is_empty()
+            || !edits.is_empty()
+            || (changes.is_empty() && (logging || revision > self.reserved));
+        let capacity = self.history_capacity();
+
+        if !immediate
+            && logging
             && !self.persistence.buffered_history.is_empty()
-            && self.persistence.buffered_history.len() as u64 >= self.history_capacity().saturating_mul(2)
+            && self.persistence.buffered_history.len() as u64 >= capacity.saturating_mul(2)
         {
-            self.flush()?;
+            self.flush_with(false)?;
         }
-        // Prenota solo il numero di revisione. Nessun campo volatile va su disco.
-        if revision > self.reserved {
-            let ceiling = revision.saturating_add(4095);
-            self.storage.commit(ceiling, &[])?;
-            self.reserved = ceiling;
-        }
-        if policy == Policy::Memory && self.persistence.replay_len > 0 {
-            // Le revisioni precedenti la lacuna non sono più riproducibili.
-            // Rimuovile al prossimo flush senza serializzare i dati volatili.
-            for rev in revision - self.persistence.replay_len..revision {
-                self.persistence.buffered_history.insert(Slot::History(rev), None);
+
+        // I cambiamenti ai buffer diventano visibili solo dopo il successo
+        // della parte su disco. Un errore non lascia metà operazione in RAM.
+        let mut disk_edits = Cow::Borrowed(edits);
+        let mut deferred = Edits::new();
+        let mut replay_len = self.persistence.replay_len;
+        if logging {
+            if batch.volatile {
+                // Il replay non può attraversare una lacuna né memorizzare
+                // il contenuto di righe rimaste esclusivamente in memoria.
+                for rev in revision - replay_len..revision {
+                    if immediate {
+                        disk_edits.to_mut().insert(Slot::History(rev), None);
+                    } else {
+                        deferred.insert(Slot::History(rev), None);
+                    }
+                }
+                replay_len = 0;
+            } else {
+                // RELAXED con una parte buffered: il registro completo si
+                // pubblica solo al flush della parte ancora mancante.
+                let log = if batch.delay.is_some() {
+                    &mut deferred
+                } else {
+                    disk_edits.to_mut()
+                };
+                Self::log_edits(entry, capacity, log);
+                replay_len = capacity.min(replay_len + 1);
             }
-            self.persistence.replay_len = 0;
-        }
-        if let Policy::Buffered(ms) = policy {
-            if self.persistent_history() {
-                Self::log_edits(entry, self.history_capacity(), &mut self.persistence.buffered_history);
-                self.persistence.replay_len = self.history_capacity().min(self.persistence.replay_len + 1);
+            for slot in edits.keys() {
+                let group = match slot {
+                    Slot::Dynamic(name) => views::named(views::DYNAMIC, name),
+                    Slot::Aggregate(name) => views::named(views::TOTAL, name),
+                    _ => continue,
+                };
+                disk_edits
+                    .to_mut()
+                    .insert(Slot::ViewSince(group), Some(Definition::Version(revision)));
             }
+        }
+        if immediate {
+            self.settle();
+            // Con replay persistente e nulla che resti in attesa il disco è
+            // completo fino a questa revisione: la riserva si chiude, così la
+            // riapertura prosegue il replay senza salti.
+            let reserved = if logging && batch.delay.is_none() {
+                revision
+            } else {
+                self.reserved.max(revision)
+            };
+            // Un commit durevole porta con sé, nella stessa transazione e con
+            // un solo fsync, le scritture buffered precedenti: sul disco non
+            // può mai comparire senza ciò che lo precede.
+            if self.buffer_empty() {
+                self.write_at(revision, reserved, &batch.durable, &disk_edits)?;
+            } else {
+                let mut rows = self.persistence.pending.clone();
+                for ch in batch.durable.iter() {
+                    rows.insert(ch.identity.clone(), ch.after.clone());
+                }
+                let rows: Vec<Change> = rows
+                    .into_iter()
+                    .map(|(identity, after)| Change {
+                        identity,
+                        before: None,
+                        after,
+                    })
+                    .collect();
+                let mut all = self.persistence.buffered_history.clone();
+                all.extend(disk_edits.iter().map(|(k, v)| (k.clone(), v.clone())));
+                self.write_at(revision, reserved, &rows, &all)?;
+                self.persistence.pending.clear();
+                self.persistence.buffered_history.clear();
+                self.persistence.due = None;
+            }
+            self.persistence.written = revision;
+            self.reserved = reserved;
+        } else if revision > self.reserved {
+            // Raro: un flush riserva già una finestra ampia di revisioni.
+            self.settle();
+            if revision > self.reserved {
+                let ceiling = revision.saturating_add(RESERVE_WINDOW);
+                self.storage
+                    .commit_reserved(self.persistence.written, ceiling, &[], &Edits::new())?;
+                self.reserved = ceiling;
+            }
+        }
+        self.persistence.buffered_history.extend(deferred);
+        self.persistence.replay_len = replay_len;
+        if let Some(ms) = batch.delay {
             let deadline = Instant::now() + Duration::from_millis(ms);
             if self.persistence.due.is_none_or(|t| deadline < t) {
                 self.persistence.wake = true;
                 self.persistence.due = Some(deadline);
             }
-            for ch in changes {
+            for ch in batch.buffered.iter() {
                 self.persistence.pending.insert(ch.identity.clone(), ch.after.clone());
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Batch<'a> {
+    durable: Cow<'a, [Change]>,
+    buffered: Cow<'a, [Change]>,
+    delay: Option<u64>,
+    volatile: bool,
+}
+
+impl Persistence {
+    fn batch<'a>(&self, changes: &'a [Change], catalog: bool, relaxed: bool) -> Batch<'a> {
+        if changes.is_empty() || (self.policies.types.is_empty() && self.policies.groups.is_empty()) {
+            return Batch {
+                durable: Cow::Borrowed(changes),
+                ..Default::default()
+            };
+        }
+        let mut batch = Batch::default();
+        if !relaxed {
+            // MEMORY resta fuori dal disco anche in un commit più forte: dopo
+            // un riavvio non esisterebbe comunque, quindi non serve
+            // all'atomicità. Gli altri oggetti seguono la policy più forte.
+            let mut strongest = catalog.then_some(Policy::Durable);
+            let mut memory = false;
+            for change in changes {
+                match self.policies.for_change(change) {
+                    Policy::Memory => memory = true,
+                    p => strongest = Some(strongest.map_or(p, |s: Policy| s.strongest(p))),
+                }
+            }
+            // Nel caso ordinario si prestano le righe originali allo storage.
+            let mut stored: Cow<'a, [Change]> = Cow::Borrowed(changes);
+            if memory {
+                batch.volatile = true;
+                let mut kept = Vec::with_capacity(changes.len());
+                for ch in changes {
+                    if self.policies.for_change(ch) != Policy::Memory {
+                        kept.push(ch.clone());
+                    } else if self.was_stored(ch) {
+                        kept.push(removal(&ch.identity));
+                    }
+                }
+                stored = Cow::Owned(kept);
+            }
+            match strongest {
+                Some(Policy::Buffered(ms)) => {
+                    batch.buffered = stored;
+                    batch.delay = Some(ms);
+                }
+                // Durevole, oppure solo righe MEMORY con una copia da togliere.
+                _ => batch.durable = stored,
+            }
+            return batch;
+        }
+        for change in changes {
+            match self.policies.for_change(change) {
+                Policy::Durable => batch.durable.to_mut().push(change.clone()),
+                Policy::Buffered(ms) => {
+                    batch.buffered.to_mut().push(change.clone());
+                    batch.delay = Some(batch.delay.map_or(ms, |old| old.min(ms)));
+                }
+                Policy::Memory => {
+                    batch.volatile = true;
+                    // JOIN/LEAVE verso MEMORY: non lasciare una versione
+                    // obsoleta che riapparirebbe al riavvio.
+                    if self.was_stored(change) {
+                        batch.durable.to_mut().push(removal(&change.identity));
+                    }
+                }
+            }
+        }
+        batch
     }
 }

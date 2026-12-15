@@ -217,6 +217,7 @@ impl Database {
         let body = self.prepare(Action {
             mode: Mode::Execute,
             atomic: true,
+            relaxed: false,
             stmts: def.body.clone(),
         })?;
         let mut used: Vec<(String, ParamUse)> = body.params.iter().map(|(k, v)| (k.clone(), *v)).collect();
@@ -224,6 +225,7 @@ impl Database {
             let check = self.prepare(Action {
                 mode: Mode::Execute,
                 atomic: true,
+                relaxed: false,
                 stmts: vec![Stmt {
                     kind: StmtKind::Require(filter.clone()),
                     loc: Default::default(),
@@ -262,9 +264,10 @@ impl Database {
         })
     }
 
-    /// Esegue `DEFINE RULE` o `DROP RULE`, scritti in EAL.
+    /// Esegue una dichiarazione di catalogo EAL.
     pub fn catalog_text(&mut self, text: &str) -> Result<Outcome> {
         match parser::parse_catalog(text)? {
+            CatalogStmt::Policies(decls) => self.define_policies(decls),
             CatalogStmt::DefineRule(def) => {
                 let rule = Arc::new(self.compile_rule(&def, text)?);
                 let mut edits = Edits::new();
@@ -272,7 +275,7 @@ impl Database {
                     Slot::Rule(def.name.clone()),
                     Some(Definition::Rule(text.trim().to_string())),
                 );
-                let outcome = self.commit(Vec::new(), Vec::new(), edits, Output::None, false)?;
+                let outcome = self.commit(Vec::new(), Vec::new(), edits, Output::None, CommitKind::Strongest)?;
                 self.behavior.rules.insert(def.name, rule);
                 Ok(outcome)
             }
@@ -282,7 +285,7 @@ impl Database {
                 }
                 let mut edits = Edits::new();
                 edits.insert(Slot::Rule(name.clone()), None);
-                let outcome = self.commit(Vec::new(), Vec::new(), edits, Output::None, false)?;
+                let outcome = self.commit(Vec::new(), Vec::new(), edits, Output::None, CommitKind::Strongest)?;
                 self.behavior.rules.remove(&name);
                 Ok(outcome)
             }

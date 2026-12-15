@@ -48,9 +48,12 @@ defmodule EntiaDB do
   Opzioni:
 
     * `:namespace` — isola dati e catalogo in un file dedicato sotto PATH.namespaces.
+    * `:caches` — viste ETS opzionali con nome, per esempio
+      `[universe: [selector: {:type, :sector}, async: true, compressed: true]]`.
+      Si recuperano con `EntiaDB.Cache.fetch/2`. Vedi `cache/3`.
     * `:persistent_history` — salva la finestra di replay, ereditata alle
       aperture successive. Disattivata sui nuovi file, `false` rimuove lo storico salvato.
-    * :persistence — modalità per tipo, ad esempio [session: :memory, sensor: {:buffered, 100}]
+    * `:persistence` — modalità per tipo, ad esempio `[session: :memory, sensor: {:buffered, 100}]`
     * `:history` — numero massimo di commit conservati nell'anello in RAM
       dell'istanza (predefinito 256). Con `0` rimangono attive le notifiche
       in diretta. `:log_retention` è un alias per compatibilità.
@@ -66,17 +69,15 @@ defmodule EntiaDB do
   """
   @spec open(Path.t(), keyword()) :: {:ok, db()} | {:error, Error.t()}
   def open(path, opts \\ []) do
-    {policies, opts} =
-      if is_map(opts),
-        do: Map.pop(opts, :persistence, []),
-        else: Keyword.pop(opts, :persistence, [])
+    {policies, opts} = pop_option(opts, :persistence)
+    {caches, opts} = pop_option(opts, :caches)
 
     with {:ok, db} <- path |> to_string() |> Native.open(opts) |> wrap() do
       config = if policies == [], do: :ok, else: command(db, {:policies, policies})
 
       case config do
         success when success == :ok or elem(success, 0) == :ok ->
-          start_instance(db)
+          start_instance(db, caches)
 
         error ->
           Native.close(db)
@@ -107,7 +108,9 @@ defmodule EntiaDB do
   Include il catalogo e le scritture `:buffered` ancora in attesa, che vengono
   rese durevoli anche nell'originale. Con `compression: :gzip` comprime il file.
   Include lo storico persistente, i servizi durevoli e la coda AFTER COMMIT.
-  Esclude oggetti `:memory`, storico solo in RAM, sottoscrizioni e lease.
+  Include gli oggetti `:memory` solo se l'ultima scrittura è stata salvata
+  da un commit con policy più forte. Esclude lo storico solo in RAM,
+  le sottoscrizioni e i lease.
   Se il file esiste, restituisce l'errore `:already_exists`.
   """
   @spec backup(db(), Path.t(), keyword()) :: {:ok, revision()} | {:error, Error.t()}
@@ -151,12 +154,15 @@ defmodule EntiaDB do
     end
   end
 
-  defp start_instance(db) do
-    case EntiaDB.Service.reload(db) do
-      :ok ->
-        EntiaDB.Runtime.wake(db)
-        {:ok, db}
+  defp pop_option(opts, key) when is_map(opts), do: Map.pop(opts, key, [])
+  defp pop_option(opts, key), do: Keyword.pop(opts, key, [])
 
+  defp start_instance(db, caches \\ []) do
+    with :ok <- EntiaDB.Service.reload(db),
+         :ok <- EntiaDB.Cache.configure(db, caches) do
+      EntiaDB.Runtime.wake(db)
+      {:ok, db}
+    else
       error ->
         close(db)
         error
@@ -197,6 +203,17 @@ defmodule EntiaDB do
     end
   end
 
+  @doc """
+  Valore binario opaco per un campo o parametro, fino a 1 MiB. Le letture
+  restituiscono direttamente il binary. Usare di nuovo `bytes/1` per scriverlo.
+  """
+  @spec bytes(binary()) :: {:bytes, binary()}
+  def bytes(data) when is_binary(data), do: {:bytes, data}
+
+  @doc "Serializza un termine in ETF per un campo opaco. Il core conserva solo i byte."
+  @spec etf(term()) :: {:bytes, binary()}
+  def etf(value), do: bytes(:erlang.term_to_binary(value))
+
   @doc "Costruisce un'identità da passare come parametro."
   @spec object(String.t() | atom(), key()) :: identity()
   def object(type, id), do: {:object, to_string(type), id}
@@ -225,6 +242,17 @@ defmodule EntiaDB do
 
   `revision` è la revisione del commit, o quella corrente se l'azione non
   ha modificato nulla. Con `VALIDATE` e `SIMULATE` non avviene alcun commit.
+
+  `ATOMIC` equivale a `ATOMIC STRONGEST`. La policy più durevole si applica
+  a tutte le modifiche, anche agli oggetti `MEMORY`. Con `ATOMIC RELAXED`
+  ogni oggetto mantiene la propria policy e dopo un arresto può rimanere
+  solo una parte delle modifiche su disco.
+
+  Puoi dichiarare più policy in una chiamata separata. Il catalogo le
+  conserva alla riapertura. Vedi anche `persistence/4`.
+
+      EntiaDB.execute(db, "DEFINE TYPE fleet PERSIST DURABLE
+                          DEFINE GROUP fleet PERSIST BUFFERED 50 MS OVERRIDE")
   """
   @spec execute(db(), action(), map() | keyword()) ::
           {:ok, result(), revision()} | {:error, Error.t()}
@@ -295,7 +323,16 @@ defmodule EntiaDB do
     end
   end
 
-  defp get_object(db, type, id, opts) do
+  defp get_object(db, type, id, []) do
+    case Native.try_read(db, :get, to_string(type), id) do
+      :retry -> execute_get(db, type, id, [])
+      result -> result
+    end
+  end
+
+  defp get_object(db, type, id, opts), do: execute_get(db, type, id, opts)
+
+  defp execute_get(db, type, id, opts) do
     get_opts =
       %{ref: Keyword.get(opts, :ref, opts[:delivery] == :reference)}
       |> then(fn o ->
@@ -325,7 +362,8 @@ defmodule EntiaDB do
     * `:on` — sottoinsieme di `[:enter, :change, :exit]` (solo strutturato);
     * :delivery — :delta (predefinito), :reference, :binary (ETF) o :materialized
     * :max_pending — finestra di messaggi inclusi gli snapshot, confermati con demand/2
-    * :cache — :ets mantiene la proiezione per EntiaDB.Cache.get/2
+    * `:cache` — `:ets` oppure `{:ets, [compressed: true, batch_size: 256, async: false]}`
+      mantiene la proiezione in ETS. Vedi `cache/3` ed `EntiaDB.Cache`.
     * `:since` — invia i delta successivi alla revisione indicata, poi
       continua in diretta. Se mancano revisioni nell'anello o il cursore
       è nel futuro arriva `{:resync_required, id}`. In tal caso la
@@ -337,24 +375,71 @@ defmodule EntiaDB do
   @spec subscribe(db(), String.t() | tuple(), keyword()) ::
           {:ok, Subscription.t()} | {:error, Error.t()}
   def subscribe(db, selector, opts \\ []) do
-    opts =
-      Enum.map(opts, fn
-        {:fields, fields} -> {:fields, Enum.map(fields, &to_string/1)}
-        {:where, {field, value}} -> {:where, {to_string(field), value}}
-        other -> other
-      end)
+    with {:ok, {cache, opts}} <- checked(fn -> subscription_options(opts) end) do
+      subscribe_with_cache(db, selector, cache, opts)
+    end
+  end
 
-    case Keyword.pop(opts, :cache) do
-      {:ets, opts} ->
+  defp subscription_options(opts) do
+    opts
+    |> Enum.map(fn
+      {:fields, fields} -> {:fields, Enum.map(fields, &to_string/1)}
+      {:where, {field, value}} -> {:where, {to_string(field), value}}
+      other -> other
+    end)
+    |> Keyword.pop(:cache)
+  end
+
+  defp subscribe_with_cache(db, selector, cache, opts) do
+    case cache do
+      :ets ->
         EntiaDB.Cache.start(db, selector, opts)
 
-      {nil, opts} ->
+      {:ets, config} when is_list(config) ->
+        EntiaDB.Cache.start(db, selector, opts, config)
+
+      disabled when disabled in [nil, false] ->
         subscribe_direct(db, selector, opts)
 
       _ ->
-        {:error, %Error{code: :invalid_param, phase: :subscribe, message: "expected cache: :ets"}}
+        {:error,
+         %Error{
+           code: :invalid_param,
+           phase: :subscribe,
+           message: "expected cache: :ets or cache: {:ets, options}"
+         }}
     end
   end
+
+  @doc """
+  Mantiene una proiezione ETS aggiornata dai commit, con caricamento a pagine.
+
+  Equivale a `subscribe/3` con `cache: :ets`. Accetta `:fields`, `:where`,
+  `:max_pending` e le opzioni di `EntiaDB.Cache`. Con `async: true` restituisce
+  subito il riferimento e `EntiaDB.Cache.sync/2` attende la vista completa.
+
+      {:ok, sector} = EntiaDB.cache(db, {:sector, 12}, fields: [:health],
+        compressed: true, batch_size: 128, async: true)
+      {:ok, _revision} = EntiaDB.Cache.sync(sector)
+      EntiaDB.Cache.get(sector, :fleet, "F1")
+      EntiaDB.unsubscribe(sector)
+  """
+  @spec cache(db(), String.t() | tuple() | atom(), keyword()) ::
+          {:ok, Subscription.t()} | {:error, Error.t()}
+  def cache(db, selector, opts \\ []),
+    do: subscribe(db, selector, Keyword.put(opts, :cache, :ets))
+
+  @doc false
+  def subscribe_cache(db, selector, opts), do: subscribe_direct(db, selector, {:cache, opts})
+
+  @doc """
+  Registra una callback per il processo che gestisce una vista ETS.
+  Accetta un database aperto o una funzione che restituisce `{pid, db}`
+  (oppure `nil` durante il riavvio). Vedi `EntiaDB.Watch.handle/3`.
+  """
+  @spec watch(EntiaDB.Watch.source(), identity(), [atom() | String.t()], EntiaDB.Watch.callback()) ::
+          EntiaDB.Watch.t()
+  defdelegate watch(source, object, fields, callback), to: EntiaDB.Watch, as: :open
 
   defp subscribe_direct(db, target, opts) do
     with {:ok, selector} <- checked_selector(target) do
@@ -405,12 +490,112 @@ defmodule EntiaDB do
   def unsubscribe(%Subscription{cache: pid}) when is_pid(pid), do: EntiaDB.Cache.stop(pid)
   def unsubscribe(%Subscription{resource: resource}), do: Native.unsubscribe(resource)
 
-  @doc "Crea un indice su un campo o una lista ordinata di campi. Con `unique: true` controlla anche i batch."
-  def index(db, type, field, opts \\ []),
-    do: command(db, {:index, type, field, Keyword.get(opts, :unique, false)})
+  @doc """
+  Crea un indice su un campo o una lista ordinata di campi. Con `unique: true`
+  controlla anche i batch. Con `if_not_exists: true` riusa un indice esistente
+  solo se coincidono sia i campi in ordine sia il vincolo di unicità.
+  """
+  def index(db, type, field, opts \\ []) do
+    action = if opts[:if_not_exists], do: :ensure_index, else: :index
+    command(db, {action, type, field, Keyword.get(opts, :unique, false)})
+  end
 
   @doc "Cerca le identità indicizzate per valore."
   def lookup(db, type, field, value), do: read(db, {:lookup, type, field, value})
+
+  @typedoc "Riga letta in blocco: chiave, versione e campi dell'oggetto."
+  @type row :: {key(), non_neg_integer(), map()}
+
+  @doc """
+  Legge più oggetti con una sola chiamata e un lock di lettura.
+
+  Restituisce una riga `{key, version, fields}` per identità, nello stesso
+  ordine, oppure `nil` se l'oggetto non esiste. La versione si può passare
+  a `write/2` per un commit ottimistico.
+  """
+  @spec fetch(db(), [identity()]) :: {:ok, [row() | nil], revision()} | {:error, Error.t()}
+  def fetch(db, [{:object, type, id}] = ids) when is_binary(type) or is_atom(type) do
+    case Native.try_read(db, :fetch, to_string(type), id) do
+      :retry -> read_rows(db, {:fetch, ids})
+      result -> result
+    end
+  end
+
+  def fetch(db, identities) when is_list(identities), do: read_rows(db, {:fetch, identities})
+
+  @doc """
+  Legge in blocco le chiavi dello stesso tipo, con ordine, duplicati e
+  assenze come `fetch/2`. Il tipo viene decodificato una sola volta.
+  """
+  @spec fetch(db(), atom() | String.t(), [key()]) ::
+          {:ok, [row() | nil], revision()} | {:error, Error.t()}
+  def fetch(db, type, [id]) when is_binary(type) or is_atom(type),
+    do: fetch(db, [object(type, id)])
+
+  def fetch(db, type, ids) when is_list(ids), do: read_rows(db, {:fetch, type, ids})
+
+  @doc "Legge gli oggetti trovati da un indice, come `lookup/4` seguito da `fetch/2`."
+  @spec find(db(), String.t() | atom(), atom() | String.t() | list(), term()) ::
+          {:ok, [row()], revision()} | {:error, Error.t()}
+  def find(db, type, field, value), do: read_rows(db, {:find, type, field, value})
+
+  @doc """
+  Legge più chiavi di uno stesso indice sotto un unico lock. Le righe seguono
+  l'ordine delle chiavi richieste e ogni chiave viene letta una sola volta.
+  """
+  @spec find_many(db(), String.t() | atom(), atom() | String.t() | list(), list()) ::
+          {:ok, [row()], revision()} | {:error, Error.t()}
+  def find_many(db, type, fields, values) when is_list(values),
+    do: read_rows(db, {:find_many, type, fields, values})
+
+  @doc "Legge tutti gli oggetti di un tipo."
+  @spec scan(db(), String.t() | atom()) :: {:ok, [row()], revision()} | {:error, Error.t()}
+  def scan(db, type), do: read_rows(db, {:scan, type})
+
+  @doc "Legge al massimo limit oggetti in ordine di chiave, senza materializzare il resto."
+  @spec scan(db(), String.t() | atom(), non_neg_integer()) ::
+          {:ok, [row()], revision()} | {:error, Error.t()}
+  def scan(db, type, limit) when is_integer(limit) and limit >= 0,
+    do: read_rows(db, {:scan, type, limit})
+
+  @doc """
+  Applica operazioni su più oggetti in un unico commit e restituisce la revisione.
+
+    * `{:expect, identity, version}` richiede la versione letta (`nil`: l'oggetto
+      non deve esistere). I controlli valgono sullo stato confermato e
+      precedono le scritture.
+    * `{:put, identity, fields}` crea l'oggetto o ne sostituisce i campi;
+    * `{:append, type, fields}` crea una riga con chiave intera pari alla
+      revisione del commit. È consentito un solo append per tipo e commit.
+    * `{:patch, identity, fields}` aggiorna alcuni campi;
+    * `{:delete, identity}` cancella l'oggetto, se esiste.
+
+  Un controllo fallito restituisce `:revision_conflict` senza scrivere nulla.
+  Indici unici, regole e sottoscrizioni si comportano come per `execute/3`.
+  Di norma l'intero commit usa la policy più forte, anche per gli oggetti
+  `:memory`. Con `atomic: false` (EAL `ATOMIC RELAXED`) ogni oggetto usa la
+  propria policy. In RAM il commit è unico. Un arresto improvviso può lasciare
+  su disco solo una parte delle modifiche.
+  """
+  @spec write(db(), [tuple()]) :: {:ok, revision()} | {:error, Error.t()}
+  def write(db, ops) when is_list(ops) do
+    with {:ok, revision, _} <- command(db, {:write, ops}), do: {:ok, revision}
+  end
+
+  @spec write(db(), [tuple()], keyword()) :: {:ok, revision()} | {:error, Error.t()}
+  def write(db, ops, opts) when is_list(ops) do
+    with {:ok, config} <- checked(fn -> Keyword.validate!(opts, atomic: true) end),
+         {:ok, revision, _} <- command(db, {:write, ops, config[:atomic]}) do
+      {:ok, revision}
+    end
+  end
+
+  defp read_rows(db, cmd) do
+    case Native.execute(db, :read, cmd) do
+      {:ok, rows, revision} -> {:ok, rows, revision}
+      other -> wrap(other)
+    end
+  end
 
   @doc """
   Interrogazione indicizzata ordinata per chiave, estremi inclusi.
@@ -660,8 +845,15 @@ defmodule EntiaDB do
   @doc false
   def command(db, cmd) do
     case Native.execute(db, :command, cmd) do
-      {:ok, _, _} = ok -> ok
-      other -> wrap(other)
+      {:ok, result, revision, :wake} ->
+        EntiaDB.Runtime.wake(db)
+        {:ok, result, revision}
+
+      {:ok, _, _} = ok ->
+        ok
+
+      other ->
+        wrap(other)
     end
   end
 
@@ -692,8 +884,35 @@ defmodule EntiaDB do
   defp selector(name) when is_atom(name), do: {:dynamic, name}
   defp selector(other), do: other
 
-  @doc "Configura :memory, :durable o {:buffered, millisecondi} prima del primo oggetto del tipo."
-  def persistence(db, type, mode), do: command(db, {:policies, [{type, mode}]})
+  @type policy :: :memory | :durable | {:buffered, pos_integer()}
+
+  @doc "Policy effettiva di un oggetto, prima di eventuali promozioni del singolo commit."
+  @spec persistence(db(), identity()) :: {:ok, policy()} | {:error, Error.t()}
+  def persistence(db, {:object, _, _} = object), do: read(db, {:persistence, object})
+
+  @doc """
+  Equivalente a `DEFINE TYPE ... PERSIST` o `DEFINE GROUP ... PERSIST` in EAL.
+  Per i gruppi espliciti `mode: :at_least` impone un minimo e `mode: :override`
+  sostituisce la policy del tipo. A parità di modalità prevale la policy più
+  durevole. Il passaggio di oggetti esistenti a `:memory` richiede `force: true`.
+
+      EntiaDB.persistence(db, :fleet, :durable)
+      EntiaDB.persistence(db, {:group, :fleet}, {:buffered, 50}, mode: :override)
+  """
+  @spec persistence(
+          db(),
+          atom() | String.t() | {:group, atom() | String.t()},
+          policy(),
+          keyword()
+        ) ::
+          {:ok, :ok, revision()} | {:error, Error.t()}
+  def persistence(db, target, policy, opts \\ []) do
+    mode = if match?({:group, _}, target), do: :at_least
+
+    with {:ok, config} <- checked(fn -> Keyword.validate!(opts, mode: mode, force: false) end) do
+      command(db, {:persistence, target, policy, config[:mode], config[:force]})
+    end
+  end
 
   @doc "Rende durevoli le scritture buffered ancora in attesa."
   def flush(db), do: command(db, {:flush})
