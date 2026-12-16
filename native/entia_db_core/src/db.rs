@@ -1082,8 +1082,7 @@ impl Database {
                 after.version = new_rev;
             }
         }
-        self.views.hierarchy.propagate(self, changes, new_rev);
-        Ok(())
+        self.views.hierarchy.propagate(self, changes, new_rev)
     }
 
     fn install(&mut self, slot: Slot, definition: Definition) {

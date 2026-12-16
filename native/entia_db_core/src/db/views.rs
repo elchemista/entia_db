@@ -116,6 +116,9 @@ impl crate::exec::Classify for Views {
     fn child_groups(&self, ty: &str) -> &[String] {
         self.hierarchy.children(ty)
     }
+    fn nested(&self, ty: &str, family: &str) -> Option<(&str, Option<&str>)> {
+        self.hierarchy.nested(ty, family)
+    }
 }
 
 impl Views {
@@ -668,7 +671,7 @@ impl Database {
                 });
             }
         }
-        next.hierarchy.propagate(self, &mut changes, rev);
+        next.hierarchy.propagate(self, &mut changes, rev)?;
         for change in &changes {
             let before = change.before.as_ref().unwrap();
             let after = change.after.as_ref().unwrap();

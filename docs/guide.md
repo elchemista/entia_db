@@ -435,6 +435,39 @@ derives its membership from one field predicate. For a one-off filter, pass
 `where: {:status, "parked"}` or `where: {:lt, :condition, 30}` to a structured view.
 Comparison operators are `:eq`, `:ne`, `:lt`, `:le`, `:gt`, and `:ge`.
 
+### Trees of one type
+
+A type can nest in itself. Here a moon orbits a planet that orbits a star,
+and every body belongs to its star's system:
+
+```elixir
+{:ok, _, _} =
+  DB.execute(db, """
+  DEFINE GROUP orbit BY parent_id FOR body WITHIN body
+  DEFINE GROUP system BY system_id FOR body
+  """)
+
+star = DB.object(:body, "sun")
+
+{:ok, _} =
+  DB.write(db, [
+    {:put, star, %{"system_id" => "sun"}},
+    {:put, DB.object(:body, "earth"), %{"parent_id" => "sun"}},
+    {:put, DB.object(:body, "moon"), %{"parent_id" => "earth"}}
+  ])
+
+{:ok, [_, _, _]} = DB.members(db, {:system, "sun"})
+```
+
+A body receives from its container every family it does not hold by itself:
+a direct family whose field is empty (`system_id` here), or a `WITHIN` family
+whose path finds nothing. A body with its own key keeps it. The nesting
+family itself (`orbit`) is only the direct link and is not inherited.
+Changing `parent_id` moves the whole subtree in the same commit, parents
+before children. A commit that would make an object contain itself fails
+with `:cyclic_containment`. Nesting deeper than 32 levels fails with
+`:limit_exceeded`.
+
 ### Watch a threshold and a running total
 
 Count every vehicle that needs service, but show individual vehicles only in

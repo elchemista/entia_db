@@ -70,6 +70,11 @@ pub trait ReadState {
     fn child_groups(&self, _ty: &str) -> &[String] {
         &[]
     }
+    /// Annidamento sullo stesso tipo: il campo del contenitore e quello della
+    /// chiave propria, per una famiglia che l'oggetto può ricevere da lui.
+    fn nested(&self, _ty: &str, _family: &str) -> Option<(&str, Option<&str>)> {
+        None
+    }
 }
 
 impl ReadState for HashMap<Identity, Record> {
@@ -91,6 +96,7 @@ pub(crate) trait Classify {
     fn classify(&self, id: &Identity, before: Option<&Record>, record: &mut Record);
     fn parent(&self, ty: &str, family: &str) -> Option<(&str, &str)>;
     fn child_groups(&self, ty: &str) -> &[String];
+    fn nested(&self, ty: &str, family: &str) -> Option<(&str, Option<&str>)>;
 }
 
 impl ReadState for Committed<'_> {
@@ -135,6 +141,9 @@ impl ReadState for Committed<'_> {
     }
     fn child_groups(&self, ty: &str) -> &[String] {
         self.views.child_groups(ty)
+    }
+    fn nested(&self, ty: &str, family: &str) -> Option<(&str, Option<&str>)> {
+        self.views.nested(ty, family)
     }
 }
 
@@ -317,6 +326,38 @@ impl<'a, S: ReadState> Tx<'a, S> {
     /// Segue le chiavi nella vista transazionale. Anche le letture degli
     /// antenati entrano nel controllo di versione della proposta.
     fn in_group(&self, id: &Identity, group: &Group) -> bool {
+        let mut current = id.clone();
+        // Senza chiave propria la famiglia viene dal contenitore dello stesso
+        // tipo: si risale invece di fidarsi dei gruppi già salvati, che un
+        // cambio di contenitore in questa azione può aver superato.
+        for _ in 0..=32 {
+            let nested = self.base.nested(current.ty.as_str(), group.name.as_str());
+            let key = |field: &str| {
+                self.read(&current)
+                    .and_then(|r| r.fields.get(field))
+                    .and_then(|v| Key::from_value(v).ok())
+            };
+            let inherits = match nested {
+                Some((_, Some(own))) => key(own).is_none(),
+                Some((_, None)) => !self.in_own_group(&current, group),
+                None => false,
+            };
+            if !inherits {
+                return self.in_own_group(&current, group);
+            }
+            let Some(parent) = nested.and_then(|(field, _)| key(field)) else {
+                return false;
+            };
+            let parent = Identity::new(current.ty.as_str(), parent);
+            if parent == current {
+                return false;
+            }
+            current = parent;
+        }
+        false
+    }
+
+    fn in_own_group(&self, id: &Identity, group: &Group) -> bool {
         let mut current = id.clone();
         while let Some((field, parent)) = self.base.parent(current.ty.as_str(), group.name.as_str()) {
             let Some(key) = self

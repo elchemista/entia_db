@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Trees of one type.** `DEFINE GROUP orbit BY parent_id FOR body WITHIN
+  body` nests a type in itself. A body inherits from its container the
+  families it does not hold by itself (an empty key field, or a `WITHIN`
+  path that finds nothing); the nesting family stays direct. Reparenting
+  moves the subtree in the same commit, parents first. Cycles between
+  instances fail with `:cyclic_containment`; more than 32 levels with
+  `:limit_exceeded`. Transactional group reads follow the same rule.
 - **Relational subscriptions.** A reverse index routes live changes to the
   affected view rows. Identical subscriptions share dependencies. New
   metrics expose index size and the number of views and rows evaluated.
