@@ -1,38 +1,74 @@
 # EntiaDB
 
-**An embedded database for Elixir actors.** Keep state and pending work
-across process restarts.
+**EntiaDB is a high-performance embedded actor database for Elixir,
+built for multiplayer games and AI agents.** A Rust engine manages
+transactions, in-memory state and spatial indexes. Elixir/OTP handles
+message delivery and scheduling.
 
-An online store accepts an order. The warehouse reserves four notebooks.
-Then the application restarts before the order receives confirmation.
+In a [50,000-actor benchmark](#benchmarks), the median time from a move
+to its notification was **33 µs** with buffered writes and **1.90 ms**
+with durable writes. Both modes used the write-ahead log (WAL).
 
-EntiaDB saves the stock change and the confirmation message **in one commit**.
-On restart, a worker can finish the order without reserving the same
-notebooks twice.
+## Install from GitHub
 
-An **actor** has a stable address, state and a mailbox. A **worker** is the
-Elixir process that temporarily claims it. One process can serve many
-actors. An idle actor needs no PID of its own.
+Add this dependency to `deps/0` in `mix.exs`.
 
-[Run the example](#an-actor-in-action) · [12 actor recipes](#actor-recipes) ·
-[Benchmarks](#benchmarks) · [Guide](docs/guide.md) · [EAL syntax](docs/actions.md#p0-syntax)
+```elixir
+{:entia_db, github: "elchemista/entia_db", branch: "master"}
+```
 
-## Installation
-
-From a checkout of `master`, run `mix deps.get` and `iex -S mix`.
-For a Mix application, add `{:entia_db, github: "elchemista/entia_db", branch: "master"}`
-to `deps/0`. Building the Rust engine requires Elixir 1.17+ (1.x),
-compatible OTP, Rust 1.91+, Cargo and a native linker.
+Run `mix deps.get`, then `iex -S mix`. The [native build](docs/guide.md#installation)
+requires Rust and Cargo.
 
 ## An actor in action
 
-A warehouse has **10 notebooks**. Order 7 requests 4 and order 8 requests
-6. Both orders send requests to the same inventory actor. We'll restart
-the database after the first reservation and watch the store mark the
-notebooks as sold out after the second.
+```elixir
+alias EntiaDB, as: DB
+alias EntiaDB.World
 
-Run the Elixir blocks in order in one IEx session. The pattern matches
-check each result.
+{:ok, db} = DB.open("data/arena.redb", wal: true)
+
+{:ok, _, _} = DB.execute(db, """
+DEFINE WORLD arena BY match_id FOR player
+  SPATIAL USING x, y CELL 32
+  PERSIST BUFFERED 50 MS
+END
+DEFINE ACTOR player STATE player END
+""")
+
+player = {:actor, :player, 7}
+{:ok, _} = DB.write(db, [{:put, player, %{match_id: 1, x: 4, y: 8}}])
+{:ok, %{"x" => 4, "y" => 8}} = DB.get(db, player)
+```
+
+`BUFFERED 50 MS` makes changes visible in RAM immediately. A crash can
+lose writes awaiting flush. Use `DURABLE` for changes that must survive
+a restart.
+
+## Let an AI agent try a move
+
+`DB.fork/1` creates an isolated copy of the database in RAM. The agent can
+test a move and inspect the destination cell while the live player stays
+in place.
+
+```elixir
+{:ok, arena} = DB.world(db, :arena, 1)
+destination = World.cell(arena, 40, 8)
+{:ok, trial} = DB.fork(db)
+
+{:ok, _} = DB.write(trial, [{:patch, player, %{x: 40}}])
+{:ok, [{:object, "player", 7}]} = DB.members(trial, destination)
+{:ok, []} = DB.members(db, destination)
+
+:ok = DB.close(trial)
+:ok = DB.close(db)
+```
+
+## Exchange messages between actors
+
+Run the next five examples in one IEx session. Two orders request stock
+from the same inventory actor. Restart the database between the reservation
+and its confirmation.
 
 ### 1. Give each actor an address
 
