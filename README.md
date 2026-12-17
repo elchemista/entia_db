@@ -1,11 +1,14 @@
 # EntiaDB
 
-**An embedded database for Elixir actors.**
+**An embedded database for Elixir actors.** Keep state and pending work
+across process restarts.
 
-Send a command to `{:actor, :asteroid, 42}` while no worker is running.
-Start a worker when the command is due. It can subtract ore, queue a reply
-to the ship and acknowledge the request **in one commit**. If the worker
-dies before that commit, another process can pick up the request.
+An online store accepts an order. The warehouse reserves four notebooks.
+Then the application restarts before the order receives confirmation.
+
+EntiaDB saves the stock change and the confirmation message **in one commit**.
+On restart, a worker can finish the order without reserving the same
+notebooks twice.
 
 An **actor** has a stable address, state and a mailbox. A **worker** is the
 Elixir process that temporarily claims it. One process can serve many
@@ -23,9 +26,10 @@ compatible OTP, Rust 1.91+, Cargo and a native linker.
 
 ## An actor in action
 
-Two ships share an asteroid with **10 units of ore**. Ship 7 takes 4,
-then ship 8 takes the last 6. We will restart the database mid-delivery
-and watch the asteroid disappear from the map when it runs out.
+A warehouse has **10 notebooks**. Order 7 requests 4 and order 8 requests
+6. Both orders send requests to the same inventory actor. We'll restart
+the database after the first reservation and watch the store mark the
+notebooks as sold out after the second.
 
 Run the Elixir blocks in order in one IEx session. The pattern matches
 check each result.
@@ -36,61 +40,66 @@ check each result.
 alias EntiaDB, as: DB
 alias EntiaDB.{Cache, World}
 
-path = Path.join(System.tmp_dir!(), "mine-#{System.system_time(:nanosecond)}.redb")
+path = Path.join(System.tmp_dir!(), "store-#{System.system_time(:nanosecond)}.redb")
 {:ok, db} = DB.open(path, wal: true)
 
 {:ok, _, _} = DB.execute(db, """
-DEFINE WORLD space BY galaxy FOR ship, rock SPATIAL USING x, y CELL 32 END
-DEFINE ACTOR ship STATE ship END
-DEFINE ACTOR asteroid STATE rock EPHEMERAL UNTIL EVENT "depleted" BY rock_id END
+DEFINE WORLD shop BY store_id FOR order, product END
+DEFINE ACTOR order STATE order END
+DEFINE ACTOR inventory STATE product END
 """)
 
-scout = {:actor, :ship, 7}
-hauler = {:actor, :ship, 8}
-asteroid = {:actor, :asteroid, 42}
+order_a = {:actor, :order, 7}
+order_b = {:actor, :order, 8}
+stock = {:actor, :inventory, 42}
 
 {:ok, _} = DB.write(db, [
-  {:put, scout,    %{galaxy: 1, x: 4, y: 8, cargo: 0}},
-  {:put, hauler,   %{galaxy: 1, x: 5, y: 8, cargo: 0}},
-  {:put, asteroid, %{galaxy: 1, x: 6, y: 8, ore: 10}}
+  {:put, order_a, %{store_id: 1, sku: 42, units: 4, status: "new"}},
+  {:put, order_b, %{store_id: 1, sku: 42, units: 6, status: "new"}},
+  {:put, stock, %{store_id: 1, name: "Notebook", available: 10}}
 ])
 
-{:ok, %{"ore" => 10}} = DB.get(db, asteroid)
-nil = DB.lease_owner(db, asteroid)
+{:ok, %{"available" => 10}} = DB.get(db, stock)
+nil = DB.lease_owner(db, stock)
 ```
 
-`STATE rock` maps the actor address to the object `rock(42)`.
-`WORLD` indexes all three objects by galaxy and cell. `EPHEMERAL` ties the
-asteroid's lifetime to a matching event. All three exist without workers.
+`STATE product` means that the inventory actor for product 42 reads and
+writes `product(42)`. `WORLD shop BY store_id` groups orders and products
+by store. All three actors exist before a worker starts.
 
 ### 2. Teach the actors to talk
 
 ```text
-Ship 7  ── mine(4) ──▶  Asteroid 42  ── load(4) ──▶  Ship 7
-cargo 0                  ore 10 → 6                  cargo 4
+Order 7  ── reserve 4 ──▶  Inventory 42  ── confirm ──▶  Order 7
+pending                     10 → 6 available             confirmed
 ```
 
 Define each command once per family in Entia Action Language (EAL).
-`$self` is the receiving actor's state. EntiaDB supplies `$actor_key` from
-its address. The remaining parameters come from the message.
+`$self` is the receiving actor's state. EntiaDB supplies `$actor_key`
+from its address. The remaining parameters come from the message.
 
 ```elixir
-{:ok, _, _} = DB.on_message(db, {:actor, :ship}, :extract, """
-SEND "mine" TO ACTOR asteroid($target) WITH ship_id = $actor_key, units = $units
-""")
-
-{:ok, _, _} = DB.on_message(db, {:actor, :asteroid}, :mine, """
+{:ok, _, _} = DB.on_message(db, {:actor, :order}, :submit, """
 ATOMIC
-  REQUIRE $units > 0 AND $self.ore >= $units
-  DECREASE $self.ore BY $units
-  SEND "load" TO ACTOR ship($ship_id) WITH units = $units
+  REQUIRE $self.status = "new"
+  SET $self.status TO "pending"
+  SEND "reserve" TO ACTOR inventory($self.sku) WITH order_id = $actor_key, units = $self.units
 END
 """)
 
-{:ok, _, _} = DB.on_message(db, {:actor, :ship}, :load, """
+{:ok, _, _} = DB.on_message(db, {:actor, :inventory}, :reserve, """
 ATOMIC
-  INCREASE $self.cargo BY $units
-  RETURN $self.cargo
+  REQUIRE $units > 0 AND $self.available >= $units
+  DECREASE $self.available BY $units
+  SEND "confirm" TO ACTOR order($order_id)
+END
+""")
+
+{:ok, _, _} = DB.on_message(db, {:actor, :order}, :confirm, """
+ATOMIC
+  REQUIRE $self.status = "pending"
+  SET $self.status TO "confirmed"
+  RETURN $self.status
 END
 """)
 ```
@@ -119,67 +128,76 @@ run_one = fn db, address ->
   |> Task.await()
 end
 
-{:ok, _, _} = DB.send(db, scout, :extract, %{target: 42, units: 4})
-{:ok, _, _} = run_one.(db, scout)
-{:ok, _, _} = run_one.(db, asteroid)
+{:ok, _, _} = DB.send(db, order_a, :submit)
+{:ok, _, _} = run_one.(db, order_a)
+{:ok, _, _} = run_one.(db, stock)
 
-{:ok, %{"ore" => 6}} = DB.get(db, asteroid)
-{:ok, %{"cargo" => 0}} = DB.get(db, scout)
+{:ok, %{"available" => 6}} = DB.get(db, stock)
+{:ok, %{"status" => "pending"}} = DB.get(db, order_a)
 {:ok, %{queued_messages: 1}} = DB.metrics(db)
 ```
 
+Each worker processes one command. If the stock check fails, the inventory
+stays unchanged and the request remains pending. In a store you could
+handle that case by sending a rejection or waiting for a restock.
+
 ### 4. Restart between the request and the reply
 
-The asteroid has already deducted 4 ore. The reply is waiting in the
-ship's mailbox. Close the database before the ship receives it.
+The warehouse has reserved 4 notebooks. Close the database while the
+confirmation is still in the order's mailbox.
 
 ```elixir
 :ok = DB.close(db)
 {:ok, db} = DB.open(path, wal: true)
 
-{:ok, 4, _} = run_one.(db, scout)
-{:ok, %{"cargo" => 4}} = DB.get(db, scout)
+{:ok, "confirmed", _} = run_one.(db, order_a)
+{:ok, %{"available" => 6}} = DB.get(db, stock)
 {:ok, %{queued_messages: 0}} = DB.metrics(db)
 ```
 
-The new worker used the saved handler and pending reply. Each arrow is a
-separate transaction. A crash before acknowledgment can cause redelivery.
-Use idempotency keys for external effects such as payments.
+The new worker used the saved handler and pending confirmation. Each
+handler commits separately. A crash before acknowledgment can cause
+redelivery. Use idempotency keys for external effects such as payments.
 
-### 5. Let a rule retire the asteroid
+### 5. Remove a sold-out offer automatically
 
-The second ship uses the same address. When the ore reaches zero, a rule
-emits the event that ends this asteroid's lifetime. Watch the cell in a
-compressed ETS cache as the last load leaves.
+The store advertises the notebooks until they sell out. Give the offer
+its own temporary actor with the product number as its key. A rule emits
+`sold_out` when stock reaches zero. The matching offer expires, and the
+product record stays available for restocking.
 
 ```elixir
 {:ok, _, _} = DB.execute(db, """
-DEFINE RULE exhausted ON rock WHEN $self.ore = 0 DO
-  EMIT "depleted" WITH rock_id = $self.id
+DEFINE ACTOR promotion STATE offer EPHEMERAL UNTIL EVENT "sold_out" BY sku END
+""")
+{:ok, _, _} = DB.execute(db, """
+DEFINE RULE sold_out ON product WHEN $self.available = 0 DO
+  EMIT "sold_out" WITH sku = $self.id
 END
 """)
 
-{:ok, galaxy} = DB.world(db, :space, 1)
-cell = World.cell(galaxy, 6, 8)
-{:ok, radar} = DB.cache(db, cell, compressed: true)
-rock = DB.object(:rock, 42)
-{:ok, %{"ore" => 6}} = Cache.get(radar, rock)
+offer = {:actor, :promotion, 42}
+{:ok, _} = DB.write(db, [{:put, offer, %{label: "20% off"}}])
 
-{:ok, _, _} = DB.send(db, hauler, :extract, %{target: 42, units: 6})
-{:ok, _, _} = run_one.(db, hauler)
-{:ok, _, _} = run_one.(db, asteroid)
-{:ok, 6, _} = run_one.(db, hauler)
+{:ok, store} = DB.world(db, :shop, 1)
+{:ok, catalog} = DB.cache(db, World.of_type(store, :product), compressed: true)
+product = DB.object(:product, 42)
+{:ok, %{"available" => 6}} = Cache.get(catalog, product)
 
-{:ok, _} = Cache.sync(radar)
-:error = Cache.get(radar, rock)
-{:error, %DB.Error{code: :not_found}} = DB.get(db, asteroid)
-{:ok, %{"cargo" => 6}} = DB.get(db, hauler)
-:ok = DB.unsubscribe(radar)
+{:ok, _, _} = DB.send(db, order_b, :submit)
+{:ok, _, _} = run_one.(db, order_b)
+{:ok, _, _} = run_one.(db, stock)
+{:ok, "confirmed", _} = run_one.(db, order_b)
+
+{:ok, _} = Cache.sync(catalog)
+{:ok, %{"available" => 0}} = Cache.get(catalog, product)
+{:error, %DB.Error{code: :not_found}} = DB.get(db, offer)
+:ok = DB.unsubscribe(catalog)
 ```
 
-The ships now hold all 10 units. Expiration removed the rock from the
-world, cleared its mailbox and invalidated its lease. The reply already
-belongs to the hauler.
+Both orders are confirmed. The store's compressed ETS cache now shows
+zero available notebooks. `Cache.sync/1` waits for the cache to catch up
+before the last read.
 
 ## Actor recipes
 
@@ -193,25 +211,25 @@ in order.
 ### Workers and mailboxes
 
 <details>
-<summary><b>Wake a ship only when a delayed command is due</b> · <code>on_ready</code></summary>
+<summary><b>Wake an order when a status check is due</b> · <code>on_ready</code></summary>
 
-Register one callback for the ship family. Here it tells the caller which
+Register one callback for the order family. Here it tells the caller which
 address to run. In an OTP application, the callback can look up a worker
 in a Registry or start one under a DynamicSupervisor.
 
 ```elixir
-{:ok, _, _} = DB.on_message(db, {:actor, :ship}, :report, "RETURN $self.cargo")
+{:ok, _, _} = DB.on_message(db, {:actor, :order}, :report, "RETURN $self.status")
 manager = self()
-{:ok, _} = DB.on_ready(db, :ship, &send(manager, {:ready, &1}))
-{:ok, _, _} = DB.send(db, scout, :report, %{}, after: 100)
+{:ok, _} = DB.on_ready(db, :order, &send(manager, {:ready, &1}))
+{:ok, _, _} = DB.send(db, order_a, :report, %{}, after: 100)
 
 receive do
-  {:ready, address} -> {:ok, 4, _} = run_one.(db, address)
+  {:ready, address} -> {:ok, "confirmed", _} = run_one.(db, address)
 after
-  2_000 -> raise "Ship did not wake up"
+  2_000 -> raise "Order did not wake up"
 end
 
-:ok = DB.off_ready(db, :ship)
+:ok = DB.off_ready(db, :order)
 ```
 
 [Readiness signals](docs/guide.md#activating-idle-actors) may repeat.
@@ -223,30 +241,31 @@ Register the callback again when you reopen the database.
 <details>
 <summary><b>Handle a command in Elixir and reply to a live PID</b> · <code>ack</code>, <code>pid</code></summary>
 
-Use Elixir for custom logic. Save the result and acknowledge the message
-together, then send a best-effort reply to the local caller.
+Calculate an order total in cents, save the result and acknowledge the
+request together. Then send a best-effort reply to the local caller.
 
 ```elixir
-{:ok, _, _} = DB.send(db, scout, :scan, %{reply_to: DB.pid(self()), range: 8})
-{:ok, lease} = DB.claim(db, scout)
+{:ok, _, _} = DB.send(db, order_a, :quote, %{reply_to: DB.pid(self()), unit_cents: 250})
+{:ok, lease} = DB.claim(db, order_a)
 
 receive do
-  {:entia_db, %DB.Message{lease: ^lease, name: "scan"} = msg} ->
-    %{"reply_to" => token, "range" => radius} = msg.payload
-    area = round(:math.pi() * radius * radius)
-    {:ok, _, _} = DB.ack(msg, update: %{area: area})
-    with {:ok, pid} <- DB.decode_pid(token), do: send(pid, {:scanned, area})
+  {:entia_db, %DB.Message{lease: ^lease, name: "quote"} = msg} ->
+    %{"reply_to" => token, "unit_cents" => price} = msg.payload
+    {:ok, %{"units" => units}} = DB.get(db, order_a)
+    total = units * price
+    {:ok, _, _} = DB.ack(msg, update: %{total_cents: total})
+    with {:ok, pid} <- DB.decode_pid(token), do: send(pid, {:quoted, total})
 after
-  2_000 -> raise "Missing scan"
+  2_000 -> raise "Missing quote request"
 end
 
 :ok = DB.release(lease)
 receive do
-  {:scanned, 201} -> :ok
+  {:quoted, 1000} -> :ok
 after
   2_000 -> raise "Missing reply"
 end
-{:ok, %{"area" => 201}} = DB.get(db, scout)
+{:ok, %{"total_cents" => 1000}} = DB.get(db, order_a)
 ```
 
 A [PID reference](docs/guide.md#local-process-references) expires with
@@ -256,34 +275,34 @@ must survive a restart.
 </details>
 
 <details>
-<summary><b>Protect every drone in a carrier with one lease</b> · <code>OWNS GROUP</code>, <code>AGGREGATE</code></summary>
+<summary><b>Protect all storage bins in a warehouse with one lease</b> · <code>OWNS GROUP</code>, <code>AGGREGATE</code></summary>
 
-The carrier owns drones by `carrier_id`. EntiaDB maintains a battery
-total for each carrier as drones recharge or transfer.
+The `warehouse_id` field determines which warehouse owns a bin. EntiaDB
+updates the total quantity whenever a bin changes or moves.
 
 ```elixir
 {:ok, _, _} = DB.execute(db, """
-DEFINE GROUP hangar BY carrier_id FOR drone
-DEFINE ACTOR carrier OWNS GROUP hangar END
-DEFINE AGGREGATE energy SUM battery OVER GROUP hangar(*)
+DEFINE GROUP bins BY warehouse_id FOR bin
+DEFINE ACTOR warehouse OWNS GROUP bins END
+DEFINE AGGREGATE units SUM quantity OVER GROUP bins(*)
 """)
 
-drone = DB.object(:drone, 1)
+bin = DB.object(:bin, 1)
 {:ok, _} = DB.write(db, [
-  {:put, drone, %{carrier_id: 3, battery: 20}},
-  {:put, DB.object(:drone, 2), %{carrier_id: 3, battery: 30}}
+  {:put, bin, %{warehouse_id: 3, quantity: 20}},
+  {:put, DB.object(:bin, 2), %{warehouse_id: 3, quantity: 30}}
 ])
 
-{:ok, 50} = DB.aggregate_value(db, :energy, 3)
-{:ok, lease} = DB.claim(db, {:actor, :carrier, 3})
-charge = [{:patch, drone, %{battery: 40}}]
-{:error, %DB.Error{code: :lease_busy}} = DB.write(db, charge)
-{:ok, _} = DB.write(lease, charge)
-{:ok, 70} = DB.aggregate_value(db, :energy, 3)
+{:ok, 50} = DB.aggregate_value(db, :units, 3)
+{:ok, lease} = DB.claim(db, {:actor, :warehouse, 3})
+restock = [{:patch, bin, %{quantity: 40}}]
+{:error, %DB.Error{code: :lease_busy}} = DB.write(db, restock)
+{:ok, _} = DB.write(lease, restock)
+{:ok, 70} = DB.aggregate_value(db, :units, 3)
 :ok = DB.release(lease)
 ```
 
-If both carriers hold leases, use `DB.write([from, to], ops)` for the
+If both warehouses hold leases, use `DB.write([from, to], ops)` for the
 [transfer](docs/guide.md#actors-that-own-their-objects).
 
 </details>
@@ -291,22 +310,22 @@ If both carriers hold leases, use `DB.write([from, to], ops)` for the
 <details>
 <summary><b>Hand unfinished work to another process</b> · <code>claim</code>, <code>release</code></summary>
 
-The first worker receives an inspection request and gives up its lease
+The first worker receives a status request and gives up its lease
 before acknowledging it. A new task can process the same request.
 
 ```elixir
-{:ok, _, _} = DB.on_message(db, {:actor, :ship}, :inspect_hold, "RETURN $self.cargo")
-{:ok, _, _} = DB.send(db, hauler, :inspect_hold)
-{:ok, first} = DB.claim(db, hauler)
+{:ok, _, _} = DB.on_message(db, {:actor, :order}, :check_status, "RETURN $self.status")
+{:ok, _, _} = DB.send(db, order_b, :check_status)
+{:ok, first} = DB.claim(db, order_b)
 
 receive do
-  {:entia_db, %DB.Message{lease: ^first, name: "inspect_hold"}} -> :ok
+  {:entia_db, %DB.Message{lease: ^first, name: "check_status"}} -> :ok
 after
-  2_000 -> raise "Missing inspection"
+  2_000 -> raise "Missing status request"
 end
 
 :ok = DB.release(first)
-{:ok, 6, _} = run_one.(db, hauler)
+{:ok, "confirmed", _} = run_one.(db, order_b)
 ```
 
 The same redelivery mechanism applies when the owner dies or the lease
@@ -318,14 +337,22 @@ to retry it or explicitly acknowledge a rejection.
 ### Worlds, movement and persistence
 
 <details>
-<summary><b>Watch ships enter one map cell</b> · <code>WORLD</code>, <code>subscribe</code></summary>
+<summary><b>Notify a local office when a courier enters its area</b> · <code>WORLD</code>, <code>subscribe</code></summary>
 
-A cell is scoped to one galaxy. The observer asks for two fields of ships
-in the destination cell. Moving the scout updates membership automatically.
+Each city has its own grid. The office subscribes to one cell and asks
+for the courier's coordinates. The snapshot starts empty. Moving the
+courier across the boundary produces an entry notification.
 
 ```elixir
-destination = World.cell(galaxy, 40, 8)
-{:ok, sub} = DB.subscribe(db, World.of_type(destination, :ship), fields: [:x, :y])
+{:ok, _, _} = DB.execute(db, """
+DEFINE WORLD delivery BY city_id FOR courier SPATIAL USING x, y CELL 32 END
+DEFINE ACTOR courier STATE courier END
+""")
+courier = {:actor, :courier, 7}
+{:ok, _} = DB.write(db, [{:put, courier, %{city_id: 1, x: 4, y: 8}}])
+{:ok, city} = DB.world(db, :delivery, 1)
+destination = World.cell(city, 40, 8)
+{:ok, sub} = DB.subscribe(db, destination, fields: [:x, :y])
 id = sub.id
 
 receive do
@@ -334,9 +361,9 @@ after
   2_000 -> raise "Missing snapshot"
 end
 
-{:ok, rev} = DB.write(db, [{:patch, scout, %{x: 40}}])
+{:ok, rev} = DB.write(db, [{:patch, courier, %{x: 40}}])
 receive do
-  {:delta, ^id, ^rev, [{:enter, {:object, "ship", 7}, %{"x" => 40, "y" => 8}}]} -> :ok
+  {:delta, ^id, ^rev, [{:enter, {:object, "courier", 7}, %{"x" => 40, "y" => 8}}]} -> :ok
 after
   2_000 -> raise "Missing arrival"
 end
@@ -349,47 +376,45 @@ retained revision. Rebuild the snapshot if the cursor is too old.
 </details>
 
 <details>
-<summary><b>Give a coordinator a view of the galaxy</b> · <code>MEMBERS GROUP</code></summary>
+<summary><b>List the orders and products in one store</b> · <code>MEMBERS GROUP</code></summary>
 
-The coordinator can discover every member. Each ship keeps its own
-write authority.
+A store manager can see all members of its store. The inventory actor
+keeps ownership of the product.
 
 ```elixir
-{:ok, _, _} = DB.execute(db, "DEFINE ACTOR control MEMBERS GROUP space END")
-{:ok, ships} = DB.actor_members(db, {:actor, :control, 1})
-[{:object, "ship", 7}, {:object, "ship", 8}] = Enum.sort(ships)
-{:ok, {:actor, "ship", 7}} = DB.owner(db, DB.object(:ship, 7))
+{:ok, _, _} = DB.execute(db, "DEFINE ACTOR manager MEMBERS GROUP shop END")
+{:ok, records} = DB.actor_members(db, {:actor, :manager, 1})
+[{:object, "order", 7}, {:object, "order", 8}, {:object, "product", 42}] = Enum.sort(records)
+{:ok, {:actor, "inventory", 42}} = DB.owner(db, product)
 ```
 
 </details>
 
 <details>
-<summary><b>Buffer moving probes and keep trades durable</b> · <code>PERSIST BUFFERED</code>, <code>WAL</code></summary>
+<summary><b>Buffer sensor updates and keep alarms durable</b> · <code>PERSIST BUFFERED</code>, <code>WAL</code></summary>
 
-The survey world publishes movements in RAM. Probe mail follows the
-same policy. An explicit type declaration keeps trades durable.
+A building receives frequent temperature readings. The world buffers
+those readings and the sensor's messages. A separate type declaration
+makes each alarm wait for disk sync.
 
 ```elixir
 {:ok, _, _} = DB.execute(db, """
-DEFINE WORLD survey BY zone FOR probe, trade
-  SPATIAL USING x, y CELL 32
-  PERSIST BUFFERED 50 MS
-END
-DEFINE ACTOR explorer STATE probe END
-DEFINE TYPE trade PERSIST DURABLE
+DEFINE WORLD building BY building_id FOR sensor, alarm PERSIST BUFFERED 50 MS END
+DEFINE ACTOR sensor STATE sensor END
+DEFINE TYPE alarm PERSIST DURABLE
 """)
 
-probe = {:actor, :explorer, 9}
+sensor = {:actor, :sensor, 9}
 {:ok, _} = DB.write(db, [
-  {:put, probe, %{zone: 1, x: 10, y: 8}},
-  {:send, probe, :sample, %{}, after: 60_000}
+  {:put, sensor, %{building_id: 1, celsius: 35}},
+  {:send, sensor, :sample, %{}, after: 60_000}
 ])
-{:ok, {:buffered, 50}} = DB.persistence(db, DB.object(:probe, 9))
-{:ok, %{"x" => 10}} = DB.get(db, probe)
+{:ok, {:buffered, 50}} = DB.persistence(db, DB.object(:sensor, 9))
+{:ok, %{"celsius" => 35}} = DB.get(db, sensor)
 
-trade = DB.object(:trade, 1)
-{:ok, _} = DB.write(db, [{:put, trade, %{zone: 1, price: 40}}])
-{:ok, :durable} = DB.persistence(db, trade)
+alarm = DB.object(:alarm, 1)
+{:ok, _} = DB.write(db, [{:put, alarm, %{building_id: 1, sensor_id: 9, celsius: 35}}])
+{:ok, :durable} = DB.persistence(db, alarm)
 {:ok, _, _} = DB.flush(db)
 ```
 
@@ -408,17 +433,21 @@ See [recovery and tuning](docs/guide.md#world-persistence-and-the-write-ahead-lo
 ### Time, rules and simulation
 
 <details>
-<summary><b>Recharge a shield while the ship is offline</b> · <code>temporal</code></summary>
+<summary><b>Refill an API quota while the client is offline</b> · <code>temporal</code></summary>
 
-Store a rate and a cap. Reads catch up from elapsed time. Backdate the
-start by a minute to see the result immediately.
+A client earns two requests per second, up to 100. Reads account for the
+time since the last update. Backdate the start by a minute to see the
+quota reach its limit immediately.
 
 ```elixir
-{:ok, _, _} = DB.temporal(db, scout, :shield,
+{:ok, _, _} = DB.execute(db, "DEFINE ACTOR client STATE account END")
+client = {:actor, :client, 1}
+{:ok, _} = DB.write(db, [{:put, client, %{credits: 10}}])
+{:ok, _, _} = DB.temporal(db, client, :credits,
   initial: 10, rate: 2, unit: :second, max: 100,
   start_at: System.system_time(:millisecond) - 60_000
 )
-{:ok, %{"shield" => 100}} = DB.get(db, scout)
+{:ok, %{"credits" => 100}} = DB.get(db, client)
 ```
 
 [Observed clocks](docs/guide.md#time-dependent-fields-and-expiration)
@@ -429,74 +458,81 @@ share a timer so subscribers can see changes without polling.
 <details>
 <summary><b>Expire a field on an event and an actor on a deadline</b> · <code>temporary</code>, <code>EPHEMERAL</code></summary>
 
-A targeting lock lasts until a particular fight ends. A distress beacon
-expires independently after two minutes.
+An order needs a packing label until the warehouse marks it as packed.
+A guest checkout session expires independently after two minutes.
 
 ```elixir
-{:ok, _, _} = DB.temporary(db, scout, :locked, true, until: {:event, :truce, :fight, 21})
-{:ok, %{"locked" => true}} = DB.get(db, scout)
-{:ok, _} = DB.emit(db, :truce, fight: 21)
-{:ok, fields} = DB.get(db, scout)
-false = Map.has_key?(fields, "locked")
+{:ok, _, _} = DB.temporary(db, order_a, :label, "A7", until: {:event, :packed, :order_id, 7})
+{:ok, %{"label" => "A7"}} = DB.get(db, order_a)
+{:ok, _} = DB.emit(db, :packed, order_id: 7)
+{:ok, fields} = DB.get(db, order_a)
+false = Map.has_key?(fields, "label")
 
-{:ok, _, _} = DB.execute(db, "DEFINE ACTOR sos STATE beacon EPHEMERAL 2 MINUTES END")
-{:ok, _} = DB.write(db, [{:put, {:actor, :sos, 7}, %{channel: 3}}])
+{:ok, _, _} = DB.execute(db, "DEFINE ACTOR guest STATE session EPHEMERAL 2 MINUTES END")
+{:ok, _} = DB.write(db, [{:put, {:actor, :guest, 7}, %{store_id: 1}}])
 ```
 
 </details>
 
 <details>
-<summary><b>Plan a docking action and cancel it by key</b> · <code>schedule</code></summary>
+<summary><b>Schedule an order reminder and cancel it by key</b> · <code>schedule</code></summary>
 
-Use a [scheduled action](docs/guide.md#scheduled-actions) when the engine
-can finish the job itself. Use delayed mail when a worker must decide.
+A [scheduled action](docs/guide.md#scheduled-actions) can flag an order
+for follow-up. If the customer responds first, cancel the action by key.
 
 ```elixir
-{:ok, _, _} = DB.define_action(db, :dock, ~s|SET $self.status TO "docked"|)
-{:ok, _} = DB.schedule(db, :dock, DB.object(:ship, 8), after: 60_000, key: "dock:8")
-{:ok, _} = DB.cancel_schedule(db, "dock:8")
+{:ok, _, _} = DB.define_action(db, :flag, "SET $self.follow_up TO true")
+{:ok, _} = DB.schedule(db, :flag, DB.object(:order, 8), after: 60_000, key: "reminder:8")
+{:ok, _} = DB.cancel_schedule(db, "reminder:8")
 ```
 
 </details>
 
 <details>
-<summary><b>Preview a market rule and reject an oversell</b> · <code>RULE</code>, <code>SIMULATE</code></summary>
+<summary><b>Preview a booking and prevent overbooking</b> · <code>RULE</code>, <code>SIMULATE</code></summary>
 
-A purchase reserves stock automatically. The simulation shows the rule
-that would fire. The real transaction checks the stock again.
+A workshop has 12 seats. Preview a booking for 8, confirm it, then try
+to book another 8. The rule checks capacity on every attempt.
 
 ```elixir
 {:ok, _, _} = DB.execute(db, """
-DEFINE RULE reserve ON purchase CREATE DO
-  REQUIRE $self.units > 0 AND item($self.sku).stock >= $self.units
-  DECREASE item($self.sku).stock BY $self.units
+DEFINE RULE reserve_seats ON booking CREATE DO
+  REQUIRE $self.seats > 0 AND workshop($self.workshop_id).free >= $self.seats
+  DECREASE workshop($self.workshop_id).free BY $self.seats
 END
 """)
 
-{:ok, _, _} = DB.execute(db, "CREATE item(5) WITH stock = 12")
-buy = "CREATE purchase(1) WITH sku = 5, units = 8"
-{:ok, %{fired: [%{rule: "reserve"}]}, _} = DB.execute(db, "SIMULATE " <> buy)
-{:ok, 12, _} = DB.execute(db, "RETURN item(5).stock")
-{:ok, _, _} = DB.execute(db, buy)
+{:ok, _, _} = DB.execute(db, "CREATE workshop(5) WITH free = 12")
+book = "CREATE booking(1) WITH workshop_id = 5, seats = 8"
+{:ok, %{fired: [%{rule: "reserve_seats"}]}, _} = DB.execute(db, "SIMULATE " <> book)
+{:ok, 12, _} = DB.execute(db, "RETURN workshop(5).free")
+{:ok, _, _} = DB.execute(db, book)
 {:error, %DB.Error{code: :requirement_failed}} =
-  DB.execute(db, "CREATE purchase(2) WITH sku = 5, units = 8")
-{:ok, 4, _} = DB.execute(db, "RETURN item(5).stock")
+  DB.execute(db, "CREATE booking(2) WITH workshop_id = 5, seats = 8")
+{:ok, 4, _} = DB.execute(db, "RETURN workshop(5).free")
 ```
 
 </details>
 
 <details>
-<summary><b>Let an agent test a plan on an isolated copy</b> · <code>fork</code></summary>
+<summary><b>Let an agent try a cancellation on an isolated copy</b> · <code>fork</code></summary>
 
 A [fork](docs/guide.md#try-actions-on-a-fork) copies the current state
-and catalog into RAM. Run multiple steps, inspect the outcome and discard
-the copy. Plan enough memory for the copy.
+and catalog into RAM. Here an agent tries cancelling order 8 and
+returning its six notebooks to stock. The original order stays confirmed.
 
 ```elixir
 {:ok, trial} = DB.fork(db)
-{:ok, _} = DB.write(trial, [{:patch, hauler, %{cargo: 0}}])
-{:ok, %{"cargo" => 0}} = DB.get(trial, hauler)
-{:ok, %{"cargo" => 6}} = DB.get(db, hauler)
+{:ok, _, _} = DB.execute(trial, """
+ATOMIC
+  REQUIRE order(8).status = "confirmed"
+  SET order(8).status TO "cancelled"
+  INCREASE product(42).available BY order(8).units
+END
+""")
+{:ok, %{"available" => 6}} = DB.get(trial, stock)
+{:ok, %{"available" => 0}} = DB.get(db, stock)
+{:ok, %{"status" => "confirmed"}} = DB.get(db, order_b)
 :ok = DB.close(trial)
 ```
 
@@ -533,7 +569,7 @@ including the WAL checkpoint where applicable.
 - [Spatial lookup](bench/world.exs) took **13 µs median** to list 64 object
   IDs in a cell across 5,000 queries on 10 worlds with 50,000 objects total.
 - [Actor reads](bench/actors.exs) took **0.76 µs per read** on an in-memory
-  fork of 4,096 ships (median of five averages, 20,000 reads each).
+  fork with 4,096 records (median of five averages, 20,000 reads each).
 
 These figures come from one local run per script at `0d7a259` on an Intel
 Core Ultra 5 125H with NVMe/ext4, Elixir 1.20.4 and OTP 29. The
