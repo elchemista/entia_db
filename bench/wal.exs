@@ -62,7 +62,7 @@ defmodule WalBench do
       {:ok, %{queued_messages: 500, wal_bytes: 0, buffered_objects: 0} = final} = DB.metrics(db)
       sorted = Enum.sort(samples)
 
-      IO.inspect(%{
+      metrics = %{
         mode: mode,
         actors: count,
         commits: length(samples),
@@ -74,7 +74,9 @@ defmodule WalBench do
         physical_writes: stats.physical_writes - before.physical_writes,
         storage_us: stats.storage_us - before.storage_us,
         checkpoints_including_flush: final.wal_checkpoints - before.wal_checkpoints
-      })
+      }
+
+      IO.puts(inspect(metrics, pretty: true))
     after
       DB.close(db)
       File.rm(path)

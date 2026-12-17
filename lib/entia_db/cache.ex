@@ -42,20 +42,22 @@ defmodule EntiaDB.Cache do
   @doc false
   def configure(db, caches) do
     if Keyword.keyword?(caches) do
-      Enum.reduce_while(caches, :ok, fn {name, opts}, :ok ->
-        if name != nil and Keyword.keyword?(opts) and Keyword.has_key?(opts, :selector) do
-          {selector, opts} = Keyword.pop(opts, :selector)
-
-          case EntiaDB.cache(db, selector, Keyword.put(opts, :name, name)) do
-            {:ok, _} -> {:cont, :ok}
-            error -> {:halt, error}
-          end
-        else
-          {:halt, invalid(:invalid_param, "expected a named cache with a selector")}
-        end
-      end)
+      Enum.reduce_while(caches, :ok, fn entry, :ok -> start_named(db, entry) end)
     else
       invalid(:invalid_param, "caches must be a keyword list")
+    end
+  end
+
+  defp start_named(db, {name, opts}) do
+    if name != nil and Keyword.keyword?(opts) and Keyword.has_key?(opts, :selector) do
+      {selector, opts} = Keyword.pop(opts, :selector)
+
+      case EntiaDB.cache(db, selector, Keyword.put(opts, :name, name)) do
+        {:ok, _} -> {:cont, :ok}
+        error -> {:halt, error}
+      end
+    else
+      {:halt, invalid(:invalid_param, "expected a named cache with a selector")}
     end
   end
 
@@ -194,24 +196,25 @@ defmodule EntiaDB.Cache do
   def start(db, target, opts, config \\ []) do
     {local, opts} = Keyword.split(opts, Keyword.keys(@defaults))
 
-    with {:ok, config} <- validate(local ++ config, opts) do
-      args = {db, target, Keyword.put_new(opts, :max_pending, 1024), config, self()}
+    with {:ok, config} <- validate(local ++ config, opts),
+         args = {db, target, Keyword.put_new(opts, :max_pending, 1024), config, self()},
+         {:ok, pid} <- DynamicSupervisor.start_child(EntiaDB.CacheWorkers, {__MODULE__, args}),
+         {:ok, sub} <- registered_view(db, config[:name], pid) do
+      ready_view(sub, config[:async])
+    end
+  end
 
-      with {:ok, pid} <- DynamicSupervisor.start_child(EntiaDB.CacheWorkers, {__MODULE__, args}) do
-        # init/1 pubblica il riferimento prima di leggere la prima pagina.
-        # Chi chiede async non deve aspettare neppure quella pagina.
-        case Registry.lookup(EntiaDB.Processes, registry_key(db, config[:name], pid)) do
-          [{^pid, %Subscription{} = sub}] ->
-            if config[:async] do
-              {:ok, sub}
-            else
-              with {:ok, _} <- sync(sub, :infinity), do: {:ok, sub}
-            end
+  defp ready_view(sub, true), do: {:ok, sub}
 
-          _ ->
-            invalid(:closed, "cache closed during initialization")
-        end
-      end
+  defp ready_view(sub, false) do
+    with {:ok, _} <- sync(sub, :infinity), do: {:ok, sub}
+  end
+
+  # init/1 pubblica il riferimento prima di leggere la prima pagina.
+  defp registered_view(db, name, pid) do
+    case Registry.lookup(EntiaDB.Processes, registry_key(db, name, pid)) do
+      [{^pid, %Subscription{} = sub}] -> {:ok, sub}
+      _ -> invalid(:closed, "cache closed during initialization")
     end
   end
 

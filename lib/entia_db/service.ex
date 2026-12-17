@@ -136,15 +136,17 @@ defmodule EntiaDB.Service do
   def reload(db) do
     with {:ok, instance} <- instance(db),
          {:ok, services, _} <- EntiaDB.command(db, {:services}) do
-      Enum.reduce_while(services, :ok, fn {name, version, data}, :ok ->
-        with {:ok, actions} <- decode(data),
-             {:ok, service} <- build(db, name, actions) do
-          :ok = Registry.load(instance, %{service | version: version})
-          {:cont, :ok}
-        else
-          error -> {:halt, error}
-        end
-      end)
+      Enum.reduce_while(services, :ok, fn entry, :ok -> load_service(db, instance, entry) end)
+    end
+  end
+
+  defp load_service(db, instance, {name, version, data}) do
+    with {:ok, actions} <- decode(data),
+         {:ok, service} <- build(db, name, actions) do
+      :ok = Registry.load(instance, %{service | version: version})
+      {:cont, :ok}
+    else
+      error -> {:halt, error}
     end
   end
 
@@ -393,14 +395,16 @@ defmodule EntiaDB.Service do
 
   defp check_examples(service) do
     Enum.find_value(service.actions, :ok, fn action ->
-      Enum.find_value(action.examples, fn example ->
-        case match(service, example) do
-          {:ok, %{action_id: id}} when id == action.id -> nil
-          {:ok, %{action_id: other}} -> example_error(example, action.id, "it selects `#{other}`")
-          {:error, %Error{message: message}} -> example_error(example, action.id, message)
-        end
-      end)
+      Enum.find_value(action.examples, &check_example(service, action.id, &1))
     end)
+  end
+
+  defp check_example(service, id, example) do
+    case match(service, example) do
+      {:ok, %{action_id: ^id}} -> nil
+      {:ok, %{action_id: other}} -> example_error(example, id, "it selects `#{other}`")
+      {:error, %Error{message: message}} -> example_error(example, id, message)
+    end
   end
 
   defp example_error(example, id, reason),
@@ -484,7 +488,7 @@ defmodule EntiaDB.Service do
     keys = Map.keys(given)
 
     cond do
-      is_list(context) and length(keys) != length(context) ->
+      map_size(given) != Enum.count(context) ->
         error(:invalid_command, "context parameter given twice")
 
       (missing = action.context -- keys) != [] ->
@@ -501,39 +505,45 @@ defmodule EntiaDB.Service do
   defp context_params(_action, _context), do: error(:invalid_command, "context must be a map")
 
   defp structured(service, action_id, slots) when is_map(slots) or is_list(slots) do
-    with {:ok, action} <- find_action(service, action_id) do
-      given = Map.new(slots, fn {k, v} -> {to_string(k), v} end)
-      declared = Map.keys(action.slots)
-
-      cond do
-        is_list(slots) and map_size(given) != length(slots) ->
-          error(:invalid_slot, "slot given twice")
-
-        (missing = declared -- Map.keys(given)) != [] ->
-          error(:invalid_slot, "missing slot: #{Enum.join(missing, ", ")}")
-
-        (extra = Map.keys(given) -- declared) != [] ->
-          error(:invalid_slot, "unknown slot: #{Enum.join(extra, ", ")}")
-
-        true ->
-          given
-          |> Enum.reduce_while({:ok, %{}}, fn {slot, value}, {:ok, acc} ->
-            {param, type} = action.slots[slot]
-
-            case cast_value(type, value) do
-              {:ok, v} -> {:cont, {:ok, Map.put(acc, param, v)}}
-              :error -> {:halt, slot_type_error(slot, type)}
-            end
-          end)
-          |> case do
-            {:ok, params} -> {:ok, request(service, action.id, params)}
-            error -> error
-          end
-      end
+    with {:ok, action} <- find_action(service, action_id),
+         {:ok, given} <- validate_slots(action, slots),
+         {:ok, params} <- cast_slots(action, given) do
+      {:ok, request(service, action.id, params)}
     end
   end
 
   defp structured(_service, _id, _slots), do: error(:invalid_slot, "slots must be a map")
+
+  defp validate_slots(action, slots) do
+    given = Map.new(slots, fn {k, v} -> {to_string(k), v} end)
+    declared = Map.keys(action.slots)
+    keys = Map.keys(given)
+
+    cond do
+      map_size(given) != Enum.count(slots) ->
+        error(:invalid_slot, "slot given twice")
+
+      (missing = declared -- keys) != [] ->
+        error(:invalid_slot, "missing slot: #{Enum.join(missing, ", ")}")
+
+      (extra = keys -- declared) != [] ->
+        error(:invalid_slot, "unknown slot: #{Enum.join(extra, ", ")}")
+
+      true ->
+        {:ok, given}
+    end
+  end
+
+  defp cast_slots(action, given) do
+    Enum.reduce_while(given, {:ok, %{}}, fn {slot, value}, {:ok, acc} ->
+      {param, type} = action.slots[slot]
+
+      case cast_value(type, value) do
+        {:ok, v} -> {:cont, {:ok, Map.put(acc, param, v)}}
+        :error -> {:halt, slot_type_error(slot, type)}
+      end
+    end)
+  end
 
   defp find_action(service, action_id) do
     case Enum.find(service.actions, &(&1.id == action_id)) do
@@ -558,21 +568,22 @@ defmodule EntiaDB.Service do
           {:ok, request(service, id, params)}
 
         [] ->
-          case for({_id, {:type_error, slot, type}} <- results, do: {slot, type}) do
-            [{slot, type} | _] ->
-              slot_type_error(slot, type)
-
-            [] ->
-              error(
-                :unknown_command,
-                "no phrase of service `#{service.name}` matches #{inspect(text)}"
-              )
-          end
+          match_error(service, text, results)
 
         many ->
           ids = many |> Enum.map(&elem(&1, 0)) |> Enum.uniq() |> Enum.join(", ")
           error(:ambiguous_command, "#{inspect(text)} matches more than one action: #{ids}")
       end
+    end
+  end
+
+  defp match_error(service, text, results) do
+    case Enum.find(results, &match?({_, {:type_error, _, _}}, &1)) do
+      {_, {:type_error, slot, type}} ->
+        slot_type_error(slot, type)
+
+      nil ->
+        error(:unknown_command, "no phrase of service `#{service.name}` matches #{inspect(text)}")
     end
   end
 

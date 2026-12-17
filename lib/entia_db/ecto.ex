@@ -154,27 +154,21 @@ if Code.ensure_loaded?(Ecto.Schema) do
     def load_value(type, value) when native_scalar(type, value), do: value
 
     def load_value(type, stored) do
-      primitive = Ecto.Type.type(type)
-
-      value =
-        cond do
-          primitive in @timestamps and is_integer(stored) ->
-            DateTime.from_unix!(stored, :microsecond)
-
-          primitive == :binary and is_binary(stored) ->
-            Base.decode64!(stored)
-
-          composite?(primitive) and is_binary(stored) ->
-            decode_json(stored)
-
-          true ->
-            stored
-        end
+      value = decode_scalar(Ecto.Type.type(type), stored)
 
       case Ecto.Type.embedded_load(type, value, :json) do
         {:ok, loaded} -> loaded
         :error -> raise ArgumentError, "cannot load #{inspect(stored)} as #{inspect(type)}"
       end
+    end
+
+    defp decode_scalar(type, stored) when type in @timestamps and is_integer(stored),
+      do: DateTime.from_unix!(stored, :microsecond)
+
+    defp decode_scalar(:binary, stored) when is_binary(stored), do: Base.decode64!(stored)
+
+    defp decode_scalar(type, stored) do
+      if composite?(type) and is_binary(stored), do: decode_json(stored), else: stored
     end
 
     # JSON terms: structs that Ecto keeps in its JSON form become text.

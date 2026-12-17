@@ -70,6 +70,39 @@ defmodule EntiaDB.ReviewTest do
     end
   end
 
+  test "explain distinguishes creation and deletion without mutating the object", %{db: db} do
+    object = DB.object(:item, 7)
+    create = "CREATE item(7) WITH stock = 12"
+
+    assert {:ok,
+            %{changes: [%{action: :create, object: ^object, fields: %{"stock" => {nil, 12}}}]}} =
+             DB.explain(db, create)
+
+    assert {:error, %Error{code: :not_found}} = DB.get(db, object, delivery: :binary)
+
+    {:ok, _, _} = DB.execute(db, create)
+
+    assert {:ok,
+            %{changes: [%{action: :delete, object: ^object, fields: %{"stock" => {12, nil}}}]}} =
+             DB.explain(db, "DELETE item(7)")
+
+    assert {:ok, %{"stock" => 12}} = DB.get(db, object)
+  end
+
+  test "invalid units, delays and selectors return validation errors", %{db: db} do
+    object = DB.object(:item, 7)
+
+    for result <- [
+          DB.temporal(db, object, :stock, initial: 1, rate: 1, unit: :invalid),
+          DB.send(db, object, :restock, %{}, after: :never),
+          DB.group(db, :small, type: :item, where: {:stock}),
+          DB.aggregate(db, :total, sum: :stock),
+          DB.subscribe_relations(db, object, [])
+        ] do
+      assert {:error, %Error{code: :invalid_param, phase: :validate}} = result
+    end
+  end
+
   test "explain lists the consequences and expect: refuses a stale plan", %{db: db} do
     {:ok, _, _} = DB.execute(db, "DEFINE GROUP sector BY sector_id FOR ship")
     {:ok, _} = DB.write(db, [{:put, ship(1), %{"sector_id" => 1, "fuel" => 10}}])

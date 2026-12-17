@@ -420,38 +420,10 @@ defmodule EntiaDB do
   end
 
   defp explanation(sim, revision) do
-    objects =
-      Enum.map(sim.changes, fn %{object: object, before: before} = change ->
-        next = change[:after]
-        old = (before && before.groups) || []
-        new = (next && next.groups) || []
-        before_fields = (before && before.fields) || %{}
-        after_fields = (next && next.fields) || %{}
-
-        changed =
-          for key <- Enum.uniq(Map.keys(before_fields) ++ Map.keys(after_fields)),
-              before_fields[key] != after_fields[key],
-              into: %{},
-              do: {key, {before_fields[key], after_fields[key]}}
-
-        %{
-          object: object,
-          action:
-            cond do
-              before == nil -> :create
-              next == nil -> :delete
-              true -> :update
-            end,
-          fields: changed,
-          entered: new -- old,
-          exited: old -- new
-        }
-      end)
-
     %{
       result: sim.result,
       revision: revision,
-      changes: objects,
+      changes: Enum.map(sim.changes, &explain_change/1),
       rules: sim.fired,
       events: sim.events,
       mail: Enum.map(sim.mail, fn {to, name, delay} -> %{to: to, name: name, after: delay} end),
@@ -459,6 +431,29 @@ defmodule EntiaDB do
       basis: sim.basis
     }
   end
+
+  defp explain_change(%{object: object, before: before, after: next}) do
+    old = before || %{groups: [], fields: %{}}
+    new = next || %{groups: [], fields: %{}}
+
+    changed =
+      for key <- Enum.uniq(Map.keys(old.fields) ++ Map.keys(new.fields)),
+          old.fields[key] != new.fields[key],
+          into: %{},
+          do: {key, {old.fields[key], new.fields[key]}}
+
+    %{
+      object: object,
+      action: change_action(before, next),
+      fields: changed,
+      entered: new.groups -- old.groups,
+      exited: old.groups -- new.groups
+    }
+  end
+
+  defp change_action(nil, _), do: :create
+  defp change_action(_, nil), do: :delete
+  defp change_action(_, _), do: :update
 
   defp run_action(db, action, params, basis \\ nil) do
     {db, action} =
@@ -503,18 +498,22 @@ defmodule EntiaDB do
 
   def get(db, {:object, type, id}, opts) do
     if opts[:delivery] == :binary do
-      with {:ok, rows, _} <-
-             snapshot(db, object(type, id), Keyword.take(opts, [:delivery, :fields])) do
-        case rows do
-          [{_, data}] ->
-            {:ok, data}
-
-          [] ->
-            {:error, %Error{code: :not_found, phase: :execute, message: "object does not exist"}}
-        end
-      end
+      binary_object(db, object(type, id), Keyword.take(opts, [:delivery, :fields]))
     else
       get_object(db, type, id, opts)
+    end
+  end
+
+  defp binary_object(db, target, opts) do
+    case snapshot(db, target, opts) do
+      {:ok, [{_, data}], _} ->
+        {:ok, data}
+
+      {:ok, [], _} ->
+        {:error, %Error{code: :not_found, phase: :execute, message: "object does not exist"}}
+
+      error ->
+        error
     end
   end
 
@@ -888,16 +887,14 @@ defmodule EntiaDB do
     end
   end
 
+  defp predicate({field, value}), do: {:eq, field, value}
+  defp predicate({_, _, _} = predicate), do: predicate
+
   @doc "Definisce un gruppo dinamico, per esempio type: :vehicle, where: {:lt, :condition, 30}."
   def group(db, name, opts) do
     with {:ok, cmd} <-
            checked(fn ->
-             {op, field, value} =
-               case Keyword.fetch!(opts, :where) do
-                 {field, v} -> {:eq, field, v}
-                 {_op, _field, _value} = predicate -> predicate
-               end
-
+             {op, field, value} = predicate(Keyword.fetch!(opts, :where))
              {:dynamic, name, Keyword.fetch!(opts, :type), op, field, value}
            end) do
       command(db, cmd)
@@ -960,14 +957,15 @@ defmodule EntiaDB do
 
   @doc "Osserva gli oggetti collegati con incoming: :owned_by o outgoing: :owns."
   def subscribe_relations(db, target, opts) do
-    with {:ok, {kind, direction, opts}} <-
-           checked(fn ->
-             direction = if Keyword.has_key?(opts, :incoming), do: :incoming, else: :outgoing
-             {kind, opts} = Keyword.pop!(opts, direction)
-             {kind, direction, opts}
-           end) do
+    with {:ok, {kind, direction, opts}} <- checked(fn -> relation_options(opts) end) do
       subscribe(db, {:relation, target, kind, direction}, opts)
     end
+  end
+
+  defp relation_options(opts) do
+    direction = if Keyword.has_key?(opts, :incoming), do: :incoming, else: :outgoing
+    {kind, opts} = Keyword.pop!(opts, direction)
+    {kind, direction, opts}
   end
 
   @doc "Registra un aggregato con group:, una fra sum/count/min/max/avg e group_by: opzionale."
@@ -976,18 +974,16 @@ defmodule EntiaDB do
            checked(fn ->
              [{op, field}] = Keyword.take(opts, [:sum, :count, :min, :max, :avg])
 
-             # `{famiglia, :*}`: un aggregato per ogni gruppo famiglia(chiave).
-             over =
-               case Keyword.fetch!(opts, :group) do
-                 {family, :*} -> {:family, family}
-                 group -> selector(group)
-               end
-
+             over = aggregate_selector(Keyword.fetch!(opts, :group))
              {:aggregate, name, over, op, field, opts[:group_by]}
            end) do
       command(db, cmd)
     end
   end
+
+  # Un aggregato per ogni gruppo famiglia(chiave).
+  defp aggregate_selector({family, :*}), do: {:family, family}
+  defp aggregate_selector(group), do: selector(group)
 
   @doc """
   Restituisce il valore corrente o una mappa chiave-valore per group_by.
@@ -1095,14 +1091,7 @@ defmodule EntiaDB do
   def temporal(db, target, field, opts) do
     with {:ok, cmd} <-
            checked(fn ->
-             ms =
-               case Keyword.get(opts, :unit, :second) do
-                 :millisecond -> 1
-                 :second -> 1000
-                 :minute -> 60_000
-                 :hour -> 3_600_000
-                 n when is_integer(n) -> n
-               end
+             ms = unit_ms(Keyword.get(opts, :unit, :second))
 
              {:temporal, target, field, Keyword.fetch!(opts, :initial),
               Keyword.fetch!(opts, :rate), ms, opts[:min], opts[:max], opts[:start_at]}
@@ -1110,6 +1099,12 @@ defmodule EntiaDB do
       timer(db, cmd)
     end
   end
+
+  defp unit_ms(:millisecond), do: 1
+  defp unit_ms(:second), do: 1000
+  defp unit_ms(:minute), do: 60_000
+  defp unit_ms(:hour), do: 3_600_000
+  defp unit_ms(n) when is_integer(n), do: n
 
   @doc """
   Scrive un campo opzionale e ne programma la rimozione nello stesso commit.
@@ -1161,16 +1156,18 @@ defmodule EntiaDB do
   def send(db, target, name, payload, opts) do
     with {:ok, cmd} <-
            checked(fn ->
-             due =
-               case Keyword.fetch(opts, :after) do
-                 {:ok, ms} when is_integer(ms) -> System.system_time(:millisecond) + ms
-                 :error -> opts[:at]
-               end
-
+             due = delivery_time(opts)
              filter = opts |> Keyword.take([:where]) |> Map.new()
              {:send, selector(target), name, Map.new(payload), due, opts[:every], filter}
            end) do
       timed(db, cmd)
+    end
+  end
+
+  defp delivery_time(opts) do
+    case Keyword.fetch(opts, :after) do
+      {:ok, ms} when is_integer(ms) -> System.system_time(:millisecond) + ms
+      :error -> opts[:at]
     end
   end
 

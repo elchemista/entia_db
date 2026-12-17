@@ -48,33 +48,37 @@ defmodule EntiaDB.Runtime.Coordinator do
 
     case EntiaDB.Native.execute(s.db, :due, nil) do
       {:ok, {partitions, mail, actions, flush, leases, activate}} ->
-        Enum.each(activate, fn family ->
-          if pid = Runtime.lookup(s.db, {:ready, family}), do: GenServer.cast(pid, :wake)
-        end)
-
-        Enum.each(partitions, fn index ->
-          if pid = Runtime.lookup(s.db, {:partition, index}), do: Partition.work(pid)
-        end)
-
-        if actions == 0, do: Executor.work(Runtime.lookup(s.db, :executor))
-        if flush == 0, do: Persister.work(Runtime.lookup(s.db, :persister))
-
-        later =
-          [mail, actions, flush]
-          |> Enum.filter(&(is_integer(&1) and &1 > 0))
-          |> Enum.min(fn -> nil end)
+        wake_workers(s.db, activate, partitions, actions, flush)
+        timer = next_timer([mail, actions, flush])
 
         idle =
-          activate == [] and partitions == [] and leases == 0 and is_nil(later) and actions != 0 and
-            flush != 0
+          activate == [] and partitions == [] and leases == 0 and
+            is_nil(timer) and actions != 0 and flush != 0
 
-        timer = if later, do: :erlang.start_timer(min(later, 4_294_967_295), self(), :tick)
-        # I worker segnalano la fine del lavoro con un nuovo risveglio.
         {:noreply, %{s | timer: timer, idle: idle_timer(s, idle)}}
 
       _closed ->
         {:stop, :normal, s}
     end
+  end
+
+  # I worker segnalano la fine del lavoro con un nuovo risveglio.
+  defp wake_workers(db, activate, partitions, actions, flush) do
+    Enum.each(activate, fn family ->
+      if pid = Runtime.lookup(db, {:ready, family}), do: GenServer.cast(pid, :wake)
+    end)
+
+    Enum.each(partitions, fn index ->
+      if pid = Runtime.lookup(db, {:partition, index}), do: Partition.work(pid)
+    end)
+
+    if actions == 0, do: Executor.work(Runtime.lookup(db, :executor))
+    if flush == 0, do: Persister.work(Runtime.lookup(db, :persister))
+  end
+
+  defp next_timer(delays) do
+    later = delays |> Enum.filter(&(is_integer(&1) and &1 > 0)) |> Enum.min(fn -> nil end)
+    if later, do: :erlang.start_timer(min(later, 4_294_967_295), self(), :tick)
   end
 
   defp idle_timer(%{idle: nil}, true), do: :erlang.start_timer(@linger, self(), :idle)

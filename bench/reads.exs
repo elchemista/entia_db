@@ -105,7 +105,7 @@ defmodule ReadBench do
           "ETS compressed=#{compressed}, 10000 rows, #{pages} pages, #{us / 1000} ms, #{:ets.info(cache.table, :memory)} words"
         )
 
-        measure("ETS get", 10000, 1, fn n -> {:ok, _} = DB.Cache.get(cache, :tiny, n) end)
+        measure("ETS get", 10_000, 1, fn n -> {:ok, _} = DB.Cache.get(cache, :tiny, n) end)
         DB.unsubscribe(cache)
       end
     after

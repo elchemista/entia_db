@@ -44,7 +44,8 @@ defmodule RelatedBench do
             end)
 
           {:ok, %{related_objects: ^size, related_dependencies: ^size}} = DB.metrics(db)
-          IO.inspect(%{subscriptions: size, added_in_ms: round(setup_us / 1000)})
+          metrics = %{subscriptions: size, added_in_ms: round(setup_us / 1000)}
+          IO.puts(inspect(metrics, pretty: true))
           measure(db, change, subs, rounds, :unlinked)
           measure(db, change, subs, rounds, :linked)
           subs
@@ -95,13 +96,15 @@ defmodule RelatedBench do
     ^expected = finish.notifications - start.notifications
     sorted = Enum.sort(times)
 
-    IO.inspect(%{
+    metrics = %{
       case: mode,
       writes: rounds,
       candidates: expected,
       p50_us: Enum.at(sorted, ceil(rounds * 0.5) - 1),
       p99_us: Enum.at(sorted, ceil(rounds * 0.99) - 1)
-    })
+    }
+
+    IO.puts(inspect(metrics, pretty: true))
   end
 end
 

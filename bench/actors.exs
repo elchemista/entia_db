@@ -35,7 +35,7 @@ defmodule ActorBench do
           actor = {:actor, :fleet, 1}
 
           measure("get actor", 20_000, fn _ ->
-            {:ok, %{"fuel" => 1}} = apply(DB, :get, [db, actor])
+            {:ok, %{"fuel" => 1}} = DB.get(db, actor)
           end)
         end
 
@@ -103,22 +103,23 @@ defmodule ActorBench do
         {send_us, {:ok, _}} = :timer.tc(fn -> DB.write(db, sends) end)
 
         {receive_us, acks} =
-          :timer.tc(fn ->
-            for _ <- sends do
-              receive do
-                {:entia_db, %DB.Message{name: "ping"} = msg} -> {:ack, msg}
-              after
-                5000 -> raise "mail missing"
-              end
-            end
-          end)
+          :timer.tc(fn -> Enum.map(sends, fn _ -> receive_ping() end) end)
 
         {ack_us, {:ok, _}} = :timer.tc(fn -> DB.write(db, acks) end)
         {send_us, receive_us, ack_us}
       end
 
     med = fn i -> samples |> Enum.map(&elem(&1, i)) |> median() end
-    IO.inspect(%{messages: length(sends), send_us: med.(0), receive_us: med.(1), ack_us: med.(2)})
+    metrics = %{messages: length(sends), send_us: med.(0), receive_us: med.(1), ack_us: med.(2)}
+    IO.puts(inspect(metrics, pretty: true))
+  end
+
+  defp receive_ping do
+    receive do
+      {:entia_db, %DB.Message{name: "ping"} = msg} -> {:ack, msg}
+    after
+      5000 -> raise "mail missing"
+    end
   end
 
   defp writes(db, kinds) do

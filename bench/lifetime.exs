@@ -48,7 +48,8 @@ defmodule LifetimeBench do
         single = expire(db, sub.id, 1..100, 1)
         batch = expire(db, sub.id, 101..count, 100)
         {:ok, []} = DB.members(db, world)
-        IO.inspect(Map.merge(base, %{single: single, batch_100: batch}))
+        metrics = Map.merge(base, %{single: single, batch_100: batch})
+        IO.puts(inspect(metrics, pretty: true))
       else
         {:ok, %{queued_messages: ^count, leases: 0}} = DB.metrics(db)
         ^count = receive_batch(sub.id, rev + 1, :exit)
@@ -56,13 +57,14 @@ defmodule LifetimeBench do
         {:ok, []} = DB.members(db, world)
         {:ok, %{queued_messages: 0, leases: 0}} = DB.metrics(db)
 
-        IO.inspect(
+        metrics =
           Map.merge(base, %{
             pid_roundtrip_10000_us: codec_us,
             total_us_including_ttl: elapsed,
             remaining_mail: 0
           })
-        )
+
+        IO.puts(inspect(metrics, pretty: true))
       end
     after
       DB.close(db)

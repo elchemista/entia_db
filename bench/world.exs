@@ -53,43 +53,51 @@ defmodule WorldBench do
       500 = length(moved)
       {:ok, []} = DB.members(db, World.cell(worlds[1], -4, 0))
 
-      parent = self()
+      delivery = measure_delivery(db)
 
-      {:ok, _} =
-        DB.on_ready(db, :fleet, fn address ->
-          {:ok, _} = DB.claim(db, address, parent)
-        end)
-
-      ops = for i <- 0..499, do: {:send, {:actor, :fleet, i}, :arrive, %{}}
-
-      {delivery, messages} =
-        :timer.tc(fn ->
-          {:ok, _} = DB.write(db, ops)
-
-          for _ <- ops do
-            receive do
-              {:entia_db, %DB.Message{name: "arrive"} = message} -> message
-            after
-              10_000 -> raise "consegna incompleta"
-            end
-          end
-        end)
-
-      500 = messages |> MapSet.new(& &1.lease.object) |> MapSet.size()
-      {:ok, _} = DB.write(db, for(message <- messages, do: {:ack, message}))
-      {:ok, %{queued_messages: 0}} = DB.metrics(db)
-
-      IO.inspect(%{
+      metrics = %{
         objects: 50_000,
         worlds: 10,
         cell_members_64: stats(reads),
         durable_move: stats(writes),
         send_claim_deliver_500_us: delivery
-      })
+      }
+
+      IO.puts(inspect(metrics, pretty: true))
     after
       DB.close(db)
       File.rm!(file)
     end
+  end
+
+  defp measure_delivery(db) do
+    parent = self()
+
+    {:ok, _} =
+      DB.on_ready(db, :fleet, fn address ->
+        {:ok, _} = DB.claim(db, address, parent)
+      end)
+
+    ops = for i <- 0..499, do: {:send, {:actor, :fleet, i}, :arrive, %{}}
+
+    {delivery, messages} =
+      :timer.tc(fn ->
+        {:ok, _} = DB.write(db, ops)
+
+        for _ <- ops do
+          receive do
+            {:entia_db, %DB.Message{name: "arrive"} = message} -> message
+          after
+            10_000 -> raise "consegna incompleta"
+          end
+        end
+      end)
+
+    500 = messages |> MapSet.new(& &1.lease.object) |> MapSet.size()
+    {:ok, _} = DB.write(db, for(message <- messages, do: {:ack, message}))
+    {:ok, %{queued_messages: 0}} = DB.metrics(db)
+
+    delivery
   end
 
   defp stats(samples) do

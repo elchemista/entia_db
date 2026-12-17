@@ -2090,7 +2090,9 @@ Run these commands from the repository root.
 | `mix test --only crash` | Kill a separate BEAM with `kill -9` while it writes and check durability and atomicity on reopen. |
 | `mix test --only load` | Deliver messages among 100,000 idle leases. |
 | `(cd native && cargo test --workspace)` | Exercise the Rust core, storage, and recovery. |
-| `mix check` | Check formatting, run Clippy, and run both test suites. |
+| `mix credo --strict` | Check Elixir source, tests and benchmarks with all priority levels enabled. |
+| `mix dialyzer` | Analyze compiled Elixir code. The first run builds a local type lookup table. |
+| `mix check` | Check formatting, run Clippy, both test suites, Credo in strict mode and Dialyzer. |
 | `(cd native && cargo run --release -p entia_db_core --example memory)` | Measure live Rust allocations with 100,000 objects and a separate history workload. |
 | `mix compile --force` | Rebuild the NIF after changing the native workspace. |
 

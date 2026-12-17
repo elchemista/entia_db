@@ -83,7 +83,7 @@ defmodule OverlayBench do
       latencies = rows |> Enum.map(&elem(&1, 2)) |> Enum.sort()
       percentile = fn p -> Enum.at(latencies, ceil(p * n / 100) - 1) end
 
-      IO.inspect(%{
+      metrics = %{
         writers: writers,
         batch_limit: batch,
         commits: n,
@@ -98,7 +98,9 @@ defmodule OverlayBench do
         pipeline_wait_us: stats.pipeline_wait_us - before.pipeline_wait_us,
         delivery_peak_bytes: stats.delivery_peak_bytes,
         commit_queue_peak_bytes: stats.commit_queue_peak_bytes
-      })
+      }
+
+      IO.puts(inspect(metrics, pretty: true))
     after
       DB.close(db)
       File.rm!(file)

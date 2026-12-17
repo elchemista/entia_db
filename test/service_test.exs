@@ -105,6 +105,22 @@ defmodule EntiaDB.ServiceTest do
              Service.execute(db, :atlas, refuel, ship: ship)
   end
 
+  test "atom and string keys cannot silently overwrite a slot or the caller context", %{db: db} do
+    for slots <- [%{"id" => 12, id: 13}, [id: 12, id: 13]] do
+      assert {:error, %Error{code: :invalid_slot}} =
+               Service.resolve(db, :atlas, {"atlas.move_fleet", slots})
+    end
+
+    {:ok, request} = Service.resolve(db, :atlas, "SEND FLEET TO 13")
+
+    for context <- [%{"from" => 11, from: 12, ship: f6()}, [from: 11, from: 12, ship: f6()]] do
+      assert {:error, %Error{code: :invalid_command}} =
+               Service.execute(db, :atlas, request, context)
+    end
+
+    assert {:ok, true, _} = EntiaDB.execute(db, ~s|RETURN fleet("F6") IN group sector(12)|)
+  end
+
   test "frasi ambigue, valori fuori tipo, testo in eccesso e contesto mancante", %{db: db} do
     assert {:error, %Error{code: :invalid_slot}} =
              Service.resolve(db, :atlas, "SEND FLEET TO tredici")
