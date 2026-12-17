@@ -386,6 +386,7 @@ selects one. It verifies the actual delta as well as the routing counters.
 ## Explore further
 
 - [Full user guide](docs/guide.md) · [Elixir API](lib/entia_db.ex) · [EAL syntax](docs/actions.md#p0-syntax)
+- [Worlds](docs/guide.md#worlds) · [Ephemeral actors](docs/guide.md#ephemeral-actors) · [Local PID references](docs/guide.md#local-process-references) · [Temporary fields](docs/guide.md#temporary-fields)
 - [Actor ownership and mailboxes](docs/guide.md#mailboxes-and-leases) · [Groups as actors](docs/guide.md#groups-as-actors-holons) · [OTP runtime](docs/guide.md#the-runtime-timers-schedules-and-deliveries)
 - [Indexes and schemas](docs/guide.md#fields-schemas-and-indexes) · [Spatial views](docs/guide.md#watch-a-region) · [Replay](docs/guide.md#resume-from-a-snapshot)
 - [Diagnostics](docs/guide.md#performance-diagnostics) · [Limits](docs/guide.md#errors-and-limits) · [Development and tests](docs/guide.md#development) · [Changelog](CHANGELOG.md)

@@ -657,3 +657,131 @@ fn relational_routes_change_only_when_each_revision_is_published() {
     assert_eq!(metric(&db, "related_candidates"), 3);
     assert_eq!(metric(&db, "related_dependencies"), 1);
 }
+
+#[test]
+fn ephemeral_state_mail_and_deadline_share_the_batch_overlay() {
+    use entia_db_core::db::actor_identity;
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(&dir);
+    run(&mut db, "DEFINE ACTOR session STATE item EPHEMERAL 1 MINUTES END");
+    let actor = actor_identity("session", Key::Int(7));
+    let write = |op| Request::Write {
+        ops: vec![op],
+        relaxed: false,
+        grants: Grants::default(),
+    };
+    let send = |name: &str| write(WriteOp::Send(actor.clone(), name.into(), Fields::new(), 0));
+
+    db.begin_group();
+    staged(db.stage_request(put(7, 1)));
+    staged(db.stage_request(send("old")));
+    staged(db.stage_request(write(WriteOp::Delete(id(7)))));
+    assert!(matches!(db.stage_request(send("missing")), Staging::Done(Err(_))));
+    staged(db.stage_request(put(7, 2)));
+    staged(db.stage_request(send("new")));
+    db.take_group().unwrap().unwrap().write().unwrap();
+    assert_eq!(db.end_group(true).len(), 5);
+    drop(db);
+
+    let mut db = open(&dir);
+    db.claim(actor.clone(), 30_000, None).unwrap();
+    let (ready, _) = db.take_ready(0, 10);
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].name, "new");
+    assert!(db.action_delay().is_some());
+}
+
+#[test]
+fn scheduled_work_cannot_follow_an_ephemeral_key_to_another_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(&dir);
+    run(&mut db, "DEFINE ACTOR session STATE item EPHEMERAL 1 MINUTES END");
+    run(&mut db, "CREATE item(1) WITH v = 1");
+    run(&mut db, "CREATE item(2) WITH v = 2");
+    db.command(&Term::Tuple(vec![
+        Term::Atom("define".into()),
+        Term::Atom("touch".into()),
+        Term::Str("SET $self.v TO 3".into()),
+    ]))
+    .unwrap();
+    run(
+        &mut db,
+        r#"SCHEDULE ACTION touch FOR item(1) AFTER 5 SECONDS KEY "one""#,
+    );
+    run(
+        &mut db,
+        r#"SCHEDULE ACTION touch FOR item(1) AFTER 5 SECONDS KEY "two""#,
+    );
+    run(
+        &mut db,
+        r#"SCHEDULE ACTION touch FOR item(2) AFTER 5 SECONDS KEY "two""#,
+    );
+    drop(db);
+    let mut db = open(&dir);
+    db.write(&[WriteOp::Delete(id(1)), WriteOp::Put(id(1), Fields::new())])
+        .unwrap();
+    assert_eq!(db.schedules().len(), 1);
+    assert_eq!(db.schedules()[0].0, "two");
+    db.claim(entia_db_core::db::actor_identity("session", Key::Int(1)), 30_000, None)
+        .unwrap();
+    db.write(&[WriteOp::Delete(id(2))]).unwrap();
+    assert!(db.schedules().is_empty());
+}
+
+#[test]
+fn event_expiry_revalidates_unchanged_fields_and_staged_instances() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(&dir);
+    run(
+        &mut db,
+        r#"DEFINE ACTOR session STATE item EPHEMERAL UNTIL EVENT "done" BY job END"#,
+    );
+    run(&mut db, "CREATE item(1) WITH v = 7");
+    let field_event = action(&db, r#"EMIT "clear" WITH job = 1"#);
+    let actor_event = action(&db, r#"EMIT "done" WITH job = 2"#);
+    // Nessun cambiamento del valore o della versione del record.
+    let version = db.object(&id(1)).unwrap().version;
+    db.command(&Term::tuple(vec![
+        Term::atom("temporary"),
+        Term::tuple(vec![Term::atom("object"), Term::atom("item"), Term::Int(1)]),
+        Term::atom("v"),
+        Term::Int(7),
+        Term::tuple(vec![Term::atom("event"), Term::str("clear"), Term::atom("job")]),
+    ]))
+    .unwrap();
+    assert_eq!(db.object(&id(1)).unwrap().version, version);
+    assert_eq!(db.action_delay(), None);
+    db.begin_group();
+    staged(db.stage_request(put(2, 8)));
+    staged(db.stage_request(actor_event));
+    staged(db.stage_request(field_event));
+    db.take_group().unwrap().unwrap().write().unwrap();
+    assert_eq!(db.end_group(true).len(), 3);
+    drop(db);
+    let db = open(&dir);
+    assert_eq!(db.object(&id(1)).unwrap().fields.get("v"), None);
+    assert!(db.object(&id(2)).is_none());
+    assert_eq!(db.action_delay(), None);
+}
+
+#[test]
+fn replacing_a_temporary_field_in_the_batch_cancels_the_old_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(&dir);
+    run(&mut db, "CREATE item(1) WITH v = 1");
+    db.command(&Term::tuple(vec![
+        Term::atom("temporary"),
+        Term::tuple(vec![Term::atom("object"), Term::atom("item"), Term::Int(1)]),
+        Term::atom("v"),
+        Term::Int(1),
+        Term::tuple(vec![Term::atom("event"), Term::str("clear"), Term::atom("job")]),
+    ]))
+    .unwrap();
+    let old = action(&db, r#"EMIT "clear" WITH job = 1"#);
+    db.begin_group();
+    staged(db.stage_request(put(1, 2)));
+    staged(db.stage_request(old));
+    db.take_group().unwrap().unwrap().write().unwrap();
+    db.end_group(true);
+    assert_eq!(db.object(&id(1)).unwrap().fields.get("v"), Some(&Value::Int(2)));
+}

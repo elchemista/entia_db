@@ -276,9 +276,15 @@ impl Database {
                 actors,
                 aggregates,
                 spatial,
+                worlds,
                 policies,
             } => {
-                let (mut changes, edits, tree) = self.stage_groups(groups, &actors)?;
+                for grid in &spatial {
+                    if worlds.iter().any(|w| w.name == grid.name) || self.views.worlds.contains(&grid.name) {
+                        return Err(fail("already_exists", format!("`{}` is a world", grid.name)));
+                    }
+                }
+                let (mut changes, edits, tree) = self.stage_groups(groups, worlds, &actors)?;
                 let mut outcomes = Vec::new();
                 if !policies.is_empty() {
                     outcomes.push(self.define_policies(policies)?);

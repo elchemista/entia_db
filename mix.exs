@@ -21,7 +21,7 @@ defmodule EntiaDB.MixProject do
   end
 
   def application do
-    [extra_applications: [:logger], mod: {EntiaDB.Application, []}]
+    [extra_applications: [:logger, :crypto], mod: {EntiaDB.Application, []}]
   end
 
   # `mix check` esegue format, lint e test di Rust ed Elixir.

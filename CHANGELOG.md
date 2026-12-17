@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+- **Actor performance.** Point reads resolve a single state in the native
+  read path. The catalog indexes owners by type. Patches retain unchanged
+  index entries and group memberships. Large acknowledgments index lease
+  tokens and wake the runtime once per batch when mail remains.
+- **Storage diagnostics.** `storage_us` includes backend commits outside
+  the engine lock. `physical_writes` also counts successful background
+  flushes and reservations.
+
+- **Event lifetimes.** `EPHEMERAL UNTIL EVENT "done" BY job` ends an
+  actor on a matching event. `temporary/5` and `ttl/3` also accept event
+  selectors. `emit/3` and `{:emit, name, fields}` in a write share the
+  transaction with the resulting updates and deletions.
+- **Ephemeral actors.** `DEFINE ACTOR signal STATE beacon EPHEMERAL 30 SECONDS END`
+  persists the deadline alongside the new state. Expiration clears mail,
+  schedules targeting that state, field clocks, memberships and leases.
+- **Single-state addresses.** Use an actor address for reads, batch mutations,
+  clocks and acknowledgment updates. Register EAL handlers with
+  `on_message(db, {:actor, family}, name, eal)` using `$self` and `$actor_key`.
+- **Temporary fields.** `temporary/5` writes an optional field with a
+  persistent removal deadline. Clock and TTL changes check owner leases.
+- **Process references.** `pid/1`, `encode_pid/1` and `decode_pid/1` carry
+  local references. `lease_owner/2` resolves the current lease holder.
+  Renewals preserve the process monitor and both atom and string family
+  names route to the same partition.
+
+- **Worlds.** `DEFINE WORLD … BY … FOR … [SPATIAL USING … CELL …] END`
+  maintains instance and optional cell membership in the same commit.
+  `EntiaDB.world/3` and `EntiaDB.World` expose typed selectors, bounded
+  cell enumeration and live observation without a process per world.
+- **Actor activation.** `on_ready/3` and `off_ready/2` signal unclaimed
+  actor mailboxes through the existing timer. Due work survives a worker
+  exit or a database restart according to the mailbox persistence policy.
+  Releasing an expired token now clears its stale lease without disturbing
+  a replacement owner.
+
 - **Trees of one type.** `DEFINE GROUP orbit BY parent_id FOR body WITHIN
   body` nests a type in itself. A body inherits from its container the
   families it does not hold by itself (an empty key field, or a `WITHIN`

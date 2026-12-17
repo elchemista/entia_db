@@ -5,6 +5,8 @@ use crate::Key;
 
 #[derive(Default)]
 pub(super) struct Hierarchy {
+    /// Proprietario diretto o ereditato, compilato insieme ai percorsi WITHIN.
+    pub(super) owners: HashMap<String, ownership::Owner>,
     // Tipo figlio -> famiglia ereditata -> (campo, tipo padre).
     paths: HashMap<String, BTreeMap<String, (String, String)>>,
     children: HashMap<String, Vec<String>>,

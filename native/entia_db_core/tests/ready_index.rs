@@ -71,3 +71,27 @@ fn a_reset_partition_releases_its_leases_and_requeues_messages() {
     assert_eq!(again.len(), 1);
     assert_eq!(again[0].name, "job");
 }
+
+#[test]
+fn activation_hints_are_bounded_by_destination_and_leave_the_queue_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(&dir);
+    run(&mut db, "DEFINE ACTOR courier MAILBOX MEMORY END");
+    send(&mut db, 1, "arrival", 0);
+    send(&mut db, 1, "other", 0);
+    send(&mut db, 2, "arrival", 0);
+    assert!(db.due_work().activate.is_empty());
+    db.watch_ready("courier", true).unwrap();
+    assert_eq!(db.due_work().activate, vec!["courier"]);
+    assert_eq!(db.ready_actors("courier", 1).unwrap(), vec![courier(1)]);
+    assert_eq!(db.ready_actors("courier", 10).unwrap(), vec![courier(2)]);
+    assert!(db.ready_actors("courier", 10).unwrap().is_empty());
+    db.claim_in(courier(1), 60_000, None, 2).unwrap();
+    let (ready, _) = db.take_ready(2, 1);
+    assert_eq!(ready[0].name, "arrival");
+    db.watch_ready("courier", false).unwrap();
+    db.reset_partition(2).unwrap();
+    assert!(db.due_work().activate.is_empty());
+    db.watch_ready("courier", true).unwrap();
+    assert_eq!(db.ready_actors("courier", 10).unwrap(), vec![courier(1), courier(2)]);
+}

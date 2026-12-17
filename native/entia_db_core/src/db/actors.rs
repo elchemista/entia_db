@@ -31,6 +31,8 @@ pub struct Ready {
 pub struct DueWork {
     /// Partizioni con almeno un messaggio già dovuto.
     pub partitions: Vec<u32>,
+    /// Famiglie osservate con messaggi dovuti senza lease.
+    pub activate: Vec<String>,
     /// Ritardo in ms del prossimo messaggio non ancora dovuto.
     pub mail: Option<u64>,
     /// Azioni pianificate, lavori AFTER COMMIT, TTL e campi temporali.
@@ -39,6 +41,52 @@ pub struct DueWork {
     pub flush: Option<u64>,
     /// Lease attive: finché ce n'è una, il runtime resta in vita.
     pub leases: usize,
+}
+
+/// Solo per le famiglie osservate. Una voce per destinatario, senza payload.
+/// Il secondo istante è il prossimo avviso, anche in caso di callback fallita.
+#[derive(Default)]
+struct Unclaimed {
+    waiting: BTreeSet<(i64, crate::Key)>,
+    deadlines: HashMap<crate::Key, (i64, i64)>,
+}
+
+impl Unclaimed {
+    fn update(&mut self, key: &crate::Key, due: Option<i64>) {
+        if let Some(&(head, at)) = self.deadlines.get(key) {
+            if due == Some(head) {
+                return;
+            }
+            self.waiting.remove(&(at, key.clone()));
+            self.deadlines.remove(key);
+        }
+        if let Some(due) = due {
+            self.waiting.insert((due, key.clone()));
+            self.deadlines.insert(key.clone(), (due, due));
+        }
+    }
+
+    fn take(&mut self, family: &str, limit: usize, t: i64) -> Vec<Identity> {
+        let mut ids = Vec::new();
+        while ids.len() < limit && self.waiting.first().is_some_and(|(due, _)| *due <= t) {
+            let (_, key) = self.waiting.pop_first().unwrap();
+            let retry = t.saturating_add(1_000);
+            self.deadlines.get_mut(&key).unwrap().1 = retry;
+            self.waiting.insert((retry, key.clone()));
+            ids.push(actor_identity(family, key));
+        }
+        ids
+    }
+}
+
+pub(super) enum FieldTimer {
+    Linear(Clock),
+    Remove(Expiry),
+}
+
+pub(super) enum Expiry {
+    At(i64),
+    On(Arc<catalog::EventKey>),
 }
 
 #[derive(Default)]
@@ -57,9 +105,15 @@ pub(super) struct Actors {
     /// Si aggiorna a ogni cambiamento: il runtime non scandisce mai le lease.
     mail_ready: HashMap<u32, BTreeSet<(i64, Identity)>>,
     mail_key: HashMap<Identity, (u32, i64)>,
-    pub clocks: HashMap<Identity, BTreeMap<String, Clock>>,
-    pub(super) expires: HashMap<Identity, i64>,
-    expiry: BTreeSet<(i64, Identity)>,
+    unclaimed: HashMap<String, Unclaimed>,
+    pub clocks: HashMap<Identity, BTreeMap<String, FieldTimer>>,
+    pub(super) expires: HashMap<Identity, Expiry>,
+    // Una sola voce per tipo di attore. I campi e gli oggetti con durata
+    // individuale hanno invece un indice per la chiave esatta dell'evento.
+    pub(super) event_families: HashMap<String, Vec<(String, String)>>,
+    pub(super) ephemeral_by_type: HashMap<String, String>,
+    pub(super) event_targets: HashMap<Arc<catalog::EventKey>, BTreeSet<Slot>>,
+    expiry: BTreeSet<(i64, Identity, Option<String>)>,
     ticks: BTreeSet<(i64, Identity, String)>,
     next: HashMap<(Identity, String), i64>,
 }
@@ -89,10 +143,12 @@ impl Actors {
                 }
             }
         }
-        let Some(lease) = self.leases.get(id).filter(|l| l.inflight.is_none()) else {
-            return;
-        };
-        let Some(&(due, _)) = self.queues.get(id).and_then(|q| q.keys().next()) else {
+        let head = self.queues.get(id).and_then(|q| q.keys().next()).map(|&(due, _)| due);
+        let lease = self.leases.get(id);
+        if let Some(index) = ownership::actor_name(id).and_then(|name| self.unclaimed.get_mut(name)) {
+            index.update(&id.id, head.filter(|_| lease.is_none()));
+        }
+        let (Some(lease), Some(due)) = (lease.filter(|l| l.inflight.is_none()), head) else {
             return;
         };
         self.mail_ready
@@ -252,6 +308,21 @@ impl Actors {
         self.reindex(id);
     }
 
+    pub(super) fn event_expiry(&self, slot: &Slot) -> bool {
+        match slot {
+            Slot::Temporal(id, field) => matches!(
+                self.clocks.get(id).and_then(|t| t.get(field)),
+                Some(FieldTimer::Remove(Expiry::On(_)))
+            ),
+            Slot::Expires(id) => matches!(self.expires.get(id), Some(Expiry::On(_))),
+            _ => false,
+        }
+    }
+
+    pub(super) fn unexpired(&self, id: &Identity) -> bool {
+        !matches!(self.expires.get(id), Some(Expiry::At(t)) if *t <= now())
+    }
+
     pub fn has_persistent_state(&self, id: &Identity) -> bool {
         self.queues.contains_key(id) || self.clocks.contains_key(id) || self.expires.contains_key(id)
     }
@@ -268,7 +339,9 @@ impl Actors {
             }
         }
         if self.expires.contains_key(id) {
-            edits.insert(Slot::Expires(id.clone()), None);
+            // DELETE e nuova creazione nella stessa transazione hanno già
+            // fissato la scadenza della nuova istanza.
+            edits.entry(Slot::Expires(id.clone())).or_insert(None);
         }
     }
 
@@ -297,11 +370,38 @@ impl Actors {
             }
             (Slot::Temporal(id, field), Definition::Temporal(clock)) => {
                 self.schedule(&id, &field, clock.start);
-                self.clocks.entry(id).or_default().insert(field, clock);
+                self.clocks
+                    .entry(id)
+                    .or_default()
+                    .insert(field, FieldTimer::Linear(clock));
+            }
+            (Slot::Temporal(id, field), Definition::FieldExpiry(at)) => {
+                self.expiry.insert((at, id.clone(), Some(field.clone())));
+                self.clocks
+                    .entry(id)
+                    .or_default()
+                    .insert(field, FieldTimer::Remove(Expiry::At(at)));
             }
             (Slot::Expires(id), Definition::Expires(t)) => {
-                self.expires.insert(id.clone(), t);
-                self.expiry.insert((t, id));
+                self.expires.insert(id.clone(), Expiry::At(t));
+                self.expiry.insert((t, id, None));
+            }
+            (slot, Definition::UntilEvent(key)) => {
+                let key = Arc::new(key);
+                self.event_targets.entry(key.clone()).or_default().insert(slot.clone());
+                let expiry = Expiry::On(key);
+                match slot {
+                    Slot::Temporal(id, field) => {
+                        self.clocks
+                            .entry(id)
+                            .or_default()
+                            .insert(field, FieldTimer::Remove(expiry));
+                    }
+                    Slot::Expires(id) => {
+                        self.expires.insert(id, expiry);
+                    }
+                    _ => unreachable!("validated event expiry"),
+                }
             }
             _ => unreachable!("validated timer or message"),
         }
@@ -310,6 +410,22 @@ impl Actors {
     fn schedule(&mut self, id: &Identity, field: &str, time: i64) {
         self.ticks.insert((time, id.clone(), field.to_string()));
         self.next.insert((id.clone(), field.to_string()), time);
+    }
+
+    fn remove_expiry(&mut self, expiry: Expiry, slot: &Slot, id: &Identity, field: Option<String>) {
+        match expiry {
+            Expiry::At(t) => {
+                self.expiry.remove(&(t, id.clone(), field));
+            }
+            Expiry::On(key) => {
+                if let Some(targets) = self.event_targets.get_mut(&key) {
+                    targets.remove(slot);
+                    if targets.is_empty() {
+                        self.event_targets.remove(&key);
+                    }
+                }
+            }
+        }
     }
 
     pub fn remove(&mut self, slot: &Slot) {
@@ -339,15 +455,18 @@ impl Actors {
                     self.ticks.remove(&(t, id.clone(), field.clone()));
                 }
                 if let Some(clocks) = self.clocks.get_mut(id) {
-                    clocks.remove(field);
+                    let old = clocks.remove(field);
                     if clocks.is_empty() {
                         self.clocks.remove(id);
+                    }
+                    if let Some(FieldTimer::Remove(expiry)) = old {
+                        self.remove_expiry(expiry, slot, id, Some(field.clone()));
                     }
                 }
             }
             Slot::Expires(id) => {
-                if let Some(t) = self.expires.remove(id) {
-                    self.expiry.remove(&(t, id.clone()));
+                if let Some(expiry) = self.expires.remove(id) {
+                    self.remove_expiry(expiry, slot, id, None);
                 }
             }
             _ => {}
@@ -358,7 +477,8 @@ impl Actors {
 impl Actors {
     /// C'è una scadenza o un campionamento dovuto all'istante `t`?
     pub fn due(&self, t: i64) -> bool {
-        self.expiry.first().is_some_and(|(due, _)| *due <= t) || self.ticks.first().is_some_and(|(due, _, _)| *due <= t)
+        self.expiry.first().is_some_and(|(due, ..)| *due <= t)
+            || self.ticks.first().is_some_and(|(due, _, _)| *due <= t)
     }
 }
 
@@ -400,14 +520,57 @@ impl Database {
     /// Cosa è dovuto ora e fra quanto il resto: per il coordinatore del
     /// runtime. Sola lettura, non campiona i campi temporali.
     pub fn due_work(&self) -> DueWork {
-        let (partitions, mail) = self.actors.mail_due(now());
+        let t = now();
+        let (partitions, mut mail) = self.actors.mail_due(t);
+        let mut activate = Vec::new();
+        for (family, index) in &self.actors.unclaimed {
+            if let Some((at, _)) = index.waiting.first() {
+                if *at <= t {
+                    activate.push(family.clone());
+                } else {
+                    let delay = (*at - t) as u64;
+                    mail = Some(mail.map_or(delay, |ms| ms.min(delay)));
+                }
+            }
+        }
         DueWork {
             partitions,
+            activate,
             mail,
             actions: self.action_delay(),
             flush: self.persistence.delay(),
             leases: self.actors.leases.len(),
         }
+    }
+
+    /// Ricostruzione all'apertura dell'osservatore, anche dopo un riavvio.
+    /// Da qui in poi `reindex` aggiorna solo la mailbox modificata.
+    pub fn watch_ready(&mut self, family: &str, enabled: bool) -> Result<()> {
+        if !self.views.actors.contains_key(family) {
+            return Err(fail("not_found", format!("unknown actor family `{family}`")));
+        }
+        if !enabled {
+            self.actors.unclaimed.remove(family);
+            return Ok(());
+        }
+        let mut index = Unclaimed::default();
+        for (id, queue) in &self.actors.queues {
+            if ownership::actor_name(id) == Some(family) && !self.actors.leases.contains_key(id) {
+                index.update(&id.id, queue.keys().next().map(|&(due, _)| due));
+            }
+        }
+        self.actors.unclaimed.insert(family.to_owned(), index);
+        Ok(())
+    }
+
+    /// Avvisi temporanei. Non acquisisce lease e non conferma messaggi.
+    pub fn ready_actors(&mut self, family: &str, limit: usize) -> Result<Vec<Identity>> {
+        let index = self
+            .actors
+            .unclaimed
+            .get_mut(family)
+            .ok_or_else(|| fail("not_found", "family is not watched"))?;
+        Ok(index.take(family, limit, now()))
     }
 
     /// Fino a `limit` messaggi dovuti della partizione, marcati in volo.
@@ -443,7 +606,7 @@ impl Database {
     /// Prossima azione pianificata, lavoro, TTL o campionamento.
     pub fn action_delay(&self) -> Option<u64> {
         let t = now();
-        let expiry = self.actors.expiry.first().map(|(due, _)| *due);
+        let expiry = self.actors.expiry.first().map(|(due, ..)| *due);
         // Il timer non campiona più spesso di `temporal_interval`: un campo con
         // passo di 1 ms produrrebbe altrimenti un commit al millisecondo.
         let floor = self
@@ -471,7 +634,7 @@ impl Database {
     pub fn advance(&mut self) -> Result<Vec<Notification>> {
         self.check_storage()?;
         let t = now();
-        if self.actors.expiry.first().is_none_or(|(due, _)| *due > t)
+        if self.actors.expiry.first().is_none_or(|(due, ..)| *due > t)
             && self.actors.ticks.first().is_none_or(|(due, _, _)| *due > t)
         {
             return Ok(Vec::new());
@@ -479,13 +642,26 @@ impl Database {
         let mut edits = Edits::new();
         let mut deleted = BTreeSet::new();
         let mut writes = BTreeMap::new();
-        for (_, id) in self.actors.expiry.iter().take_while(|(due, _)| *due <= t) {
+        for (_, id, field) in self.actors.expiry.iter().take_while(|(due, ..)| *due <= t) {
+            if let Some(field) = field {
+                let row = writes
+                    .entry(id.clone())
+                    .or_insert_with(|| self.objects.get(id).cloned());
+                if let Some(r) = row {
+                    Arc::make_mut(&mut r.fields).remove(field);
+                }
+                edits.insert(Slot::Temporal(id.clone(), field.clone()), None);
+                continue;
+            }
             deleted.insert(id.clone());
-            self.actors.cleanup(id, &mut edits);
+            if let Some((actor, _)) = self.ephemeral(id) {
+                deleted.insert(actor);
+            }
             writes.insert(id.clone(), None);
         }
+        self.cleanup_deleted(&deleted, &mut edits);
         // Elimina anche gli archi dei vicini, nella stessa revisione.
-        for id in &deleted {
+        for id in deleted.iter().filter(|id| ownership::actor_name(id).is_none()) {
             for group in &self.objects[id].groups {
                 if let Some((peer, g)) = crate::relation::reverse(group, id) {
                     if let Some(r) = writes
@@ -505,7 +681,10 @@ impl Database {
             if deleted.contains(id) {
                 continue;
             }
-            let (v, at) = self.actors.clocks[id][field].sample(t);
+            let FieldTimer::Linear(clock) = &self.actors.clocks[id][field] else {
+                unreachable!("only linear clocks have ticks")
+            };
+            let (v, at) = clock.sample(t);
             next.push((*due, id.clone(), field.clone(), at));
             if self.objects[id].fields.get(field) != Some(&v) {
                 let row = writes
@@ -524,21 +703,16 @@ impl Database {
                 after,
             })
             .collect();
-        let messages = if changes.is_empty() {
+        let messages = if changes.is_empty() && edits.is_empty() {
             Vec::new()
         } else {
-            self.commit(
-                changes,
-                Vec::new(),
-                edits,
-                Output::None,
-                if deleted.is_empty() {
-                    CommitKind::Sample
-                } else {
-                    CommitKind::Strongest
-                },
-            )?
-            .notifications
+            let kind = if edits.is_empty() {
+                CommitKind::Sample
+            } else {
+                CommitKind::Strongest
+            };
+            self.commit(changes, Vec::new(), edits, Output::None, kind)?
+                .notifications
         };
         for id in deleted {
             self.actors.release(&id);

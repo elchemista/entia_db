@@ -90,13 +90,74 @@ impl Database {
     pub(super) fn react(&self, tx: &mut Tx<'_, crate::exec::Committed<'_>>) -> Result<()> {
         let mut legacy = (BTreeSet::new(), limits::MAX_STATEMENTS);
         let mut run = super::rules::RuleRun::default();
+        let mut consumed = 0;
         loop {
             let reacted = self.react_legacy(tx, &mut legacy)?;
             let ruled = self.fire_rules(tx, &mut run)?;
-            if !reacted && !ruled {
+            let expired = consumed < tx.events.len() && self.expire_events(tx, consumed)?;
+            consumed = tx.events.len();
+            if !reacted && !ruled && !expired {
                 return Ok(());
             }
         }
+    }
+
+    /// Le regole possono produrre altri eventi. Consuma solo il nuovo
+    /// gruppo e lascia alle regole successive le cancellazioni risultanti.
+    fn expire_events(&self, tx: &mut Tx<'_, crate::exec::Committed<'_>>, start: usize) -> Result<bool> {
+        let mut changed = false;
+        for i in start..tx.events.len() {
+            let families = self.actors.event_families.get(&tx.events[i].name);
+            if families.is_none() && self.actors.event_targets.is_empty() {
+                continue;
+            }
+            for j in 0..tx.events[i].fields.len() {
+                let (by, value) = &tx.events[i].fields[j];
+                let Ok(key) = crate::Key::from_value(value) else {
+                    continue;
+                };
+                let by = by.clone();
+                if let Some(families) = families {
+                    for (field, ty) in families {
+                        if *field == by {
+                            changed |= tx.expire(&Identity::new(ty.as_str(), key.clone()), None)?;
+                        }
+                    }
+                }
+                if self.actors.event_targets.is_empty() {
+                    continue;
+                }
+                let selector = catalog::EventKey {
+                    event: tx.events[i].name.clone(),
+                    by,
+                    key,
+                };
+                let Some(targets) = self.actors.event_targets.get(&selector) else {
+                    continue;
+                };
+                for slot in targets {
+                    // Una revisione precedente nel lotto ha già sostituito o ritirato la scadenza.
+                    if self.overlay().is_some_and(|o| o.catalog.contains_key(slot)) {
+                        continue;
+                    }
+                    match slot {
+                        Slot::Expires(id) if !tx.deleted.contains(id) => {
+                            changed |= tx.expire(id, None)?;
+                        }
+                        Slot::Temporal(id, field) if !tx.deleted.contains(id) => {
+                            // Una scrittura esplicita sul campo sostituisce la scadenza.
+                            if self.working_object(id).and_then(|r| r.fields.get(field))
+                                == tx.current(id).and_then(|r| r.fields.get(field))
+                            {
+                                changed |= tx.expire(id, Some(field))?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(changed)
     }
 
     fn react_legacy<'r>(
@@ -196,7 +257,10 @@ impl Database {
             plan
         };
         if plan.params.contains_key("self") {
-            params.insert("self".into(), Param::Object(id.clone()));
+            params.insert("self".into(), Param::Object(self.state_target(id.clone())?));
+        }
+        if ownership::actor_name(&id).is_some() && plan.params.contains_key("actor_key") {
+            params.insert("actor_key".into(), Param::Value(id.id.to_value()));
         }
         let mut edits = Edits::new();
         edits.insert(Slot::Message(id.clone(), n), None);

@@ -93,7 +93,8 @@ pub(super) fn short_read<'a>(
         };
     }
     let fetch = op == atoms::fetch();
-    if !fetch && op != atoms::get() {
+    let actor = op == atoms::actor();
+    if !fetch && !actor && op != atoms::get() {
         return None;
     }
     let start = std::time::Instant::now();
@@ -109,6 +110,7 @@ pub(super) fn short_read<'a>(
     if database.check_storage().is_err() || database.needs_advance() {
         return None;
     }
+    let ty = if actor { database.state_type(ty).ok()? } else { ty };
     let Some(record) = database.lookup_object(ty, id) else {
         return fetch.then(|| (atoms::ok(), [atoms::nil()].as_slice(), database.revision()).encode(env));
     };

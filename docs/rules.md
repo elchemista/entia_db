@@ -106,6 +106,23 @@ event that triggered it.
   EntiaDB.execute(db, ~s|SIMULATE CREATE order(1001) WITH sku = "SKU-1", quantity = 8|)
 ```
 
+## Event lifetimes
+
+Rules can end an [ephemeral actor](guide.md#ending-on-an-event).
+Given `DEFINE ACTOR batch STATE work EPHEMERAL UNTIL EVENT "empty" BY batch END`,
+the following rule retires the actor whose key matches the depleted bin.
+
+```text
+DEFINE RULE empty_bin ON bin WHEN $self.quantity <= 0
+  DO EMIT "empty" WITH batch = $self.id
+END
+```
+
+Synchronous rules process each wave of events before matching lifetimes
+are removed. The resulting deletions and field changes can fire further
+rules in the same commit. `SIMULATE` includes those effects. A time-based
+sample alone does not run the rule.
+
 ## Asynchronous rules
 
 ```text

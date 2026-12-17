@@ -4,6 +4,8 @@ defmodule EntiaDB.Application do
 
   @impl true
   def start(_type, _args) do
+    :persistent_term.put({EntiaDB, :pid_key}, :crypto.strong_rand_bytes(32))
+
     :ets.new(EntiaDB.Runtime.config_table(), [:named_table, :public, :set, read_concurrency: true])
 
     children = [

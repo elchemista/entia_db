@@ -7,7 +7,7 @@ storage options. The quick start follows a vehicle between delivery hubs.
 Later sections include independent examples. Run commands from the repository root.
 
 [Quick start](#quick-start) · [Actions](#actions-and-transactions) ·
-[Views](#groups-relations-and-views) · [Subscriptions](#subscriptions-and-replay) · [ETS](#stream-a-view-into-ets) ·
+[Worlds](#worlds) · [Views](#groups-relations-and-views) · [Subscriptions](#subscriptions-and-replay) · [ETS](#stream-a-view-into-ets) ·
 [Rules](#rules) · [Concurrency](#concurrency) · [Actors](#mailboxes-and-leases) · [Time](#time-dependent-fields-and-expiration) ·
 [Dictionaries](#service-dictionaries) ·
 [Storage](#persistence-and-memory) · [Backups](#backup-and-restore) ·
@@ -568,6 +568,71 @@ commit, so subscriptions, caches, rules and aggregates follow proximity like
 any other group. Objects without numeric coordinates are in no cell, and the
 membership cannot be changed with `JOIN`/`LEAVE`.
 
+### Worlds
+
+A world names a family of instances. All records of the listed types must
+provide a valid integer or string key in the `BY` field. The same instance
+can contain different types. Use `SPATIAL` when the world also needs cells.
+
+```elixir
+alias EntiaDB.World
+
+{:ok, _, _} = DB.execute(db, """
+DEFINE WORLD universe BY world_id FOR fleet, market
+  SPATIAL USING x, y CELL 32
+END
+DEFINE ACTOR observer MEMBERS GROUP universe END
+""")
+
+fleet = DB.object(:fleet, "ship-a")
+{:ok, _} = DB.write(db, [{:put, fleet, %{world_id: 7, x: 31, y: -1}}])
+{:ok, world} = DB.world(db, :universe, 7)
+{:ok, [^fleet]} = DB.members(db, world)
+{:ok, [^fleet]} = DB.actor_members(db, {:actor, :observer, 7})
+
+cell = World.cell(world, 31, -1)
+{:ok, sub} = DB.subscribe(db, World.of_type(cell, :fleet), fields: [:x, :y])
+{:snapshot, _, [{^fleet, _}]} = next.(sub)
+
+{:ok, _, revision} = DB.execute(db, """
+ATOMIC
+  REQUIRE $fleet IN group universe($instance)
+  SET $fleet.x TO 32
+END
+""", fleet: fleet, instance: 7)
+
+{:delta, ^revision, [{:exit, ^fleet}]} = next.(sub)
+:ok = DB.unsubscribe(sub)
+{:ok, [^fleet]} = DB.members(db, World.cell(world, 32, -1))
+{:ok, cells} = World.cells(world, 32, -1, 16, 9)
+```
+
+`DB.world/3` reads the declaration once. The handle can select an empty
+instance and contains no member list. Use a world or cell with `members`,
+`snapshot`, `subscribe` or `cache`. `World.of_type(selector, type)` restricts
+the result. Membership reads and initial snapshots can seek to the type's
+range in the ordered group index. `World.cells/5` checks the final argument
+as a bound before allocating the candidate cells. It returns
+`{:error, :too_many_cells}` on overflow or `{:error, :no_grid}` for a world
+declared without `SPATIAL`. Use `World.cell/3` only on spatial worlds.
+For precise visibility, apply the geometry and permission rules of the
+application to the candidates.
+
+Membership is direct. A record without numeric coordinates still belongs
+to its world. Changing the key or position, removing coordinates and
+deleting records update the indexes in the same commit. Cells are scoped by
+definition and typed key, so instance `7` is distinct from `"7"`. The public
+group `universe(7)` can be used in EAL. Manual membership changes are
+rejected. World names share a namespace with explicit and spatial groups.
+Redeclaring a world reindexes the affected types, including existing records.
+Reopen handles and subscriptions after changing the grid.
+
+A world describes membership, independently of `OWNS GROUP` or `STATE`.
+Object IDs, actor addresses and write authority retain their existing scope.
+Use distinct object IDs across instances of the same type. Check membership
+and caller permissions on writes. Use separate database namespaces when
+storage isolation is required.
+
 ## Subscriptions and replay
 
 A live subscription captures the initial snapshot and registers for later
@@ -1088,6 +1153,177 @@ under a valid lease fails with `:not_found` and rolls back the accompanying writ
 If the worker dies before committing, its successor can receive the command.
 External effects still need an idempotency key.
 
+### Activating idle actors
+
+Register a short activation callback for a declared actor family. It runs
+on a supervised worker outside the database lock. For example, forward the
+address to the process responsible for starting workers.
+
+```elixir
+manager = self()
+{:ok, _worker} = DB.on_ready(db, :courier, fn address ->
+  send(manager, {:activate, address})
+end)
+
+{:ok, _, _} = DB.send(db, {:actor, :courier, 87}, :arrive, %{}, after: 100)
+receive do
+  {:activate, {:actor, :courier, 87} = target} ->
+    {:ok, lease} = DB.claim(db, target)
+    receive do
+      {:entia_db, %DB.Message{lease: ^lease} = msg} ->
+        {:ok, _} = DB.write(lease, [{:ack, msg}])
+    end
+    :ok = DB.release(lease)
+end
+
+:ok = DB.off_ready(db, :courier)
+```
+
+One registration per family is local to the open database. Register again
+after reopening. Registration examines existing queues once. Subsequent
+changes update an in-memory deadline index for the watched families. The
+shared coordinator timer wakes a family worker only when a mailbox without
+a lease has due mail. Each pass takes at most the runtime batch size, capped
+at 1,024 addresses. Callbacks run sequentially within a family.
+
+The signal is a hint. It may be stale or repeated, including after a worker
+failure. A mailbox that remains unclaimed is signalled again after about one
+second. Start or locate the worker idempotently and let it claim the actor.
+A notification never consumes mail. Only the lease holder receives the
+payload and acknowledges it. Releasing a lease, losing its owner or letting
+it expire makes unacknowledged work eligible again. Stopping observation
+leaves the messages in the database.
+
+### Ephemeral actors
+
+Use `EPHEMERAL` for an instance that ends on a specific event or after
+a fixed duration. Both definitions survive reopening the database.
+
+#### Ending on an event
+
+An event can finish a job, remove a marker from the world and release a
+temporary field on a different record in one transaction.
+
+```elixir
+{:ok, _, _} = DB.execute(db, """
+DEFINE ACTOR job STATE task EPHEMERAL UNTIL EVENT "completed" BY job_id END
+""")
+
+job = {:actor, :job, 42}
+device = DB.object(:device, 9)
+marker = DB.object(:marker, 42)
+{:ok, _} = DB.write(db, [
+  {:put, job, %{status: "active"}},
+  {:put, marker, %{x: 2, y: 1}},
+  {:put, device, %{count: 0}}
+])
+{:ok, _, _} = DB.temporary(db, device, :busy, true, until: {:event, :completed, :job_id, 42})
+{:ok, _, _} = DB.ttl(db, marker, until: {:event, :completed, :job_id})
+
+{:ok, revision} = DB.write(db, [
+  {:patch, device, %{count: 1}},
+  {:emit, :completed, %{job_id: 42}}
+])
+{:ok, %{"count" => 1}} = DB.get(db, device)
+```
+
+`DB.emit(db, :completed, job_id: 42)` and EAL
+`EMIT "completed" WITH job_id = 42` trigger the same cleanup. A rule or
+message handler may emit the event. In a handler, `$actor_key` identifies
+the recipient. Use `DB.emit(lease, ...)` or pass the required leases to
+`DB.write/2` when the affected records have active owners. A failed
+constraint or missing lease rolls back the event and all its effects.
+
+When several completions are already available and should succeed or fail
+together, pass them to one `DB.write/2`. Subscribers see one revision.
+Keep independent requests separate so each can fail on its own. Concurrent
+writers can still share a physical commit.
+
+```elixir
+ops = for key <- [43, 44, 45], do: {:emit, :completed, %{job_id: key}}
+{:ok, revision} = DB.write(db, ops)
+```
+
+`BY job_id` matches the event payload against the actor key. Integers
+and strings are distinct. An unrelated event, missing key or absent target
+has no effect on that lifetime. Use a fresh key for each run if old events
+can be emitted again. The event matches the current instance at that key.
+The family shares one declaration and needs no per-instance timer. An
+instance remains until a matching event or explicit deletion. An optional
+`DB.ttl(db, job, ms)` can add a time limit as well.
+
+#### Ending after a duration
+
+```elixir
+{:ok, _, _} =
+  DB.execute(db, """
+  DEFINE ACTOR signal STATE beacon EPHEMERAL 30 SECONDS END
+  """)
+
+signal = {:actor, :signal, 7}
+{:ok, :ok, _} =
+  DB.on_message(db, {:actor, :signal}, :use,
+    "ATOMIC DECREASE $self.power BY $amount SET $self.seen TO $actor_key RETURN $self.power END")
+
+{:ok, _} = DB.write(db, [
+  {:expect, signal, nil},
+  {:put, signal, %{power: 12}},
+  {:send, signal, :use, %{amount: 3}}
+])
+
+{:ok, lease} = DB.claim(db, signal)
+receive do
+  {:entia_db, %DB.Message{lease: ^lease} = msg} ->
+    {:ok, 9, _} = DB.handle(msg)
+after
+  2_000 -> raise "missing message"
+end
+{:ok, %{"power" => 9, "seen" => 7}} = DB.get(db, signal)
+:ok = DB.release(lease)
+```
+
+An actor with one `STATE` maps `get`, `expect`, `put`, `patch`, `delete`,
+timers and `ack(update: ...)` to that record. Here it is `beacon(7)`.
+Subscriptions to the record use `DB.object(:beacon, 7)`. An actor handler
+uses `$self` for this record and receives the destination key as
+`$actor_key`. The payload cannot override it. The handler and acknowledgment
+commit together. Use explicit object identities for actors with multiple
+state records.
+
+Declare the ephemeral family before creating any instances. It requires
+one durable state type and a durable mailbox. It may read `MEMBERS`.
+`OWNS GROUP` is excluded to avoid implicit deletion of other records.
+The duration is a positive integer in `MILLISECONDS`, `SECONDS` or `MINUTES`.
+Creating the state records the deadline in the same commit. Updates and lease
+renewals preserve it. `DB.ttl(lease, signal, ms)` explicitly sets a new
+positive lifetime. Cancelling it with `nil` fails.
+
+Expiration and explicit deletion remove the state, its memberships, field
+timers, mailbox and schedules targeting the state. They invalidate the
+lease. Claims and sends fail with `:not_found` until the state is created
+again. Deliveries already sent to a PID can still arrive. The expired token
+cannot commit their effects. The application controls the lifetime of that
+PID, which can also serve other actors.
+
+### Local process references
+
+`DB.lease_owner(db, signal)` looks up the current lease holder without
+activating the actor. It returns a PID or `nil`. Use the actor address with
+`DB.send` when work must survive a process restart.
+
+```elixir
+token = DB.encode_pid(self())
+{:ok, pid} = DB.decode_pid(token)
+true = pid == self()
+```
+
+`DB.pid(pid)` wraps the encoded bytes for fields and message payloads.
+`DB.decode_pid/1` checks the application session and local process liveness.
+A database reopen in the same application preserves a live reference.
+A dead process or application restart makes it stale. Decoding can return
+`{:error, :stale_pid}` or `{:error, :invalid_pid}`. A PID may disappear
+immediately after lookup. A PID grants no authority to write.
+
 ### Scheduled actions
 
 The engine can run a registered action at a deadline, with `$self` set to the
@@ -1152,7 +1388,30 @@ keeping intermediate samples in memory.
 
 An explicit change to the field replaces its clock. A declared temporal field
 must use type `:number` and cannot have a unique index. A TTL deletes the
-whole object when it expires. Passing `nil` cancels the deadline.
+whole object when it expires. Passing `nil` cancels the deadline for ordinary objects.
+
+### Temporary fields
+
+Use `DB.temporary/5` to write an optional field and remove just that field
+after a positive duration in milliseconds or on a matching event. For both
+`temporary/5` and `ttl/3`, `until: {:event, name, field}` compares the
+event field to the object's key. A fourth element supplies a different
+key. Each example uses the same durable tank created above.
+
+```elixir
+{:ok, :ok, _} = DB.temporary(db, tank, :reply_to, DB.pid(self()), 10_000)
+{:ok, :ok, _} = DB.temporary(db, tank, :label, "busy", until: {:event, :filled, :tank})
+{:ok, _} = DB.emit(db, :filled, tank: "t1")
+```
+
+The value and deadline share one commit. Repeating the call resets the
+deadline. Changing the value by an ordinary write cancels removal. A field
+has one timer, so setting a linear clock replaces a removal deadline and
+vice versa. Temporary fields cannot be required by a schema, used in a
+unique index, or act as group or world keys. Field expiry survives reopening,
+updates projections and publishes the removed field to subscribers.
+`temporal`, `temporary` and `ttl` accept a database or the required leases.
+Already authorized clocks and deadlines advance while the state is leased.
 
 The timer process for an instance exists only while it has work: pending
 deadlines, observed temporal fields, queued rules, buffered writes, or active leases. When
@@ -1331,6 +1590,44 @@ Historical baseline from `14e5800` before the overlay, measured with
 Point reads during 16 durable writers went from 56 per second with a 3 s
 maximum (they waited for the fsync) to about 1,040,000 per second, p99 1 µs,
 maximum 0.9 ms in that run.
+
+### Actor and mailbox costs
+
+`MIX_ENV=test mix run bench/actors.exs` uses a memory fork with four
+runtime workers. It moves the same 500 ships twice per cycle, first with
+one declared actor type and then with 128 additional unused types. The
+mail test acquires the leases before timing the sends and acknowledgments.
+One consumer receives all the messages. Each set of acknowledgments is
+one atomic write.
+
+These local timings compare `25372b9` with the indexed ownership and
+lease lookup implementation. Each column gives the median of three runs
+on the same four CPU cores of a Core Ultra 5 125H. To repeat the comparison,
+run the same benchmark file from each checkout using its own release NIF.
+
+| Operation | `25372b9` | Indexed implementation |
+| --- | ---: | ---: |
+| Get one ship by object ID | 0.55 µs | 0.47 µs |
+| Get the same ship by actor address | unavailable | 0.59 µs |
+| Read 64 IDs in a spatial group | 8.50 µs | 8.24 µs |
+| Move 500 ships with 1 declared actor type | 2.42 ms | 1.64 ms |
+| Move 500 ships with 129 declared actor types | 3.10 ms | 1.74 ms |
+| Patch a ship and receive the live delta | 13.20 µs | 11.31 µs |
+| Acknowledge 500 messages | 2.51 ms | 1.74 ms |
+| Acknowledge 5,000 messages | 66.02 ms | 21.79 ms |
+
+Small differences can fall within run-to-run variation. For example, the
+three cell-read measurements in the indexed build ranged from 7.90 to
+12.02 µs. A live game also pays for network traffic, actor activation,
+application logic and any durable writes.
+
+Use `bench/lifetime.exs` to include disk latency. In the 5,000-actor case
+on local NVMe, the first 100 event-driven removals used 100 durable
+commits. They took 208 ms in total, including 200 ms inside storage.
+The remaining 4,900 removals used 49 commits and took 173 ms in total.
+Median time to the subscriber delta was 1.98 ms for one removal and
+2.92 ms for a whole batch of 100. All 100 changes in a batch share a
+revision and rollback together.
 
 ## Persistence and memory
 
@@ -1583,9 +1880,19 @@ after that measurement. `p50_commit_us`, `p95_commit_us` and `p99_commit_us`
 are approximate upper bounds from power-of-two histogram buckets, capped at
 `max_commit_us`.
 
+Measure two snapshots of `DB.metrics/1` around a workload. The increase
+in `storage_us` measures time inside storage commits, including group
+commits, background flushes and reservation writes. It includes backend
+encoding, page updates and synchronization. `physical_writes` counts
+successful backend commits. A fork uses a memory backend. `persistence_us`
+covers the logical persistence step, including staging a batch, and can
+exclude the actual write outside the lock. The counters overlap. Under
+concurrency multiple logical commits can share one physical write.
+
 | Metrics | Meaning |
 | --- | --- |
-| `physical_writes`, `batches`, `batched_commits`, `max_batch`, `max_batch_bytes` | Physical commit writes, batch count, logical commits in batches, largest batch count and estimated bytes |
+| `physical_writes`, `storage_us` | Successful backend commits and cumulative time in backend commit calls |
+| `batches`, `batched_commits`, `max_batch`, `max_batch_bytes` | Batch count, logical commits in batches, largest batch count and estimated bytes |
 | `related_objects`, `related_dependencies` | Current number of followed objects and distinct links from those objects to view rows |
 | `related_candidates`, `related_rows` | Cumulative relational views and rows evaluated for live updates, counted once per revision before listener delivery |
 | `commit_queue`, `commit_queue_bytes`, `commit_queue_peak_bytes`, `commit_overloaded` | Waiting requests, current and peak estimated bytes, admission rejections |
@@ -1706,6 +2013,9 @@ Run these commands from the repository root.
 | --- | --- |
 | `mix test` | Run the Elixir API and Rustler integration tests. |
 | `MIX_ENV=test mix run bench/reads.exs` | Compare point reads, batches, JSON, ETF and ETS loading with in-memory synthetic data. |
+| `MIX_ENV=test mix run bench/actors.exs` | Compare state reads, spatial queries, 500 moves with 1 or 129 declared actor types, live patches and 500 or 5,000 mailboxes on a memory fork. |
+| `MIX_ENV=test mix run bench/lifetime.exs` | Measure durable event-to-delta latency and storage time for individual deletions and batches of 100, then check timed expiry with delayed mail. |
+| `MIX_ENV=test mix run bench/world.exs` | Validate 50,000 objects across ten overlapping worlds, measure cell reads and durable moves, and deliver 500 unclaimed actor messages to one consumer. |
 | `MIX_ENV=test mix run bench/overlay.exs` | Compare one-request and adaptive batches on a shared counter with rules, groups, history, delivery and mail. |
 | `MIX_ENV=test mix run bench/related.exs` | Check routing and measure in-memory writes with 1, 1,000 and 100,000 distinct relational subscriptions. |
 | `MIX_ENV=test mix run bench/commit.exs` | Measure concurrent durable and buffered writes, contention, reads during fsync and delivery (files under `tmp/`, not tmpfs). |

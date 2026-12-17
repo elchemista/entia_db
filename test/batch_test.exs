@@ -91,6 +91,31 @@ defmodule EntiaDB.BatchTest do
     assert {:error, %Error{}} = EntiaDB.find_many(db, :order, [:customer, :status], [["a"]])
   end
 
+  test "patches change only the affected memberships and composite keys", %{db: db} do
+    {:ok, _, _} = EntiaDB.execute(db, "DEFINE SPATIAL GROUP nearby FOR order USING x, y CELL 10")
+    fields = [:customer, :status]
+    {:ok, _, _} = EntiaDB.index(db, :order, fields, unique: true)
+    obj = order("one")
+    {:ok, _} = EntiaDB.write(db, [{:put, obj, %{customer: 1, status: "new", x: 1, y: 1}}])
+
+    {:ok, rev} = EntiaDB.write(db, [{:patch, obj, %{note: "ok"}}])
+
+    assert {:ok, [{"one", ^rev, %{"note" => "ok"}}], ^rev} =
+             EntiaDB.find(db, :order, fields, [1, "new"])
+
+    assert {:ok, [^obj]} = EntiaDB.members(db, {:nearby, "0:0"})
+
+    {:ok, rev} = EntiaDB.write(db, [{:patch, obj, %{status: "paid", y: -1}}])
+    assert {:ok, [], ^rev} = EntiaDB.find(db, :order, fields, [1, "new"])
+    assert {:ok, [{"one", ^rev, _}], ^rev} = EntiaDB.find(db, :order, fields, [1, "paid"])
+    assert {:ok, []} = EntiaDB.members(db, {:nearby, "0:0"})
+    assert {:ok, [^obj]} = EntiaDB.members(db, {:nearby, "0:-1"})
+
+    {:ok, _} = EntiaDB.write(db, [{:delete, obj}])
+    assert {:ok, [], _} = EntiaDB.find(db, :order, fields, [1, "paid"])
+    assert {:ok, []} = EntiaDB.members(db, {:nearby, "0:-1"})
+  end
+
   test "invalid operations are rejected", %{db: db} do
     assert {:error, %Error{code: :invalid_param}} = EntiaDB.write(db, [{:upsert, order("a")}])
 

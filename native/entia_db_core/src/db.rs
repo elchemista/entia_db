@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 
-use crate::ast::{Action, Mode};
+use crate::ast::{Action, Lifetime, Mode};
 use crate::decode;
 use crate::error::{Error, Phase, Result};
 use crate::exec::{Param, Params, PendingOutput, Tx};
@@ -51,6 +51,7 @@ use persistence::CommitKind;
 mod rules;
 pub use rules::{MAX_CASCADE, MAX_FIRINGS, MAX_RULE_STATEMENTS};
 pub(crate) mod views;
+pub(crate) mod world;
 use catalog::{Definition, Edits, Slot};
 pub use command::Reply;
 
@@ -203,8 +204,32 @@ impl Grants {
         self.0.iter().find(|(g, _)| g == id).map(|(_, t)| t.as_str())
     }
 
+    /// Nei lotti con molti lease evita di scandire tutte le credenziali
+    /// per ogni ack e per ogni record modificato. Il caso singolo non alloca.
+    fn tokens(&self, requests: usize) -> Tokens<'_> {
+        if self.0.len() > 16 && requests > 1 {
+            Tokens::Indexed(self.0.iter().map(|(id, token)| (id, token.as_str())).collect())
+        } else {
+            Tokens::Direct(self)
+        }
+    }
+
     fn authorize(&self, actors: &actors::Actors) -> Result<()> {
         self.0.iter().try_for_each(|(id, token)| actors.authorize(id, token))
+    }
+}
+
+enum Tokens<'a> {
+    Direct(&'a Grants),
+    Indexed(HashMap<&'a Identity, &'a str>),
+}
+
+impl Tokens<'_> {
+    fn token(&self, id: &Identity) -> Option<&str> {
+        match self {
+            Self::Direct(grants) => grants.token(id),
+            Self::Indexed(index) => index.get(id).copied(),
+        }
     }
 }
 
@@ -224,6 +249,8 @@ pub enum WriteOp {
     /// Accoda un messaggio per un oggetto o un'istanza di attore, consegnato
     /// dopo `delay` ms. Va su disco con il resto del commit.
     Send(Identity, String, crate::value::Fields, i64),
+    /// Emette un evento EAL nella transazione corrente.
+    Emit(String, crate::value::Fields),
     /// Conferma il messaggio `seq` della mailbox: lo rimuove nello stesso commit
     /// delle altre operazioni. Richiede il lease del destinatario. Un messaggio
     /// già confermato non esiste più (`not_found`): l'effetto non si ripete.
@@ -323,6 +350,7 @@ pub struct Database {
     ready_jobs: BTreeSet<(i64, (u64, u32))>,
     /// Azioni pianificate per chiave e coda (scadenza, -priorità, chiave).
     schedules: BTreeMap<String, Box<catalog::Scheduled>>,
+    ephemeral_schedules: HashMap<Identity, BTreeSet<String>>,
     ready_schedules: BTreeSet<(i64, i64, String)>,
     /// Group commit: revisioni preparate ma non ancora pubblicate, in ordine.
     staged: Vec<persistence::Staged>,
@@ -390,6 +418,7 @@ impl Database {
             jobs: BTreeMap::new(),
             ready_jobs: BTreeSet::new(),
             schedules: BTreeMap::new(),
+            ephemeral_schedules: HashMap::new(),
             ready_schedules: BTreeSet::new(),
             staged: Vec::new(),
             overlay: BatchOverlay::default(),
@@ -401,7 +430,7 @@ impl Database {
             for g in &record.groups {
                 db.groups.entry(g.clone()).or_default().insert(identity.clone());
             }
-            db.views.index(&identity, &record, true);
+            db.views.index(&identity, None, Some(&record));
             db.objects.insert(identity, record);
         }
         let mut definitions = db.storage.catalog()?;
@@ -433,7 +462,7 @@ impl Database {
             }
         }
         db.views.hierarchy = hierarchy::Hierarchy::build(&db.views.keyed, &db.views.within)?;
-        db.views.check_single_owner()?;
+        db.views.compile_owners()?;
         // Le epoche riservate prima dell'arresto possono essere state usate:
         // i nuovi lease partono dopo il blocco intero.
         db.actors.epoch = db.actors.epoch_reserved;
@@ -510,10 +539,7 @@ impl Database {
 
     /// Membri di un gruppo, in ordine di identità.
     pub fn members(&self, group: &Group) -> Vec<Identity> {
-        self.groups
-            .get(group)
-            .map(|s| s.iter().cloned().collect())
-            .unwrap_or_default()
+        Self::collect_ids(self.groups.get(group), None)
     }
 
     pub fn subscription_count(&self) -> usize {
@@ -635,7 +661,7 @@ impl Database {
             cancels,
             writes,
             jobs,
-            deleted,
+            mut deleted,
             mail,
             events,
             output,
@@ -683,7 +709,7 @@ impl Database {
                 reads: reads.clone(),
                 groups: group_reads.clone(),
             };
-            self.build_edits(&changes, &deleted, mail, &mut edits, grants)?;
+            self.build_edits(&changes, &mut deleted, mail, &mut edits, grants)?;
             self.schedule_jobs(jobs, &mut edits)?;
             self.validate_persistence(&changes, &edits)?;
             self.views.check(&changes)?;
@@ -778,9 +804,13 @@ impl Database {
     fn prepare_write(&mut self, ops: &[WriteOp], _relaxed: bool, grants: &Grants) -> Result<(Proposal, Edits)> {
         self.authorize(grants)?;
         let mut edits = Edits::new();
+        let mut tokens = None;
         for op in ops {
             match op {
-                WriteOp::Ack(id, seq) => self.ack_edits(id, *seq, grants, &mut edits)?,
+                WriteOp::Ack(id, seq) => {
+                    let tokens = tokens.get_or_insert_with(|| grants.tokens(ops.len()));
+                    self.ack_edits(id, *seq, tokens, &mut edits)?;
+                }
                 WriteOp::Schedule(decl, params) => {
                     let (slot, def) = self.schedule_edit((**decl).clone(), params.clone())?;
                     edits.insert(slot, Some(def));
@@ -789,7 +819,6 @@ impl Database {
                 WriteOp::CancelSchedule(key) => {
                     edits.insert(Slot::Scheduled(key.clone()), None);
                 }
-                WriteOp::Send(id, ..) => self.check_recipient(id)?,
                 _ => {}
             }
         }
@@ -884,7 +913,7 @@ impl Database {
                 for ch in &staged.entry.changes[..staged.object_count] {
                     set.insert(ch.identity.clone());
                     for r in ch.before.iter().chain(ch.after.iter()) {
-                        set.extend(self.views.owners(&ch.identity, r).unwrap_or_default());
+                        set.extend(self.views.owner(&ch.identity, r).unwrap_or_default());
                     }
                 }
                 for slot in staged.edits.keys() {
@@ -940,7 +969,7 @@ impl Database {
             cancels,
             mut changes,
             jobs,
-            deleted,
+            mut deleted,
             mail,
             events,
             output,
@@ -966,7 +995,6 @@ impl Database {
             }
         }
         self.schedule_jobs(jobs, &mut edits)?;
-        let has_mail = !mail.is_empty();
         if !changes.is_empty() {
             let rev = self
                 .base_revision()
@@ -974,7 +1002,7 @@ impl Database {
                 .ok_or_else(|| fail("overflow", "revision exhausted"))?;
             self.assign_groups(&mut changes, rev)?;
         }
-        self.build_edits(&changes, &deleted, mail, &mut edits, grants)?;
+        self.build_edits(&changes, &mut deleted, mail, &mut edits, grants)?;
         let committed = !edits.is_empty() || !changes.is_empty() || !events.is_empty();
         let new_rev = self
             .base_revision()
@@ -990,7 +1018,6 @@ impl Database {
             });
         }
         let result = self.commit_assigned(changes, events, edits, output, CommitKind::transaction(relaxed))?;
-        self.persistence.wake |= has_mail;
         match self.staged.last_mut() {
             // Nel lotto il lease cade solo quando la cancellazione è visibile.
             Some(staged) if self.persistence.grouping() => staged.released.extend(deleted),
@@ -1003,40 +1030,96 @@ impl Database {
         Ok(result)
     }
 
+    /// Ritira lo stato e la mailbox insieme. Rispettare sia le sostituzioni
+    /// di schedule per chiave che le revisioni precedenti del lotto.
+    fn cleanup_deleted(&self, deleted: &BTreeSet<Identity>, edits: &mut Edits) {
+        if deleted.is_empty() {
+            return;
+        }
+        edits.retain(
+            |slot, value| !matches!(slot, Slot::Message(owner, _) if value.is_some() && deleted.contains(owner)),
+        );
+        let overlay = self.overlay();
+        for id in deleted {
+            self.actors.cleanup(id, edits);
+            if let Some(keys) = self.ephemeral_schedules.get(id) {
+                for key in keys {
+                    let slot = Slot::Scheduled(key.clone());
+                    if !overlay.is_some_and(|o| o.catalog.contains_key(&slot)) {
+                        edits.entry(slot).or_insert(None);
+                    }
+                }
+            }
+        }
+        if let Some(overlay) = overlay {
+            for (slot, def) in &overlay.catalog {
+                let remove = match (slot, def) {
+                    (Slot::Message(id, _) | Slot::Temporal(id, _) | Slot::Expires(id), _) => deleted.contains(id),
+                    (_, Some(Definition::Scheduled(s))) => {
+                        deleted.contains(&s.target) && self.ephemeral(&s.target).is_some()
+                    }
+                    _ => false,
+                };
+                if remove {
+                    edits.entry(slot.clone()).or_insert(None);
+                }
+            }
+        }
+    }
+
     /// Lease, timer, messaggi da rimuovere o accodare per le modifiche.
     fn build_edits(
         &self,
         changes: &[Change],
-        deleted: &BTreeSet<Identity>,
+        deleted: &mut BTreeSet<Identity>,
         mail: Vec<(Identity, String, crate::value::Fields, i64)>,
         edits: &mut Edits,
         grants: &Grants,
     ) -> Result<()> {
+        let now = actors::now();
+        let check_instances = !mail.is_empty() || edits.keys().any(|slot| matches!(slot, Slot::Scheduled(_)));
+        let mut instances = BTreeMap::new();
+        let tokens = grants.tokens(changes.len());
         for ch in changes {
-            self.guard_change(ch, grants)?;
-            if deleted.contains(&ch.identity) {
-                edits.retain(|slot, def| !matches!(slot, Slot::Message(id, _) if def.is_some() && id == &ch.identity));
-                self.actors.cleanup(&ch.identity, edits);
-                if let Some(overlay) = self.overlay() {
-                    for slot in overlay.catalog.keys() {
-                        if matches!(slot, Slot::Message(id, _) if *id == ch.identity) {
-                            edits.insert(slot.clone(), None);
-                        }
-                    }
-                }
-            } else {
+            self.guard_change(ch, &tokens)?;
+            let id = &ch.identity;
+            let removed = deleted.contains(id);
+            if !removed {
                 self.actors.overrides(ch, edits);
             }
+            if removed || ch.before.is_none() {
+                if let Some((actor, lifetime)) = self.ephemeral(id) {
+                    if removed {
+                        deleted.insert(actor);
+                    }
+                    match lifetime {
+                        Lifetime::Until { .. } if check_instances => {
+                            instances.insert(id.clone(), ch.after.is_some());
+                        }
+                        Lifetime::After(ms) if ch.after.is_some() => {
+                            let at = now.checked_add(*ms).ok_or_else(|| fail("overflow", "actor lifetime"))?;
+                            edits.insert(Slot::Expires(id.clone()), Some(Definition::Expires(at)));
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
-        let now = actors::now();
+        self.cleanup_deleted(deleted, edits);
         let mut seq = self.message_sequence();
         for (slot, value) in edits.iter() {
-            if let (Slot::Message(_, n), Some(_)) = (slot, value) {
-                seq = seq.max(*n);
+            match (slot, value) {
+                (Slot::Message(_, n), Some(_)) => seq = seq.max(*n),
+                (_, Some(Definition::Scheduled(s))) => {
+                    if let Some((actor, _)) = self.ephemeral(&s.target) {
+                        self.check_recipient(&actor, edits, &instances)?;
+                    }
+                }
+                _ => {}
             }
         }
         for (id, ..) in &mail {
-            self.check_recipient(id)?;
+            self.check_recipient(id, edits, &instances)?;
         }
         for (id, name, payload, delay) in mail {
             seq = seq
@@ -1093,6 +1176,11 @@ impl Database {
             | Slot::Aggregate(..)
             | Slot::Keyed(..)
             | Slot::Spatial(..) => self.install_view(slot, definition),
+            Slot::World(_) => {
+                if let Definition::World(world) = definition {
+                    self.views.worlds.install(world);
+                }
+            }
             Slot::HistoryMode | Slot::History(_) => {}
             Slot::ViewSince(g) => {
                 if let Definition::Version(v) = definition {
@@ -1141,23 +1229,55 @@ impl Database {
                 }
             }
             Slot::Actor(name) => {
-                if let Definition::Actor {
-                    family,
-                    state,
-                    members,
-                    mailbox,
-                } = definition
-                {
-                    self.views.actors.insert(
-                        name,
+                let def = match definition {
+                    Definition::Actor {
+                        family,
+                        state,
+                        members,
+                        mailbox,
+                    } => views::ActorDef {
+                        family,
+                        state,
+                        members,
+                        mailbox,
+                        lifetime: None,
+                    },
+                    Definition::Ephemeral {
+                        state,
+                        members,
+                        lifetime_ms,
+                    } => views::ActorDef {
+                        family: None,
+                        state: vec![state],
+                        members,
+                        mailbox: catalog::Policy::Durable,
+                        lifetime: Some(Lifetime::After(lifetime_ms)),
+                    },
+                    Definition::EventActor {
+                        state,
+                        members,
+                        event,
+                        by,
+                    } => {
+                        self.actors
+                            .event_families
+                            .entry(event.clone())
+                            .or_default()
+                            .push((by.clone(), state.clone()));
                         views::ActorDef {
-                            family,
-                            state,
+                            family: None,
+                            state: vec![state],
                             members,
-                            mailbox,
-                        },
-                    );
+                            mailbox: catalog::Policy::Durable,
+                            lifetime: Some(Lifetime::Until { event, by }),
+                        }
+                    }
+                    _ => unreachable!("validated actor definition"),
+                };
+                if def.lifetime.is_some() {
+                    self.actors.ephemeral_by_type.insert(def.state[0].clone(), name.clone());
                 }
+                self.views.actors.insert(name, def);
             }
             Slot::LeaseEpoch => {
                 if let Definition::Version(v) = definition {
@@ -1186,17 +1306,6 @@ impl Database {
             .checked_add(1)
             .ok_or_else(|| fail("overflow", "revision exhausted"))?;
         self.assign_groups(&mut changes, new_rev)?;
-        // Migrazioni e impostazione di un campo temporale sono scritture
-        // esplicite. Un tick o TTL già autorizzato deve poter avanzare anche
-        // se nel frattempo è stata acquisita una lease.
-        if edits
-            .iter()
-            .any(|(slot, entry)| entry.is_some() && matches!(slot, Slot::Schema(_) | Slot::Temporal(..)))
-        {
-            for change in &changes {
-                self.guard_change(change, &Grants::default())?;
-            }
-        }
         self.commit_assigned(changes, events, edits, output, kind)
     }
 
@@ -1296,6 +1405,9 @@ impl Database {
         }
         self.revision = new_rev;
         for (slot, value) in edits {
+            if matches!(slot, Slot::Expires(_)) && value.is_some() {
+                self.persistence.wake = true;
+            }
             if let Slot::Job(rev, i) = slot {
                 if let Some(old) = self.jobs.remove(&(rev, i)) {
                     self.ready_jobs.remove(&(old.due, (rev, i)));
@@ -1306,6 +1418,11 @@ impl Database {
             }
             if value.is_none() || !matches!(slot, Slot::Message(..)) {
                 self.actors.remove(&slot);
+            }
+            // Un solo segnale dopo il commit. Un ack può scoprire un
+            // messaggio successivo, anche se la consegna è differita.
+            if let Slot::Message(id, _) = &slot {
+                self.persistence.wake |= value.is_some() || self.actors.queues.contains_key(id);
             }
             if let (Slot::Within(name), None) = (&slot, &value) {
                 self.views.within.remove(name);
@@ -1318,9 +1435,12 @@ impl Database {
             }
         }
         for ch in &entry.changes[..object_count] {
+            self.views.index(&ch.identity, ch.before.as_ref(), ch.after.as_ref());
             if let Some(before) = &ch.before {
-                self.views.index(&ch.identity, before, false);
                 for g in &before.groups {
+                    if ch.after.as_ref().is_some_and(|r| r.groups.contains(g)) {
+                        continue;
+                    }
                     if let Some(set) = self.groups.get_mut(g) {
                         set.remove(&ch.identity);
                         if set.is_empty() {
@@ -1331,8 +1451,10 @@ impl Database {
             }
             match &ch.after {
                 Some(after) => {
-                    self.views.index(&ch.identity, after, true);
                     for g in &after.groups {
+                        if ch.before.as_ref().is_some_and(|r| r.groups.contains(g)) {
+                            continue;
+                        }
                         self.groups.entry(g.clone()).or_default().insert(ch.identity.clone());
                     }
                     self.objects.insert(ch.identity.clone(), after.clone());
@@ -1542,7 +1664,24 @@ impl Database {
                 }
             }
         }
-        self.candidate_set(spec).into_iter().flatten().cloned().collect()
+        let ty = match spec.selector.base() {
+            Selector::Group { ty, .. } => ty.as_deref(),
+            _ => None,
+        };
+        Self::collect_ids(self.candidate_set(spec), ty)
+    }
+
+    /// Le identità sono già ordinate per (tipo, chiave) nella cella o nel
+    /// mondo. Una lettura tipizzata visita solo il tratto di quel tipo.
+    fn collect_ids(ids: Option<&BTreeSet<Identity>>, ty: Option<&str>) -> Vec<Identity> {
+        let Some(ids) = ids else { return Vec::new() };
+        match ty {
+            Some(ty) => {
+                let first = Identity::new(crate::compact::Name::temporary(ty), crate::Key::Int(i64::MIN));
+                ids.range(first..).take_while(|id| id.ty == ty).cloned().collect()
+            }
+            None => ids.iter().cloned().collect(),
+        }
     }
 
     // Insieme ordinato, condiviso con il cursore ETS senza copiare tutte le chiavi.

@@ -90,8 +90,6 @@ pub(super) struct Persistence {
     gate: Arc<Gate>,
     /// Group commit in corso: le scritture immediate si accumulano qui.
     group: Option<GroupWrite>,
-    /// Transazioni fisiche scritte su disco (fsync), anche fuori dal lock.
-    pub writes: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Una revisione preparata in attesa di pubblicazione.
@@ -149,7 +147,6 @@ pub struct GroupFlush {
     changes: Vec<Change>,
     edits: Edits,
     gate: Arc<Gate>,
-    writes: Arc<std::sync::atomic::AtomicU64>,
     done: bool,
     confirmed: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -158,13 +155,13 @@ impl GroupFlush {
     /// Scrive il lotto. L'esito va riportato con `Database::end_group`.
     pub fn write(mut self) -> Result<()> {
         let storage = self.storage.as_mut().expect("detached storage");
-        let result = storage.commit_reserved(self.revision, self.reserved, &self.changes, &self.edits);
-        self.gate.observe(&result);
+        let result = self
+            .gate
+            .write(|| storage.commit_reserved(self.revision, self.reserved, &self.changes, &self.edits));
         self.done = true;
         match result {
             Ok(()) => {
                 self.confirmed.store(true, std::sync::atomic::Ordering::Release);
-                self.writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.gate.finish(Some(self.reserved), None);
                 Ok(())
             }
@@ -203,6 +200,14 @@ impl Persistence {
     pub(super) fn mark_written(&mut self, revision: u64) {
         self.written = revision;
     }
+    pub(super) fn writes(&self) -> u64 {
+        self.gate.writes.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn storage_us(&self) -> u64 {
+        self.gate.storage_ns.load(Ordering::Relaxed) / 1000
+    }
+
     pub fn pending_count(&self) -> usize {
         self.pending.len()
     }
@@ -242,15 +247,25 @@ struct GateState {
 #[derive(Default)]
 pub struct Gate {
     uncertain: std::sync::atomic::AtomicBool,
+    writes: AtomicU64,
+    storage_ns: AtomicU64,
     state: std::sync::Mutex<GateState>,
     idle: std::sync::Condvar,
 }
 
 impl Gate {
-    fn observe(&self, result: &Result<()>) {
-        if result.as_ref().is_err_and(|e| e.code == "storage_uncertain") {
-            self.uncertain.store(true, std::sync::atomic::Ordering::Release);
+    /// Conta una volta ogni scrittura, inclusi i lotti e i flush fuori dal lock.
+    fn write(&self, commit: impl FnOnce() -> Result<()>) -> Result<()> {
+        let start = Instant::now();
+        let result = commit();
+        self.storage_ns
+            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if result.is_ok() {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+        } else if result.as_ref().is_err_and(|e| e.code == "storage_uncertain") {
+            self.uncertain.store(true, Ordering::Release);
         }
+        result
     }
     fn check(&self) -> Result<()> {
         if self.uncertain.load(std::sync::atomic::Ordering::Acquire) {
@@ -323,10 +338,10 @@ impl PendingFlush {
     /// Scrive su disco, in una transazione e un fsync. In caso di errore le
     /// scritture tornano in coda per il flush successivo.
     pub fn write(mut self) -> Result<()> {
-        let result = self
-            .storage
-            .commit_reserved(self.revision, self.reserved, &self.changes, &self.edits);
-        self.gate.observe(&result);
+        let result = self.gate.write(|| {
+            self.storage
+                .commit_reserved(self.revision, self.reserved, &self.changes, &self.edits)
+        });
         self.done = true;
         match result {
             Ok(()) => {
@@ -394,7 +409,7 @@ impl Database {
                     || (self.actors.expires.contains_key(id) && remains(Slot::Expires(id.clone())))
             }
         };
-        if has_state {
+        if has_state || self.actors.ephemeral_by_type.contains_key(id.ty.as_str()) {
             return Err(fail(
                 "mixed_persistence",
                 format!("{id} has persistent mail or timers and requires DURABLE"),
@@ -404,15 +419,22 @@ impl Database {
     }
 
     pub(super) fn validate_persistence(&self, changes: &[Change], edits: &Edits) -> Result<()> {
-        if !self.persistence.policies.groups.is_empty() {
+        if !self.persistence.policies.groups.is_empty() || !self.actors.event_families.is_empty() {
             for ch in changes {
-                if let (Some(before), Some(after)) = (&ch.before, &ch.after) {
-                    if before.groups != after.groups {
+                if let Some(after) = &ch.after {
+                    let check = match &ch.before {
+                        Some(before) => before.groups != after.groups && !self.persistence.policies.groups.is_empty(),
+                        None => self.actors.ephemeral_by_type.contains_key(ch.identity.ty.as_str()),
+                    };
+                    if check {
                         self.check_downgrade(&ch.identity, self.persistence.policies.effective(&ch.identity, after))?;
                     }
                 }
             }
         }
+        // Un lotto di attori effimeri introduce una scadenza per ogni riga.
+        // Evita una ricerca lineare per ciascuna scadenza.
+        let mut rows = None;
         for (slot, value) in edits {
             if value.is_none() {
                 continue;
@@ -424,10 +446,14 @@ impl Database {
                 }
             }
             if let Slot::Temporal(id, _) | Slot::Expires(id) | Slot::Message(id, _) = slot {
-                let row = changes
-                    .iter()
-                    .find(|c| &c.identity == id)
-                    .map_or_else(|| self.working_object(id), |c| c.after.as_ref());
+                let changed = if changes.len() > 16 && edits.len() > 1 {
+                    rows.get_or_insert_with(|| changes.iter().map(|ch| (&ch.identity, ch)).collect::<HashMap<_, _>>())
+                        .get(id)
+                        .copied()
+                } else {
+                    changes.iter().find(|c| &c.identity == id)
+                };
+                let row = changed.map_or_else(|| self.working_object(id), |c| c.after.as_ref());
                 if !row.is_some_and(|r| self.persistence.policies.effective(id, r) == Policy::Durable) {
                     return Err(fail(
                         "mixed_persistence",
@@ -652,18 +678,13 @@ impl Database {
             }
             return Ok(());
         }
-        let result = if reserved < self.reserved {
-            self.storage.commit_reserved(revision, reserved, changes, edits)
-        } else {
-            self.storage.commit_all(revision, changes, edits)
-        };
-        self.persistence.gate.observe(&result);
-        if result.is_ok() {
-            self.persistence
-                .writes
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        result
+        self.persistence.gate.write(|| {
+            if reserved < self.reserved {
+                self.storage.commit_reserved(revision, reserved, changes, edits)
+            } else {
+                self.storage.commit_all(revision, changes, edits)
+            }
+        })
     }
 
     /// Un esito incerto del commit fisico richiede il ripristino da disco.
@@ -720,13 +741,10 @@ impl Database {
         self.check_storage()?;
         let detached = self.storage.detach();
         if detached.is_none() || !self.persistence.gate.begin() {
-            let result = self.storage.commit_reserved(revision, reserved, &changes, &edits);
-            self.persistence.gate.observe(&result);
-            result?;
-            confirmed.store(true, std::sync::atomic::Ordering::Release);
             self.persistence
-                .writes
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                .gate
+                .write(|| self.storage.commit_reserved(revision, reserved, &changes, &edits))?;
+            confirmed.store(true, std::sync::atomic::Ordering::Release);
             return Ok(None);
         }
         Ok(Some(GroupFlush {
@@ -737,7 +755,6 @@ impl Database {
             changes,
             edits,
             gate: Arc::clone(&self.persistence.gate),
-            writes: Arc::clone(&self.persistence.writes),
             done: false,
         }))
     }
@@ -853,11 +870,10 @@ impl Database {
             return Ok(());
         }
         let batch = self.pending_changes();
-        let result = self
-            .storage
-            .commit_reserved(self.revision, reserved, &batch, &self.persistence.buffered_history);
-        self.persistence.gate.observe(&result);
-        result?;
+        self.persistence.gate.write(|| {
+            self.storage
+                .commit_reserved(self.revision, reserved, &batch, &self.persistence.buffered_history)
+        })?;
         self.persistence.buffered_history.clear();
         self.persistence.pending.clear();
         self.persistence.due = None;
@@ -937,11 +953,10 @@ impl Database {
         self.settle();
         let edits = Edits::from([(Slot::LeaseEpoch, Some(Definition::Version(limit)))]);
         self.check_storage()?;
-        let result = self
-            .storage
-            .commit_reserved(self.persistence.written, self.reserved, &[], &edits);
-        self.persistence.gate.observe(&result);
-        result?;
+        self.persistence.gate.write(|| {
+            self.storage
+                .commit_reserved(self.persistence.written, self.reserved, &[], &edits)
+        })?;
         self.actors.epoch_reserved = limit;
         Ok(())
     }
@@ -1104,11 +1119,10 @@ impl Database {
                 if self.persistence.grouping() {
                     self.write_at(self.persistence.written, ceiling, &[], &Edits::new())?;
                 } else {
-                    let result = self
-                        .storage
-                        .commit_reserved(self.persistence.written, ceiling, &[], &Edits::new());
-                    self.persistence.gate.observe(&result);
-                    result?;
+                    self.persistence.gate.write(|| {
+                        self.storage
+                            .commit_reserved(self.persistence.written, ceiling, &[], &Edits::new())
+                    })?;
                 }
                 self.reserved = ceiling;
             }
