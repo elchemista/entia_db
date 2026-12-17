@@ -42,7 +42,8 @@ defmodule CommitBench do
         String.pad_leading("p50 µs", 10) <>
         String.pad_leading("p95 µs", 10) <>
         String.pad_leading("p99 µs", 10) <>
-        String.pad_leading("fsync/op", 10) <> String.pad_leading("max batch", 11)
+        String.pad_leading("writes/op", 10) <>
+        String.pad_leading("store µs/tx", 13) <> String.pad_leading("max batch", 11)
     )
   end
 
@@ -190,9 +191,16 @@ defmodule CommitBench do
     sorted = Enum.sort(latencies)
     {:ok, m} = DB.metrics(db)
 
-    fsync =
+    writes =
       case m do
         %{physical_writes: p, commits: c} when c > 0 -> Float.round(p / c, 3) |> to_string()
+        _ -> "-"
+      end
+
+    # Una transazione di storage può servire più commit o un flush.
+    storage =
+      case m do
+        %{storage_us: us, physical_writes: n} when n > 0 -> Integer.to_string(round(us / n))
         _ -> "-"
       end
 
@@ -202,7 +210,9 @@ defmodule CommitBench do
         String.pad_leading("#{pct(sorted, 50)}", 10) <>
         String.pad_leading("#{pct(sorted, 95)}", 10) <>
         String.pad_leading("#{pct(sorted, 99)}", 10) <>
-        String.pad_leading(fsync, 10) <> String.pad_leading("#{Map.get(m, :max_batch, "-")}", 11)
+        String.pad_leading(writes, 10) <>
+        String.pad_leading(storage, 13) <>
+        String.pad_leading("#{Map.get(m, :max_batch, "-")}", 11)
     )
   end
 

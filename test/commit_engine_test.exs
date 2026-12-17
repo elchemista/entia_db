@@ -54,6 +54,7 @@ defmodule EntiaDB.CommitEngineTest do
     assert m.batched_commits == total
     assert m.max_batch > 1
     assert m.physical_writes < total
+    assert m.storage_us > 0
     assert m.commit_queue == 0
   end
 
@@ -359,10 +360,24 @@ defmodule EntiaDB.CommitEngineTest do
       assert revs == Enum.sort(revs)
     end
 
-    {:ok, m} = DB.metrics(db)
+    # Il worker nativo aggiorna i contatori subito dopo l'ultimo invio.
+    m = await_delivery(db, 100)
     assert m.delivery_backlog == 0
     assert m.delivery_bytes == 0
     assert length(listeners) == 16
+  end
+
+  defp await_delivery(db, attempts) do
+    {:ok, m} = DB.metrics(db)
+
+    if m.delivery_backlog == 0 or attempts == 0 do
+      m
+    else
+      receive do
+      after
+        2 -> await_delivery(db, attempts - 1)
+      end
+    end
   end
 
   defp collect(id, acc) do

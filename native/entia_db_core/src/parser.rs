@@ -218,6 +218,7 @@ pub fn is_catalog(src: &str) -> bool {
                 || kind.eq_ignore_ascii_case("GROUP")
                 || kind.eq_ignore_ascii_case("ACTOR")
                 || kind.eq_ignore_ascii_case("AGGREGATE")
+                || kind.eq_ignore_ascii_case("WORLD")
                 || kind.eq_ignore_ascii_case("SPATIAL")))
 }
 
@@ -244,11 +245,16 @@ pub fn parse_catalog(src: &str) -> Result<CatalogStmt> {
         return Ok(CatalogStmt::DropRule(name));
     }
     p.expect_kw("DEFINE")?;
-    if p.at_kw("TYPE") || p.at_kw("GROUP") || p.at_kw("ACTOR") || p.at_kw("AGGREGATE") || p.at_kw("SPATIAL") {
+    if ["TYPE", "GROUP", "ACTOR", "AGGREGATE", "SPATIAL", "WORLD"]
+        .iter()
+        .any(|kw| p.at_kw(kw))
+    {
         let (mut groups, mut actors, mut aggregates, mut policies) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut spatial = Vec::new();
+        let mut worlds = Vec::new();
         loop {
-            if groups.len() + actors.len() + aggregates.len() + spatial.len() + policies.len() >= limits::MAX_STATEMENTS
+            if worlds.len() + groups.len() + actors.len() + aggregates.len() + spatial.len() + policies.len()
+                >= limits::MAX_STATEMENTS
             {
                 return Err(Error::new("limit_exceeded", Phase::Parse, "too many declarations").at(p.pos()));
             }
@@ -256,6 +262,8 @@ pub fn parse_catalog(src: &str) -> Result<CatalogStmt> {
                 actors.push(p.actor()?);
             } else if p.eat_kw("AGGREGATE") {
                 aggregates.push(p.aggregate()?);
+            } else if p.eat_kw("WORLD") {
+                worlds.push(p.world()?);
             } else if p.eat_kw("SPATIAL") {
                 spatial.push(p.spatial()?);
             } else {
@@ -272,6 +280,7 @@ pub fn parse_catalog(src: &str) -> Result<CatalogStmt> {
             actors,
             aggregates,
             spatial,
+            worlds,
             policies,
         });
     }
@@ -559,11 +568,36 @@ impl Parser {
         self.expect_kw("GROUP")?;
         let name = self.name("a group name")?;
         self.expect_kw("FOR")?;
-        let mut types = vec![self.name("an object type")?];
-        while *self.peek() == Tok::Comma {
-            self.next();
-            types.push(self.name("an object type")?);
-        }
+        let types = self.name_list()?;
+        let Grid { x, y, cell } = self.grid()?;
+        Ok(SpatialDecl {
+            name,
+            types,
+            x,
+            y,
+            cell,
+        })
+    }
+
+    fn world(&mut self) -> Result<WorldDecl> {
+        let name = self.name("a world name")?;
+        self.expect_kw("BY")?;
+        let field = self.name("a world key field")?;
+        self.expect_kw("FOR")?;
+        let types = self.name_list()?;
+        let grid = self.eat_kw("SPATIAL").then(|| self.grid()).transpose()?;
+        let persistence = self.eat_kw("PERSIST").then(|| self.policy_value()).transpose()?;
+        self.expect_kw("END")?;
+        Ok(WorldDecl {
+            persistence,
+            name,
+            field,
+            types,
+            grid,
+        })
+    }
+
+    fn grid(&mut self) -> Result<Grid> {
         self.expect_kw("USING")?;
         let x = self.name("the x field")?;
         self.expect(Tok::Comma)?;
@@ -580,13 +614,7 @@ impl Parser {
         if !(cell.is_finite() && cell > 0.0) {
             return Err(self.err("expected a positive cell size"));
         }
-        Ok(SpatialDecl {
-            name,
-            types,
-            x,
-            y,
-            cell,
-        })
+        Ok(Grid { x, y, cell })
     }
 
     /// `nome OP [campo] [BY campo] OVER GROUP g(chiave) | g(*)`, dopo
@@ -632,6 +660,7 @@ impl Parser {
         let name = self.name("an actor name")?;
         let mut family = None;
         let mut mailbox = None;
+        let mut lifetime = None;
         let mut state = Vec::new();
         let mut members = None;
         loop {
@@ -650,6 +679,32 @@ impl Parser {
                 self.next();
                 self.expect_kw("GROUP")?;
                 members = Some(self.name("a keyed group name")?);
+            } else if lifetime.is_none() && self.eat_kw("EPHEMERAL") {
+                lifetime = Some(if self.eat_kw("UNTIL") {
+                    self.expect_kw("EVENT")?;
+                    let Tok::Str(event) = self.next() else {
+                        return Err(self.err("expected a quoted event name"));
+                    };
+                    crate::value::check_name_len(&event, "event")?;
+                    self.expect_kw("BY")?;
+                    Lifetime::Until {
+                        event,
+                        by: self.name("an event field matching the actor key")?,
+                    }
+                } else {
+                    let Tok::Int(n) = *self.peek() else {
+                        return Err(self.err("expected a positive lifetime or UNTIL EVENT"));
+                    };
+                    self.next();
+                    let unit = self.time_unit()?;
+                    Lifetime::After(
+                        i64::try_from(n)
+                            .ok()
+                            .filter(|n| *n > 0)
+                            .and_then(|n| n.checked_mul(unit))
+                            .ok_or_else(|| self.err("invalid actor lifetime"))?,
+                    )
+                });
             } else if self.at_kw("MAILBOX") && mailbox.is_none() {
                 self.next();
                 mailbox = Some(self.policy_value()?);
@@ -658,14 +713,15 @@ impl Parser {
             }
         }
         if !self.eat_kw("END") {
-            return Err(self.err("expected OWNS GROUP, STATE, MEMBERS GROUP, MAILBOX or END"));
+            return Err(self.err("expected OWNS GROUP, STATE, MEMBERS GROUP, EPHEMERAL, MAILBOX or END"));
         }
         Ok(ActorDecl {
             name,
             family,
             state,
             members,
-            mailbox: mailbox.unwrap_or(crate::db::catalog::Policy::Durable),
+            lifetime,
+            mailbox,
         })
     }
 

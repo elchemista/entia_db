@@ -326,6 +326,7 @@ pub enum CatalogStmt {
     /// `DEFINE GROUP … BY campo FOR tipi`, in un solo blocco.
     Declarations {
         groups: Vec<KeyedDecl>,
+        worlds: Vec<WorldDecl>,
         actors: Vec<ActorDecl>,
         aggregates: Vec<AggregateDecl>,
         spatial: Vec<SpatialDecl>,
@@ -335,8 +336,7 @@ pub enum CatalogStmt {
 
 /// `DEFINE ACTOR nome [OWNS GROUP f] [STATE tipi] [MEMBERS GROUP f] [MAILBOX policy] END`: l'istanza
 /// `nome(chiave)` possiede gli oggetti del gruppo a chiave `famiglia(chiave)`
-/// e riceve messaggi salvati con la policy della mailbox (predefinita
-/// `DURABLE`).
+/// e riceve messaggi con la policy della mailbox, del mondo oppure `DURABLE`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActorDecl {
     pub name: String,
@@ -347,7 +347,14 @@ pub struct ActorDecl {
     /// `MEMBERS GROUP famiglia`: le parti dell'istanza, `famiglia(chiave)`.
     /// L'attore le legge; ogni parte decide da sé se entrare o uscire.
     pub members: Option<String>,
-    pub mailbox: crate::db::catalog::Policy,
+    pub mailbox: Option<crate::db::catalog::Policy>,
+    pub lifetime: Option<Lifetime>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Lifetime {
+    After(i64),
+    Until { event: String, by: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -374,6 +381,26 @@ pub struct ScheduleDecl {
     pub expires_ms: Option<i64>,
     pub priority: i64,
     pub require: Option<String>,
+}
+
+/// `DEFINE WORLD nome BY campo FOR tipi [SPATIAL USING x, y CELL lato] [PERSIST policy] END`.
+/// Le istanze condividono la definizione e si distinguono per il valore del campo.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WorldDecl {
+    pub name: String,
+    pub field: String,
+    pub types: Vec<String>,
+    pub grid: Option<Grid>,
+    // La variante World originale del catalogo mantiene la codifica precedente.
+    #[serde(skip)]
+    pub persistence: Option<crate::db::catalog::Policy>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Grid {
+    pub x: String,
+    pub y: String,
+    pub cell: f64,
 }
 
 /// `DEFINE SPATIAL GROUP nome FOR tipi USING x, y CELL lato`: ogni oggetto

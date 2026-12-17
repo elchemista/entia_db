@@ -46,12 +46,24 @@ impl Database {
         if s.attempts < after_commit::MAX_ATTEMPTS {
             self.ready_schedules.insert((s.due, -s.priority, key.clone()));
         }
+        if self.ephemeral(&s.target).is_some() {
+            self.ephemeral_schedules
+                .entry(s.target.clone())
+                .or_default()
+                .insert(key.clone());
+        }
         self.schedules.insert(key, s);
     }
 
     pub(super) fn uninstall_schedule(&mut self, key: &str) {
         if let Some(old) = self.schedules.remove(key) {
             self.ready_schedules.remove(&(old.due, -old.priority, key.to_string()));
+            if let Some(keys) = self.ephemeral_schedules.get_mut(&old.target) {
+                keys.remove(key);
+                if keys.is_empty() {
+                    self.ephemeral_schedules.remove(&old.target);
+                }
+            }
         }
     }
 

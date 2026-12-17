@@ -38,6 +38,7 @@ pub enum Slot {
     Spatial(String),
     /// `SCHEDULE ACTION … KEY "chiave"`.
     Scheduled(String),
+    World(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,6 +113,35 @@ pub enum Definition {
         cell: f64,
     },
     Scheduled(Box<Scheduled>),
+    World(crate::ast::WorldDecl),
+    // Le varianti nuove restano in coda per conservare i discriminanti su disco.
+    Ephemeral {
+        state: String,
+        members: Option<String>,
+        lifetime_ms: i64,
+    },
+    FieldExpiry(i64),
+    EventActor {
+        state: String,
+        members: Option<String>,
+        event: String,
+        by: String,
+    },
+    UntilEvent(EventKey),
+    WorldPolicy(crate::ast::WorldDecl, Policy),
+    InheritActor {
+        family: Option<String>,
+        state: Vec<String>,
+        members: Option<String>,
+        lifetime: Option<crate::ast::Lifetime>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EventKey {
+    pub event: String,
+    pub by: String,
+    pub key: crate::Key,
 }
 
 /// Azione registrata da eseguire a una scadenza, nel motore, con `$self`
@@ -196,8 +226,9 @@ impl Definition {
                     Self::Aggregate { .. } | Self::FamilyAggregate { .. }
                 )
                 | (Slot::Message(..), Self::Message { .. })
-                | (Slot::Temporal(..), Self::Temporal(_))
+                | (Slot::Temporal(..), Self::Temporal(_) | Self::FieldExpiry(_))
                 | (Slot::Expires(_), Self::Expires(_))
+                | (Slot::Temporal(..) | Slot::Expires(_), Self::UntilEvent(_))
                 | (Slot::Policy(_), Self::Policy(_))
                 | (Slot::GroupPolicy(_), Self::GroupPolicy(..))
                 | (Slot::Action(_) | Slot::Handler(..), Self::Action(_))
@@ -210,13 +241,27 @@ impl Definition {
                 | (Slot::Service(_), Self::Service(..))
                 | (Slot::Job(..), Self::Job(_))
                 | (Slot::Keyed(_), Self::Keyed { .. })
-                | (Slot::Actor(_), Self::Actor { .. })
+                | (
+                    Slot::Actor(_),
+                    Self::Actor { .. } | Self::InheritActor { .. } | Self::Ephemeral { .. } | Self::EventActor { .. }
+                )
                 | (Slot::LeaseEpoch, Self::Version(_))
                 | (Slot::Within(_), Self::Within(_))
                 | (Slot::Spatial(_), Self::Spatial { .. })
                 | (Slot::Scheduled(_), Self::Scheduled(_))
+                | (Slot::World(_), Self::World(_) | Self::WorldPolicy(..))
         ) && !matches!(self, Self::Temporal(clock) if clock.step<=0)
             && !matches!(self, Self::Policy(p) | Self::GroupPolicy(p, _) | Self::Actor { mailbox: p, .. } if !p.valid())
+            && !matches!((slot, self), (Slot::World(name), Self::World(world) | Self::WorldPolicy(world,_)) if *name != world.name || world.validate().is_err())
+            && !matches!(self, Self::WorldPolicy(_, p) if !p.valid() || *p == Policy::Memory)
+            && !matches!(self, Self::InheritActor {state, family, lifetime: Some(l), ..}
+            if family.is_some() || state.len()!=1 || state[0].is_empty() || match l {
+                crate::ast::Lifetime::After(ms) => *ms <= 0,
+                crate::ast::Lifetime::Until {event,by} => event.is_empty() || by.is_empty(),
+            })
+            && !matches!(self, Self::EventActor { state, event, by, .. } if state.is_empty() || event.is_empty() || by.is_empty())
+            && !matches!(self, Self::UntilEvent(k) if k.event.is_empty() || k.by.is_empty())
+            && !matches!(self, Self::Ephemeral { lifetime_ms, state, .. } if *lifetime_ms <= 0 || state.is_empty())
             && !matches!(self, Self::Spatial { cell, .. } if !(cell.is_finite() && *cell > 0.0))
         {
             Ok(())

@@ -452,9 +452,34 @@ pub(crate) fn grants(t: &Term) -> Result<crate::db::Grants> {
         .map(crate::db::Grants)
 }
 
+pub(crate) fn group_selector(t: &Term) -> Result<(Group, Option<String>)> {
+    let parts = tuple(t, "group")?;
+    let (keys, ty) = match parts {
+        [tag, _, _, ty] if tag.is_atom("group") => (&parts[..3], ty),
+        [tag, _, _, _, _, ty] if tag.is_atom("world_cell") => (&parts[..5], ty),
+        _ => return Ok((group_parts(parts)?, None)),
+    };
+    Ok((
+        group_parts(keys)?,
+        if *ty == Term::Nil {
+            None
+        } else {
+            Some(name(ty, "selector")?)
+        },
+    ))
+}
+
 pub(crate) fn group_key(t: &Term) -> Result<Group> {
+    group_parts(tuple(t, "group")?)
+}
+
+fn group_parts(parts: &[Term]) -> Result<Group> {
     use crate::db::views::{named, DYNAMIC, TOTAL};
-    match tuple(t, "group")? {
+    match parts {
+        [tag, n, k, Term::Int(cx), Term::Int(cy)] if tag.is_atom("world_cell") => {
+            let key = Key::from_value(&scalar(k).ok_or_else(|| invalid("world", "invalid key"))?)?;
+            Ok(crate::db::world::cell_group(&name(n, "world")?, &key, *cx, *cy))
+        }
         [tag, n, k] if tag.is_atom("group") => Ok(Group::new(
             name(n, "group")?,
             Key::from_value(&scalar(k).ok_or_else(|| invalid("group", "invalid key"))?)?,
@@ -509,24 +534,15 @@ pub fn watch(selector: &Term, opts: &Term) -> Result<WatchSpec> {
                     y_field: name(yf, "field")?,
                 }
             }
-            [tag, n, k, ty] if tag.is_atom("group") => Selector::Group {
-                ty: if *ty == Term::Nil {
-                    None
-                } else {
-                    Some(name(ty, "selector")?)
-                },
-                group: Group::new(name(n, "selector")?, key(k)?),
-            },
             [tag, ..]
                 if tag.is_atom("group")
+                    || tag.is_atom("world_cell")
                     || tag.is_atom("dynamic")
                     || tag.is_atom("relation")
                     || tag.is_atom("aggregate") =>
             {
-                Selector::Group {
-                    ty: None,
-                    group: group_key(selector)?,
-                }
+                let (group, ty) = group_selector(selector)?;
+                Selector::Group { group, ty }
             }
             [tag, Term::Nil] if tag.is_atom("events") => Selector::Events(None),
             [tag, n] if tag.is_atom("events") => Selector::Events(Some(name(n, "selector")?)),

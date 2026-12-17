@@ -44,6 +44,7 @@ fn op_bytes(op: &WriteOp) -> u64 {
             WriteOp::Append(ty, f) => ty.len() as u64 + fields_bytes(f),
             WriteOp::Put(i, f) | WriteOp::Patch(i, f) => id(i) + fields_bytes(f),
             WriteOp::Expect(i, _) | WriteOp::Delete(i) | WriteOp::Ack(i, _) => id(i),
+            WriteOp::Emit(name, f) => name.len() as u64 + fields_bytes(f),
             WriteOp::Send(i, name, f, _) => id(i) + name.len() as u64 + fields_bytes(f),
             WriteOp::Schedule(s, p) => sched(s, p),
             WriteOp::CancelSchedule(k) => k.len() as u64,

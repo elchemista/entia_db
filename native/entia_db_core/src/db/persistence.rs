@@ -25,6 +25,7 @@ impl CommitKind {
 #[derive(Default, Clone)]
 pub(super) struct Policies {
     pub types: HashMap<String, Policy>,
+    pub worlds: HashMap<String, Policy>,
     pub groups: HashMap<String, (Policy, GroupMode)>,
 }
 
@@ -47,8 +48,16 @@ impl Policies {
                 }
             }
         }
-        let base = replacement.unwrap_or_else(|| self.types.get(id.ty.as_str()).copied().unwrap_or(Policy::Durable));
+        let base = replacement.unwrap_or_else(|| self.base(&id.ty));
         base.strongest(floor)
+    }
+
+    fn base(&self, ty: &str) -> Policy {
+        self.types
+            .get(ty)
+            .or_else(|| self.worlds.get(ty))
+            .copied()
+            .unwrap_or(Policy::Durable)
     }
 
     fn for_change(&self, change: &Change) -> Policy {
@@ -62,7 +71,7 @@ impl Policies {
 
     // AT LEAST può solo rafforzare una di queste policy di partenza.
     pub fn base_policies(&self) -> impl Iterator<Item = Policy> + '_ {
-        self.types.values().copied().chain(
+        self.types.values().chain(self.worlds.values()).copied().chain(
             self.groups
                 .values()
                 .filter_map(|(p, mode)| (*mode == GroupMode::Override).then_some(*p)),
@@ -90,8 +99,6 @@ pub(super) struct Persistence {
     gate: Arc<Gate>,
     /// Group commit in corso: le scritture immediate si accumulano qui.
     group: Option<GroupWrite>,
-    /// Transazioni fisiche scritte su disco (fsync), anche fuori dal lock.
-    pub writes: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Una revisione preparata in attesa di pubblicazione.
@@ -149,7 +156,6 @@ pub struct GroupFlush {
     changes: Vec<Change>,
     edits: Edits,
     gate: Arc<Gate>,
-    writes: Arc<std::sync::atomic::AtomicU64>,
     done: bool,
     confirmed: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -158,13 +164,13 @@ impl GroupFlush {
     /// Scrive il lotto. L'esito va riportato con `Database::end_group`.
     pub fn write(mut self) -> Result<()> {
         let storage = self.storage.as_mut().expect("detached storage");
-        let result = storage.commit_reserved(self.revision, self.reserved, &self.changes, &self.edits);
-        self.gate.observe(&result);
+        let result = self
+            .gate
+            .write(|| storage.commit_reserved(self.revision, self.reserved, &self.changes, &self.edits));
         self.done = true;
         match result {
             Ok(()) => {
                 self.confirmed.store(true, std::sync::atomic::Ordering::Release);
-                self.writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.gate.finish(Some(self.reserved), None);
                 Ok(())
             }
@@ -203,6 +209,14 @@ impl Persistence {
     pub(super) fn mark_written(&mut self, revision: u64) {
         self.written = revision;
     }
+    pub(super) fn writes(&self) -> u64 {
+        self.gate.writes.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn storage_us(&self) -> u64 {
+        self.gate.storage_ns.load(Ordering::Relaxed) / 1000
+    }
+
     pub fn pending_count(&self) -> usize {
         self.pending.len()
     }
@@ -242,15 +256,25 @@ struct GateState {
 #[derive(Default)]
 pub struct Gate {
     uncertain: std::sync::atomic::AtomicBool,
+    writes: AtomicU64,
+    storage_ns: AtomicU64,
     state: std::sync::Mutex<GateState>,
     idle: std::sync::Condvar,
 }
 
 impl Gate {
-    fn observe(&self, result: &Result<()>) {
-        if result.as_ref().is_err_and(|e| e.code == "storage_uncertain") {
-            self.uncertain.store(true, std::sync::atomic::Ordering::Release);
+    /// Conta una volta ogni scrittura, inclusi i lotti e i flush fuori dal lock.
+    fn write(&self, commit: impl FnOnce() -> Result<()>) -> Result<()> {
+        let start = Instant::now();
+        let result = commit();
+        self.storage_ns
+            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if result.is_ok() {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+        } else if result.as_ref().is_err_and(|e| e.code == "storage_uncertain") {
+            self.uncertain.store(true, Ordering::Release);
         }
+        result
     }
     fn check(&self) -> Result<()> {
         if self.uncertain.load(std::sync::atomic::Ordering::Acquire) {
@@ -310,6 +334,7 @@ impl Gate {
 /// con [`PendingFlush::write`]. Finché esiste, le altre scritture su disco
 /// attendono; se viene scartato senza scrittura i dati tornano in coda.
 pub struct PendingFlush {
+    checkpoint: bool,
     storage: Box<dyn Storage>,
     revision: u64,
     reserved: u64,
@@ -323,10 +348,18 @@ impl PendingFlush {
     /// Scrive su disco, in una transazione e un fsync. In caso di errore le
     /// scritture tornano in coda per il flush successivo.
     pub fn write(mut self) -> Result<()> {
-        let result = self
-            .storage
-            .commit_reserved(self.revision, self.reserved, &self.changes, &self.edits);
-        self.gate.observe(&result);
+        if self.checkpoint {
+            let result = self
+                .gate
+                .write(|| self.storage.checkpoint().map_err(crate::store::uncertain));
+            self.done = true;
+            self.gate.finish(None, None);
+            return result;
+        }
+        let result = self.gate.write(|| {
+            self.storage
+                .commit_reserved(self.revision, self.reserved, &self.changes, &self.edits)
+        });
         self.done = true;
         match result {
             Ok(()) => {
@@ -354,7 +387,9 @@ impl PendingFlush {
 
 impl Drop for PendingFlush {
     fn drop(&mut self) {
-        if !self.done {
+        if !self.done && self.checkpoint {
+            self.gate.finish(None, None);
+        } else if !self.done {
             let orphan = self.orphan();
             self.gate.finish(None, Some(orphan));
         }
@@ -362,6 +397,30 @@ impl Drop for PendingFlush {
 }
 
 impl Database {
+    pub(super) fn fork_catalog(&self) -> Result<Vec<(Slot, Definition)>> {
+        self.persistence.gate.wait();
+        self.check_storage()?;
+        self.checkpoint()?;
+        let mut catalog: BTreeMap<_, _> = self.storage.catalog()?.into_iter().collect();
+        let mut merge = |edits: &Edits| {
+            for (slot, def) in edits {
+                if let Some(def) = def {
+                    catalog.insert(slot.clone(), def.clone());
+                } else {
+                    catalog.remove(slot);
+                }
+            }
+        };
+        if let Some((_, edits)) = &self.persistence.gate.lock().orphan {
+            merge(edits);
+        }
+        merge(&self.persistence.buffered_history);
+        Ok(catalog
+            .into_iter()
+            .filter(|(slot, _)| !matches!(slot, Slot::History(_) | Slot::HistoryMode | Slot::Job(..)))
+            .collect())
+    }
+
     pub fn object_policy(&self, id: &Identity) -> Result<Policy> {
         self.objects
             .get(id)
@@ -370,7 +429,7 @@ impl Database {
     }
 
     fn check_downgrade(&self, id: &Identity, policy: Policy) -> Result<()> {
-        if policy == Policy::Durable {
+        if policy != Policy::Memory {
             return Ok(());
         }
         let has_state = match self.overlay().filter(|o| !o.catalog.is_empty()) {
@@ -394,25 +453,32 @@ impl Database {
                     || (self.actors.expires.contains_key(id) && remains(Slot::Expires(id.clone())))
             }
         };
-        if has_state {
+        if has_state || self.actors.ephemeral_by_type.contains_key(id.ty.as_str()) {
             return Err(fail(
                 "mixed_persistence",
-                format!("{id} has persistent mail or timers and requires DURABLE"),
+                format!("{id} has persistent mail or timers and requires DURABLE or BUFFERED"),
             ));
         }
         Ok(())
     }
 
     pub(super) fn validate_persistence(&self, changes: &[Change], edits: &Edits) -> Result<()> {
-        if !self.persistence.policies.groups.is_empty() {
+        if !self.persistence.policies.groups.is_empty() || !self.actors.event_families.is_empty() {
             for ch in changes {
-                if let (Some(before), Some(after)) = (&ch.before, &ch.after) {
-                    if before.groups != after.groups {
+                if let Some(after) = &ch.after {
+                    let check = match &ch.before {
+                        Some(before) => before.groups != after.groups && !self.persistence.policies.groups.is_empty(),
+                        None => self.actors.ephemeral_by_type.contains_key(ch.identity.ty.as_str()),
+                    };
+                    if check {
                         self.check_downgrade(&ch.identity, self.persistence.policies.effective(&ch.identity, after))?;
                     }
                 }
             }
         }
+        // Un lotto di attori effimeri introduce una scadenza per ogni riga.
+        // Evita una ricerca lineare per ciascuna scadenza.
+        let mut rows = None;
         for (slot, value) in edits {
             if value.is_none() {
                 continue;
@@ -424,14 +490,18 @@ impl Database {
                 }
             }
             if let Slot::Temporal(id, _) | Slot::Expires(id) | Slot::Message(id, _) = slot {
-                let row = changes
-                    .iter()
-                    .find(|c| &c.identity == id)
-                    .map_or_else(|| self.working_object(id), |c| c.after.as_ref());
-                if !row.is_some_and(|r| self.persistence.policies.effective(id, r) == Policy::Durable) {
+                let changed = if changes.len() > 16 && edits.len() > 1 {
+                    rows.get_or_insert_with(|| changes.iter().map(|ch| (&ch.identity, ch)).collect::<HashMap<_, _>>())
+                        .get(id)
+                        .copied()
+                } else {
+                    changes.iter().find(|c| &c.identity == id)
+                };
+                let row = changed.map_or_else(|| self.working_object(id), |c| c.after.as_ref());
+                if !row.is_some_and(|r| self.persistence.policies.effective(id, r) != Policy::Memory) {
                     return Err(fail(
                         "mixed_persistence",
-                        "persistent timers and mail require durable objects",
+                        "persistent timers and mail require DURABLE or BUFFERED objects",
                     ));
                 }
             }
@@ -604,12 +674,12 @@ impl Database {
     /// Verifica il backup e apre una copia indipendente in un nuovo file.
     pub fn restore(backup: impl AsRef<Path>, path: impl AsRef<Path>, options: Options) -> Result<Self> {
         RedbStorage::restore(backup.as_ref(), &options.file_path(path.as_ref())?, |storage| {
-            Self::with_storage(Box::new(storage), options)
+            Self::with_storage(Box::new(storage.with_wal(options.wal_checkpoint_bytes)), options)
         })
     }
 
     pub fn take_wakeup(&mut self) -> bool {
-        std::mem::take(&mut self.persistence.wake)
+        std::mem::take(&mut self.persistence.wake) || self.storage.checkpoint_due()
     }
 
     /// Riprende senza attendere l'esito dei flush in background: il limite
@@ -652,18 +722,13 @@ impl Database {
             }
             return Ok(());
         }
-        let result = if reserved < self.reserved {
-            self.storage.commit_reserved(revision, reserved, changes, edits)
-        } else {
-            self.storage.commit_all(revision, changes, edits)
-        };
-        self.persistence.gate.observe(&result);
-        if result.is_ok() {
-            self.persistence
-                .writes
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        result
+        self.persistence.gate.write(|| {
+            if reserved < self.reserved || reserved > self.reserved.max(revision) {
+                self.storage.commit_reserved(revision, reserved, changes, edits)
+            } else {
+                self.storage.commit_all(revision, changes, edits)
+            }
+        })
     }
 
     /// Un esito incerto del commit fisico richiede il ripristino da disco.
@@ -720,13 +785,10 @@ impl Database {
         self.check_storage()?;
         let detached = self.storage.detach();
         if detached.is_none() || !self.persistence.gate.begin() {
-            let result = self.storage.commit_reserved(revision, reserved, &changes, &edits);
-            self.persistence.gate.observe(&result);
-            result?;
-            confirmed.store(true, std::sync::atomic::Ordering::Release);
             self.persistence
-                .writes
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                .gate
+                .write(|| self.storage.commit_reserved(revision, reserved, &changes, &edits))?;
+            confirmed.store(true, std::sync::atomic::Ordering::Release);
             return Ok(None);
         }
         Ok(Some(GroupFlush {
@@ -737,7 +799,6 @@ impl Database {
             changes,
             edits,
             gate: Arc::clone(&self.persistence.gate),
-            writes: Arc::clone(&self.persistence.writes),
             done: false,
         }))
     }
@@ -835,7 +896,17 @@ impl Database {
         if self.persistence.grouping() {
             return Err(fail("invalid_param", "cannot flush an unpublished batch"));
         }
-        self.flush_with(true)
+        self.flush_with(true)?;
+        self.checkpoint()
+    }
+
+    fn checkpoint(&self) -> Result<()> {
+        if self.storage.wal_stats().0 != 0 {
+            self.persistence
+                .gate
+                .write(|| self.storage.checkpoint().map_err(crate::store::uncertain))?;
+        }
+        Ok(())
     }
 
     fn flush_with(&mut self, exact: bool) -> Result<()> {
@@ -853,11 +924,10 @@ impl Database {
             return Ok(());
         }
         let batch = self.pending_changes();
-        let result = self
-            .storage
-            .commit_reserved(self.revision, reserved, &batch, &self.persistence.buffered_history);
-        self.persistence.gate.observe(&result);
-        result?;
+        self.persistence.gate.write(|| {
+            self.storage
+                .commit_reserved(self.revision, reserved, &batch, &self.persistence.buffered_history)
+        })?;
         self.persistence.buffered_history.clear();
         self.persistence.pending.clear();
         self.persistence.due = None;
@@ -876,11 +946,11 @@ impl Database {
             return Ok(None);
         }
         self.reclaim();
-        if self.persistence.delay() != Some(0) {
-            return Ok(None);
-        }
         if self.buffer_empty() {
             self.persistence.due = None;
+        }
+        let checkpoint = self.storage.checkpoint_due();
+        if !checkpoint && self.persistence.delay() != Some(0) {
             return Ok(None);
         }
         let Some(storage) = self.storage.detach() else {
@@ -894,41 +964,81 @@ impl Database {
             storage,
             revision: self.revision,
             reserved: self.reserved.max(self.revision.saturating_add(RESERVE_WINDOW)),
-            changes: self.pending_changes(),
-            edits: std::mem::take(&mut self.persistence.buffered_history),
+            checkpoint,
+            changes: if checkpoint { Vec::new() } else { self.pending_changes() },
+            edits: if checkpoint {
+                Edits::new()
+            } else {
+                std::mem::take(&mut self.persistence.buffered_history)
+            },
             gate: Arc::clone(&self.persistence.gate),
             done: false,
         };
-        self.persistence.pending.clear();
-        self.persistence.due = None;
-        self.persistence.written = self.revision;
+        if !checkpoint {
+            self.persistence.pending.clear();
+            self.persistence.due = None;
+            self.persistence.written = self.revision;
+        }
         Ok(Some(flush))
     }
 
-    /// Separa i messaggi delle mailbox buffered o memory dalle altre modifiche
-    /// del catalogo: restituisce le altre, i messaggi da rimandare al flush e
-    /// il ritardo più breve fra le loro mailbox.
-    fn split_mailbox<'e>(&self, edits: &'e Edits) -> (Cow<'e, Edits>, Edits, u64) {
-        let deferred = |slot: &Slot| match slot {
-            Slot::Message(id, _) => !matches!(self.mailbox_policy(id), None | Some(Policy::Durable)),
-            _ => false,
+    // Stesso confine di persistenza per oggetti, timer e messaggi. Un cambio
+    // di destinazione di una pianificazione rispetta entrambi i destinatari.
+    fn edit_policy(&self, slot: &Slot, def: &Option<Definition>) -> Policy {
+        let policies = &self.persistence.policies;
+        let object = |id: &Identity| {
+            let p = self
+                .working_object(id)
+                .map_or_else(|| policies.base(&id.ty), |row| policies.effective(id, row));
+            // Una rimozione deve cancellare anche una vecchia copia su disco.
+            if p == Policy::Memory {
+                Policy::Durable
+            } else {
+                p
+            }
         };
-        if self.views.actors.is_empty() || !edits.keys().any(deferred) {
+        match slot {
+            Slot::Message(id, _) => self.mailbox_policy(id).unwrap_or_else(|| object(id)),
+            Slot::Temporal(id, _) | Slot::Expires(id) => object(id),
+            Slot::Scheduled(key) => {
+                let prior = match self.overlay().and_then(|o| o.catalog.get(slot)) {
+                    Some(Some(Definition::Scheduled(s))) => Some(&s.target),
+                    Some(_) => None,
+                    None => self.schedules.get(key).map(|s| &s.target),
+                };
+                let current = match def {
+                    Some(Definition::Scheduled(s)) => Some(&s.target),
+                    _ => None,
+                };
+                prior
+                    .into_iter()
+                    .chain(current)
+                    .map(object)
+                    .reduce(Policy::strongest)
+                    .unwrap_or(Policy::Durable)
+            }
+            _ => Policy::Durable,
+        }
+    }
+
+    fn split_edits<'e>(&self, edits: &'e Edits) -> (Cow<'e, Edits>, Edits, u64) {
+        if edits.iter().all(|(k, v)| self.edit_policy(k, v) == Policy::Durable) {
             return (Cow::Borrowed(edits), Edits::new(), 0);
         }
-        let (mut kept, mut mail, mut delay) = (Edits::new(), Edits::new(), u64::MAX);
+        let (mut kept, mut buffered, mut delay) = (Edits::new(), Edits::new(), u64::MAX);
         for (slot, def) in edits {
-            if !deferred(slot) {
-                kept.insert(slot.clone(), def.clone());
-                continue;
-            }
-            let Slot::Message(id, _) = slot else { unreachable!() };
-            if let Some(Policy::Buffered(ms)) = self.mailbox_policy(id) {
-                delay = delay.min(ms);
-                mail.insert(slot.clone(), def.clone());
+            match self.edit_policy(slot, def) {
+                Policy::Memory => (),
+                Policy::Buffered(ms) => {
+                    delay = delay.min(ms);
+                    buffered.insert(slot.clone(), def.clone());
+                }
+                Policy::Durable => {
+                    kept.insert(slot.clone(), def.clone());
+                }
             }
         }
-        (Cow::Owned(kept), mail, delay)
+        (Cow::Owned(kept), buffered, delay)
     }
 
     /// Salva il limite delle epoche dei lease nel catalogo, alla revisione già
@@ -937,18 +1047,28 @@ impl Database {
         self.settle();
         let edits = Edits::from([(Slot::LeaseEpoch, Some(Definition::Version(limit)))]);
         self.check_storage()?;
-        let result = self
-            .storage
-            .commit_reserved(self.persistence.written, self.reserved, &[], &edits);
-        self.persistence.gate.observe(&result);
-        result?;
+        self.persistence.gate.write(|| {
+            self.storage
+                .commit_reserved(self.persistence.written, self.reserved, &[], &edits)
+        })?;
         self.actors.epoch_reserved = limit;
         Ok(())
     }
 
     /// Se un flush è dovuto (per il worker che lo esegue fuori dal lock).
     pub fn flush_due(&self) -> bool {
-        self.persistence.delay() == Some(0) && !self.persistence.gate.busy()
+        self.flush_delay() == Some(0) && !self.persistence.gate.busy()
+    }
+
+    pub(super) fn flush_delay(&self) -> Option<u64> {
+        if self.check_storage().is_err() {
+            return None;
+        }
+        if self.storage.checkpoint_due() {
+            Some(0)
+        } else {
+            self.persistence.delay()
+        }
     }
 
     pub(super) fn persist(
@@ -962,10 +1082,7 @@ impl Database {
         self.reclaim();
         let changes = &entry.changes[..object_count];
         self.validate_persistence(changes, edits)?;
-        // I messaggi per gli attori seguono la policy MAILBOX: con il commit
-        // (DURABLE), con il prossimo flush delle righe buffered (BUFFERED) o
-        // mai (MEMORY). In RAM sono comunque visibili subito.
-        let (edits, mail, mail_delay) = self.split_mailbox(edits);
+        let (edits, buffered, edit_delay) = self.split_edits(edits);
         let edits = edits.as_ref();
         let revision = entry.revision;
         let logging = self.persistent_history();
@@ -987,9 +1104,9 @@ impl Database {
         // salvare se la sua revisione è già riservata su disco.
         let mut immediate = !batch.durable.is_empty()
             || !edits.is_empty()
-            || (changes.is_empty() && (logging || revision > self.reserved));
-        if !immediate && !mail.is_empty() {
-            batch.delay = Some(batch.delay.map_or(mail_delay, |ms| ms.min(mail_delay)));
+            || (changes.is_empty() && buffered.is_empty() && (logging || revision > self.reserved));
+        if !buffered.is_empty() && (!immediate || batch.delay.is_some()) {
+            batch.delay = Some(batch.delay.map_or(edit_delay, |ms| ms.min(edit_delay)));
         }
         let capacity = self.history_capacity();
 
@@ -1014,10 +1131,12 @@ impl Database {
         // della parte su disco. Un errore non lascia metà operazione in RAM.
         let mut disk_edits = Cow::Borrowed(edits);
         let mut deferred = Edits::new();
-        if immediate {
-            disk_edits.to_mut().extend(mail);
+        // In RELAXED le scadenze e le mailbox buffered devono aspettare
+        // le loro righe anche se altre righe vanno a disco subito.
+        if immediate && batch.delay.is_none() {
+            disk_edits.to_mut().extend(buffered);
         } else {
-            deferred.extend(mail);
+            deferred = buffered;
         }
         let mut replay_len = self.persistence.replay_len;
         if logging {
@@ -1060,7 +1179,14 @@ impl Database {
             // Con replay persistente e nulla che resti in attesa il disco è
             // completo fino a questa revisione: la riserva si chiude, così la
             // riapertura prosegue il replay senza salti.
-            let reserved = if logging && batch.delay.is_none() {
+            // La dichiarazione riserva già la prima finestra. Così la prima
+            // azione del mondo non deve sincronizzare il disco per un contatore.
+            let new_world = edits
+                .values()
+                .any(|d| matches!(d, Some(Definition::WorldPolicy(_, Policy::Buffered(_)))));
+            let reserved = if new_world && !logging {
+                self.reserved.max(revision.saturating_add(RESERVE_WINDOW))
+            } else if logging && batch.delay.is_none() {
                 revision
             } else {
                 self.reserved.max(revision)
@@ -1104,11 +1230,10 @@ impl Database {
                 if self.persistence.grouping() {
                     self.write_at(self.persistence.written, ceiling, &[], &Edits::new())?;
                 } else {
-                    let result = self
-                        .storage
-                        .commit_reserved(self.persistence.written, ceiling, &[], &Edits::new());
-                    self.persistence.gate.observe(&result);
-                    result?;
+                    self.persistence.gate.write(|| {
+                        self.storage
+                            .commit_reserved(self.persistence.written, ceiling, &[], &Edits::new())
+                    })?;
                 }
                 self.reserved = ceiling;
             }
@@ -1149,7 +1274,9 @@ struct Batch<'a> {
 
 impl Persistence {
     fn batch<'a>(&self, changes: &'a [Change], catalog: bool, relaxed: bool) -> Batch<'a> {
-        if changes.is_empty() || (self.policies.types.is_empty() && self.policies.groups.is_empty()) {
+        if changes.is_empty()
+            || (self.policies.types.is_empty() && self.policies.groups.is_empty() && self.policies.worlds.is_empty())
+        {
             return Batch {
                 durable: Cow::Borrowed(changes),
                 ..Default::default()

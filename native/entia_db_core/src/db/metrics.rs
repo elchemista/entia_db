@@ -62,7 +62,8 @@ impl Database {
     pub fn metrics(&self) -> &Metrics {
         &self.metrics
     }
-    pub fn diagnostics(&self) -> [(&'static str, u64); 14] {
+    pub fn diagnostics(&self) -> [(&'static str, u64); 17] {
+        let (bytes, checkpoints) = self.storage.wal_stats();
         let [objects, dependencies, candidates, rows] = self.subs.diagnostics();
         let failed = self.jobs.len() - self.ready_jobs.len();
         [
@@ -82,11 +83,10 @@ impl Database {
                 self.actors.queues.values().map(|q| q.len() as u64).sum(),
             ),
             ("groups", self.groups.len() as u64),
-            // Transazioni fisiche su disco: con il group commit meno dei commit.
-            (
-                "physical_writes",
-                self.persistence.writes.load(std::sync::atomic::Ordering::Relaxed),
-            ),
+            ("physical_writes", self.persistence.writes()),
+            ("storage_us", self.persistence.storage_us()),
+            ("wal_bytes", bytes),
+            ("wal_checkpoints", checkpoints),
         ]
     }
 }

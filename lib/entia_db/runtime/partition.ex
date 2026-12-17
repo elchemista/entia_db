@@ -18,6 +18,7 @@ defmodule EntiaDB.Runtime.Partition do
   def init({db, index}) do
     {:ok, _} = Registry.register(EntiaDB.Processes, {db, {:partition, index}}, nil)
     _ = EntiaDB.command(db, {:reset_partition, index})
+    if pid = Runtime.lookup(db, :runtime), do: Coordinator.wake(pid)
 
     {:ok,
      %{
@@ -39,7 +40,8 @@ defmodule EntiaDB.Runtime.Partition do
       {:ok, token, _} ->
         lease = Lease.new(s.db, obj, token)
         owner = %{lease: lease, pid: pid, monitor: Process.monitor(pid), expires: now() + ms}
-        s = s |> forget(obj) |> track(obj, owner) |> arm()
+        address = Runtime.address(obj)
+        s = s |> forget(address) |> track(address, owner) |> arm()
         {:reply, {:ok, lease}, queue_work(s)}
 
       error ->
@@ -48,14 +50,14 @@ defmodule EntiaDB.Runtime.Partition do
   end
 
   def handle_call({:renew, lease, ms}, _, s) do
-    case {s.owners[lease.object],
+    address = Runtime.address(lease.object)
+
+    case {s.owners[address],
           EntiaDB.command(s.db, {:claim, lease.object, ms, lease.token, s.index})} do
       {%{} = owner, {:ok, _, _}} ->
-        s =
-          s
-          |> forget(lease.object)
-          |> track(lease.object, %{owner | expires: now() + ms})
-          |> arm()
+        # Conserva il monitor originale anche dopo più rinnovi.
+        expiries = :gb_sets.delete_any({owner.expires, address}, s.expiries)
+        s = track(%{s | expiries: expiries}, address, %{owner | expires: now() + ms}) |> arm()
 
         {:reply, {:ok, lease}, s}
 
@@ -67,10 +69,27 @@ defmodule EntiaDB.Runtime.Partition do
     end
   end
 
+  def handle_call({:lease_owner, address}, _, s) do
+    case s.owners[address] do
+      nil ->
+        {:reply, nil, s}
+
+      %{pid: pid, lease: lease} ->
+        valid = (node(pid) != node() or Process.alive?(pid)) and EntiaDB.valid_lease?(lease)
+        {:reply, if(valid, do: pid), s}
+    end
+  end
+
   def handle_call({:release, lease}, _, s) do
     case EntiaDB.command(s.db, {:release, lease.object, lease.token}) do
       {:ok, _, _} ->
-        s = forget(s, lease.object)
+        s = forget(s, Runtime.address(lease.object))
+
+        with {:actor, family, _} <- lease.object,
+             pid when is_pid(pid) <- Runtime.lookup(s.db, {:ready, to_string(family)}) do
+          rearm(s)
+        end
+
         {:reply, :ok, s}
 
       error ->
@@ -110,6 +129,7 @@ defmodule EntiaDB.Runtime.Partition do
 
       {:ok, obj} ->
         EntiaDB.command(s.db, {:release, obj, s.owners[obj].lease.token})
+        rearm(s)
         s = forget(s, obj)
         {:noreply, s}
     end
@@ -117,6 +137,7 @@ defmodule EntiaDB.Runtime.Partition do
 
   def handle_info({:timeout, timer, :expire}, %{timer: timer} = s) do
     s = expire(%{s | timer: nil})
+    rearm(s)
     {:noreply, arm(s)}
   end
 

@@ -10,7 +10,7 @@ defmodule EntiaDB.Runtime do
   #
   # Il gruppo di processi esiste solo finché c'è lavoro o una lease: senza, si
   # ferma e non tiene vivo un database abbandonato dall'applicazione.
-  alias EntiaDB.Runtime.{Coordinator, Partition}
+  alias EntiaDB.Runtime.Coordinator
 
   @config :entia_db_runtime
 
@@ -38,7 +38,19 @@ defmodule EntiaDB.Runtime do
   end
 
   @doc false
-  def partition(db, object), do: :erlang.phash2(object, options(db)[:workers])
+  def partition(db, object), do: :erlang.phash2(address(object), options(db)[:workers])
+
+  # Rust usa lo stesso nome per la forma atom e stringa.
+  def address({kind, name, key}) when is_atom(name), do: {kind, Atom.to_string(name), key}
+  def address(object), do: object
+
+  def lease_owner(db, object) do
+    if pid = lookup(db, {:partition, partition(db, object)}) do
+      GenServer.call(pid, {:lease_owner, address(object)})
+    end
+  catch
+    :exit, {reason, _} when reason in [:normal, :noproc, :shutdown] -> nil
+  end
 
   @doc false
   def lookup(db, role) do
@@ -82,8 +94,9 @@ defmodule EntiaDB.Runtime do
 
   defp pending?(db) do
     case EntiaDB.Native.execute(db, :due, nil) do
-      {:ok, {partitions, mail, actions, flush, leases}} ->
-        partitions != [] or leases > 0 or Enum.any?([mail, actions, flush], &is_integer/1)
+      {:ok, {partitions, mail, actions, flush, leases, activate}} ->
+        activate != [] or partitions != [] or leases > 0 or
+          Enum.any?([mail, actions, flush], &is_integer/1)
 
       _ ->
         false
@@ -91,6 +104,11 @@ defmodule EntiaDB.Runtime do
   end
 
   def close(db) do
+    for pid <-
+          Registry.select(EntiaDB.Processes, [{{{db, {:ready, :_}}, :"$1", :_}, [], [:"$1"]}]) do
+      DynamicSupervisor.terminate_child(EntiaDB.Workers, pid)
+    end
+
     if pid = lookup(db, :instance), do: DynamicSupervisor.terminate_child(EntiaDB.Workers, pid)
 
     for pid <-
@@ -107,14 +125,6 @@ defmodule EntiaDB.Runtime do
 
   def renew(lease, ms), do: call(lease.db, partition(lease.db, lease.object), {:renew, lease, ms})
   def release(lease), do: call(lease.db, partition(lease.db, lease.object), {:release, lease})
-
-  @doc "Un messaggio confermato: la partizione consegna il successivo."
-  def acked(lease, _id) do
-    if pid = lookup(lease.db, {:partition, partition(lease.db, lease.object)}),
-      do: Partition.work(pid)
-
-    :ok
-  end
 
   # Il gruppo può fermarsi fra la ricerca e la chiamata: si riprova una volta.
   defp call(db, index, message, retries \\ 1) do

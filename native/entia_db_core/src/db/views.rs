@@ -44,6 +44,16 @@ pub fn number(v: &Value) -> Option<f64> {
     }
 }
 
+pub(super) fn cell_coordinates(x: &str, y: &str, cell: f64, r: &Record) -> Option<(i64, i64)> {
+    let x = number(r.fields.get(x)?)?;
+    let y = number(r.fields.get(y)?)?;
+    let (cx, cy) = ((x / cell).floor(), (y / cell).floor());
+    if !(cx.is_finite() && cy.is_finite()) {
+        return None;
+    }
+    Some((cx as i64, cy as i64))
+}
+
 pub fn matches(v: &Value, op: &str, rhs: &Value) -> bool {
     match op {
         "eq" => v.lang_eq(rhs),
@@ -67,7 +77,8 @@ pub(super) struct ActorDef {
     pub family: Option<String>,
     pub state: Vec<String>,
     pub members: Option<String>,
-    pub mailbox: catalog::Policy,
+    pub mailbox: Option<catalog::Policy>,
+    pub lifetime: Option<crate::ast::Lifetime>,
 }
 
 struct Rule {
@@ -79,6 +90,7 @@ struct Rule {
 #[derive(Default)]
 pub(super) struct Views {
     pub(super) hierarchy: hierarchy::Hierarchy,
+    pub(super) worlds: world::Worlds,
     pub types: HashMap<String, BTreeSet<Identity>>,
     indexes: HashMap<String, BTreeMap<Vec<String>, Index>>,
     rules: HashMap<String, BTreeMap<String, Vec<Rule>>>,
@@ -187,6 +199,9 @@ impl Views {
     }
 
     pub fn overlay_keys(&self, changes: &[Change], keys: &mut super::overlay::UniqueKeys) {
+        if self.indexes.is_empty() {
+            return;
+        }
         // Prima libera le vecchie chiavi, anche nel caso di scambio fra due record.
         for add in [false, true] {
             for ch in changes {
@@ -214,6 +229,9 @@ impl Views {
     }
 
     pub fn check_overlay(&self, changes: &[Change], overlay: Option<&BatchOverlay>) -> Result<()> {
+        if self.indexes.is_empty() {
+            return Ok(());
+        }
         // Verifica lo stato finale del batch, permettendo lo scambio di due chiavi.
         let mut touched = BTreeSet::new();
         let mut inserted = BTreeSet::new();
@@ -266,27 +284,43 @@ impl Views {
         Some(Group::new(name, key))
     }
 
+    pub fn check_timer_key(&self, ty: &str, field: &str) -> Result<()> {
+        if self.worlds.uses_key(ty, field)
+            || self
+                .keyed_by_type
+                .get(ty)
+                .is_some_and(|groups| groups.iter().any(|(_, key)| key == field))
+        {
+            return Err(fail(
+                "invalid_param",
+                "a world or group key cannot be a temporary field",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn has_keyed(&self) -> bool {
-        !self.keyed_by_type.is_empty() || !self.spatial.is_empty()
+        !self.keyed_by_type.is_empty() || !self.spatial.is_empty() || !self.worlds.is_empty()
     }
 
     /// Cella `"cx:cy"` delle coordinate del record, se numeriche.
     pub fn spatial_group(name: &str, x: &str, y: &str, cell: f64, r: &Record) -> Option<Group> {
-        let x = number(r.fields.get(x)?)?;
-        let y = number(r.fields.get(y)?)?;
-        let (cx, cy) = ((x / cell).floor(), (y / cell).floor());
-        if !(cx.is_finite() && cy.is_finite()) {
-            return None;
-        }
-        Some(Group::new(
-            name,
-            Key::Str(format!("{}:{}", cx as i64, cy as i64).as_str().into()),
-        ))
+        let (cx, cy) = cell_coordinates(x, y, cell, r)?;
+        Some(Group::new(name, Key::Str(format!("{cx}:{cy}").as_str().into())))
     }
 
-    fn assign_spatial(&self, id: &Identity, r: &mut Record) {
+    fn assign_spatial(&self, id: &Identity, before: Option<&Record>, r: &mut Record) {
         for (name, (types, x, y, cell)) in &self.spatial {
             if !types.iter().any(|t| t == id.ty.as_str()) {
+                continue;
+            }
+            if r.version != 0
+                && before.is_some_and(|old| {
+                    old.groups == r.groups
+                        && old.fields.get(x) == r.fields.get(x)
+                        && old.fields.get(y) == r.fields.get(y)
+                })
+            {
                 continue;
             }
             let want = Self::spatial_group(name, x, y, *cell, r);
@@ -300,6 +334,10 @@ impl Views {
     /// Rifiuta `JOIN`, `LEAVE` e `MOVE` espliciti su un gruppo a chiave: la
     /// sua appartenenza segue il campo.
     pub fn check_keyed(&self, id: &Identity, before: Option<&Record>, after: &Record) -> Result<()> {
+        self.worlds.check(id, before, after)?;
+        if before.is_some_and(|r| r.groups == after.groups) {
+            return Ok(());
+        }
         let family =
             |name: &str, r: &Record| -> Vec<Group> { r.groups.iter().filter(|g| g.name == name).cloned().collect() };
         for name in self.hierarchy.inherited(id.ty.as_str()) {
@@ -368,8 +406,9 @@ impl Views {
 
     pub fn classify(&self, id: &Identity, before: Option<&Record>, r: &mut Record) {
         self.assign_keyed(id, r);
+        self.worlds.assign(id, before, r);
         if !self.spatial.is_empty() {
-            self.assign_spatial(id, r);
+            self.assign_spatial(id, before, r);
         }
         if let Some(fields) = self.rules.get(id.ty.as_str()) {
             for (field, rules) in fields {
@@ -388,26 +427,36 @@ impl Views {
         }
     }
 
-    pub fn index(&mut self, id: &Identity, r: &Record, add: bool) {
-        if add {
+    /// Aggiorna solo gli indici che hanno cambiato chiave. Il tipo
+    /// dell'identità resta invariato durante una modifica.
+    pub fn index(&mut self, id: &Identity, before: Option<&Record>, after: Option<&Record>) {
+        if before.is_none() && after.is_some() {
             self.types.entry(id.ty.to_string()).or_default().insert(id.clone());
-        } else if let Some(ids) = self.types.get_mut(id.ty.as_str()) {
-            ids.remove(id);
-            if ids.is_empty() {
-                self.types.remove(id.ty.as_str());
+        } else if after.is_none() {
+            if let Some(ids) = self.types.get_mut(id.ty.as_str()) {
+                ids.remove(id);
+                if ids.is_empty() {
+                    self.types.remove(id.ty.as_str());
+                }
             }
         }
         if let Some(indexes) = self.indexes.get_mut(id.ty.as_str()) {
             for (field, index) in indexes {
-                if let Some(k) = Self::index_key(field, r) {
-                    if add {
-                        index.rows.entry(k).or_default().insert(id.clone());
-                    } else if let Some(ids) = index.rows.get_mut(&k) {
+                if let (Some(a), Some(b)) = (before, after) {
+                    if field.iter().all(|f| a.fields.get(f) == b.fields.get(f)) {
+                        continue;
+                    }
+                }
+                if let Some(k) = before.and_then(|r| Self::index_key(field, r)) {
+                    if let Some(ids) = index.rows.get_mut(&k) {
                         ids.remove(id);
                         if ids.is_empty() {
                             index.rows.remove(&k);
                         }
                     }
+                }
+                if let Some(k) = after.and_then(|r| Self::index_key(field, r)) {
+                    index.rows.entry(k).or_default().insert(id.clone());
                 }
             }
         }
@@ -599,6 +648,7 @@ impl Database {
     pub(super) fn stage_groups(
         &self,
         groups: Vec<crate::ast::KeyedDecl>,
+        worlds: Vec<crate::ast::WorldDecl>,
         actors: &[crate::ast::ActorDecl],
     ) -> Result<(Vec<Change>, Edits, hierarchy::Hierarchy)> {
         self.validate_keyed(&groups)?;
@@ -606,10 +656,15 @@ impl Database {
             keyed: self.views.keyed.clone(),
             within: self.views.within.clone(),
             actors: self.views.actors.clone(),
+            worlds: self.views.worlds.clone(),
             ..Default::default()
         };
         let mut edits = Edits::new();
+        let affected = next.worlds.stage(self, worlds, &mut edits)?;
         for d in groups {
+            if next.worlds.contains(&d.name) {
+                return Err(fail("already_exists", format!("`{}` is a world", d.name)));
+            }
             if next.within.get(&d.name) != d.within.as_ref() {
                 if let Some(parent) = &d.within {
                     next.within.insert(d.name.clone(), parent.clone());
@@ -652,17 +707,32 @@ impl Database {
             .revision
             .checked_add(1)
             .ok_or_else(|| fail("overflow", "revision exhausted"))?;
+        let regroup = edits.keys().any(|slot| !matches!(slot, Slot::World(_)));
         for (ty, ids) in &self.views.types {
-            if !self.views.keyed_by_type.contains_key(ty) && !next.keyed_by_type.contains_key(ty) {
+            if !affected.contains(ty)
+                && (!regroup || (!self.views.keyed_by_type.contains_key(ty) && !next.keyed_by_type.contains_key(ty)))
+            {
                 continue;
             }
             for id in ids {
                 let current = &self.objects[id];
+                if let Some(clocks) = self.actors.clocks.get(id) {
+                    for (field, timer) in clocks {
+                        if matches!(timer, actors::FieldTimer::Remove(_)) {
+                            next.check_timer_key(ty, field)?;
+                        }
+                    }
+                }
                 let mut after = current.clone();
                 after
                     .groups
                     .retain(|group| !self.views.in_family(ty, &group.name) || next.in_family(ty, &group.name));
                 next.assign_keyed(id, &mut after);
+                if affected.contains(ty) {
+                    self.views.worlds.clear(ty, &mut after);
+                    next.worlds.require_keys(id, &after)?;
+                    next.worlds.assign(id, None, &mut after);
+                }
                 after.version = rev;
                 changes.push(Change {
                     identity: id.clone(),
@@ -675,8 +745,8 @@ impl Database {
         for change in &changes {
             let before = change.before.as_ref().unwrap();
             let after = change.after.as_ref().unwrap();
-            let old = self.views.owners(&change.identity, before)?;
-            let new = next.owners(&change.identity, after)?;
+            let old = self.views.owner(&change.identity, before)?;
+            let new = next.owner(&change.identity, after)?;
             if old != new || after.groups != before.groups {
                 self.actors.guard(&change.identity, None)?;
                 for owner in old.iter().chain(&new) {

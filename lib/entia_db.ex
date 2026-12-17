@@ -36,6 +36,7 @@ defmodule EntiaDB do
   @type plan :: reference()
   @type key :: integer() | String.t()
   @type identity :: {:object, String.t(), key()}
+  @type actor :: {:actor, atom() | String.t(), key()}
   @type action :: String.t() | atom() | tuple() | plan()
   @type result :: term()
   @type revision :: non_neg_integer()
@@ -53,6 +54,13 @@ defmodule EntiaDB do
       Si recuperano con `EntiaDB.Cache.fetch/2`. Vedi `cache/3`.
     * `:persistent_history` — salva la finestra di replay, ereditata alle
       aperture successive. Disattivata sui nuovi file, `false` rimuove lo storico salvato.
+    * `:wal` — `true` sincronizza un registro append-only con checkpoint su
+      redb a 4 MiB. Un intero positivo imposta la soglia in byte. Il valore
+      predefinito `false` scrive direttamente in redb. La riapertura recupera
+      sempre il WAL attivo. Conservare il file `.wal` accanto al database.
+      I commit `DURABLE` attendono la sincronizzazione del registro.
+      `DEFINE WORLD ... PERSIST BUFFERED 50 MS END` pubblica in RAM prima
+      del flush. Un arresto può perdere le modifiche ancora in attesa.
     * `:persistence` — modalità per tipo, ad esempio `[session: :memory, sensor: {:buffered, 100}]`
     * `:history` — numero massimo di commit conservati nell'anello in RAM
       dell'istanza (predefinito 256). Con `0` rimangono attive le notifiche
@@ -186,7 +194,7 @@ defmodule EntiaDB do
 
   Riconosce automaticamente gzip. Conserva `db_id`, politiche di persistenza e
   scadenze. Accetta `:namespace`, `:history` (o `:log_retention`),
-  `:persistent_history` e `:temporal_interval`, come `open/2`.
+  `:persistent_history`, `:wal` e `:temporal_interval`, come `open/2`.
 
       {:ok, revision} = EntiaDB.backup(db, "backups/logistics.redb")
       {:ok, restored} = EntiaDB.restore("backups/logistics.redb", "data/restored.redb")
@@ -257,6 +265,50 @@ defmodule EntiaDB do
   @doc "Serializza un termine in ETF per un campo opaco. Il core conserva solo i byte."
   @spec etf(term()) :: {:bytes, binary()}
   def etf(value), do: bytes(:erlang.term_to_binary(value))
+
+  @doc "Riferimento locale a un processo, pronto per un campo binario o un messaggio."
+  @spec pid(pid()) :: {:bytes, binary()}
+  def pid(process), do: bytes(encode_pid(process))
+
+  @doc """
+  Codifica un PID locale per la sessione corrente dell'applicazione EntiaDB.
+  Usare `pid/1` per salvarlo. L'indirizzo stabile rimane l'identità dell'attore.
+  """
+  @spec encode_pid(pid()) :: binary()
+  def encode_pid(process) when is_pid(process) and node(process) == node() do
+    data = :erlang.term_to_binary(process)
+    <<"EP", 1, pid_tag(data)::binary, data::binary>>
+  end
+
+  @doc """
+  Decodifica solo riferimenti locali integri con processo ancora vivo.
+  Un riavvio dell'applicazione invalida i riferimenti precedenti.
+  Un PID può terminare anche subito dopo la verifica.
+  """
+  @spec decode_pid(term()) :: {:ok, pid()} | {:error, :stale_pid | :invalid_pid}
+  def decode_pid({:bytes, data}) when is_binary(data), do: decode_pid(data)
+
+  def decode_pid(<<"EP", 1, tag::binary-size(16), 131, 88, rest::binary>>)
+      when byte_size(rest) <= 2048 do
+    data = <<131, 88, rest::binary>>
+
+    # Prima di decodificare ETF, verifica che sia stato prodotto qui da encode_pid/1.
+    with true <- :crypto.hash_equals(tag, pid_tag(data)),
+         process when is_pid(process) and node(process) == node() <-
+           :erlang.binary_to_term(data, [:safe]),
+         true <- Process.alive?(process) do
+      {:ok, process}
+    else
+      _ -> {:error, :stale_pid}
+    end
+  end
+
+  def decode_pid(_), do: {:error, :invalid_pid}
+
+  defp pid_tag(data) do
+    key = :persistent_term.get({__MODULE__, :pid_key})
+    :crypto.macN(:hmac, :sha256, key, data, 16)
+  end
 
   @doc "Costruisce un'identità da passare come parametro."
   @spec object(String.t() | atom(), key()) :: identity()
@@ -432,12 +484,24 @@ defmodule EntiaDB do
   end
 
   @doc """
-  Legge un oggetto. Con `ref: true` restituisce un `EntiaDB.Ref`, altrimenti
+  Legge un oggetto o l'unico `STATE` di un attore.
+  Con `ref: true` restituisce un `EntiaDB.Ref`, altrimenti
   la mappa dei campi. fields: limita la proiezione. delivery: :binary restituisce ETF.
   """
-  @spec get(db(), identity(), keyword()) ::
+  @spec get(db(), identity() | actor(), keyword()) ::
           {:ok, map() | reference() | binary()} | {:error, Error.t()}
-  def get(db, {:object, type, id}, opts \\ []) do
+  def get(db, target, opts \\ [])
+
+  def get(db, {:actor, name, key} = actor, []) when is_atom(name) or is_binary(name) do
+    case Native.try_read(db, :actor, to_string(name), key) do
+      :retry -> get_actor(db, actor, [])
+      result -> result
+    end
+  end
+
+  def get(db, {:actor, _, _} = actor, opts), do: get_actor(db, actor, opts)
+
+  def get(db, {:object, type, id}, opts) do
     if opts[:delivery] == :binary do
       with {:ok, rows, _} <-
              snapshot(db, object(type, id), Keyword.take(opts, [:delivery, :fields])) do
@@ -452,6 +516,10 @@ defmodule EntiaDB do
     else
       get_object(db, type, id, opts)
     end
+  end
+
+  defp get_actor(db, actor, opts) do
+    with {:ok, [object]} <- read(db, {:state_target, actor}), do: get(db, object, opts)
   end
 
   defp get_object(db, type, id, []) do
@@ -509,7 +577,7 @@ defmodule EntiaDB do
   La sottoscrizione termina con `unsubscribe/1`, `close/1` o alla morte del
   processo sottoscrittore.
   """
-  @spec subscribe(db(), String.t() | tuple(), keyword()) ::
+  @spec subscribe(db(), String.t() | tuple() | EntiaDB.World.t(), keyword()) ::
           {:ok, Subscription.t()} | {:error, Error.t()}
   def subscribe(db, selector, opts \\ []) do
     with {:ok, {cache, opts}} <- checked(fn -> subscription_options(opts) end) do
@@ -561,7 +629,7 @@ defmodule EntiaDB do
       EntiaDB.Cache.get(sector, :fleet, "F1")
       EntiaDB.unsubscribe(sector)
   """
-  @spec cache(db(), String.t() | tuple() | atom(), keyword()) ::
+  @spec cache(db(), String.t() | tuple() | atom() | EntiaDB.World.t(), keyword()) ::
           {:ok, Subscription.t()} | {:error, Error.t()}
   def cache(db, selector, opts \\ []),
     do: subscribe(db, selector, Keyword.put(opts, :cache, :ets))
@@ -697,6 +765,8 @@ defmodule EntiaDB do
 
   @doc """
   Applica operazioni su più oggetti in un unico commit e restituisce la revisione.
+  Per `:expect`, `:put`, `:patch` e `:delete` un attore con un solo `STATE`
+  indirizza quel record. `:send` e `:ack` operano sulla sua mailbox.
 
     * `{:expect, identity, version}` richiede la versione letta (`nil`: l'oggetto
       non deve esistere). I controlli valgono sullo stato confermato e
@@ -706,6 +776,7 @@ defmodule EntiaDB do
       revisione del commit. È consentito un solo append per tipo e commit.
     * `{:patch, identity, fields}` aggiorna alcuni campi;
     * `{:delete, identity}` cancella l'oggetto, se esiste.
+    * `{:emit, name, fields}` emette un evento EAL e ne applica le regole e le scadenze.
 
   Un controllo fallito restituisce `:revision_conflict` senza scrivere nulla.
   Indici unici, regole e sottoscrizioni si comportano come per `execute/3`.
@@ -720,18 +791,13 @@ defmodule EntiaDB do
   @spec write(db() | authority(), [tuple()], keyword()) :: {:ok, revision()} | {:error, Error.t()}
   def write(db, ops, opts) when is_list(ops) do
     {db, grants} = authority(db)
-    acked = for {:ack, %EntiaDB.Message{} = message} <- ops, do: message
     # Confermare un messaggio presenta anche la lease con cui è arrivato.
-    grants = Enum.uniq(grants ++ Enum.map(acked, &{&1.lease.object, &1.lease.token}))
+    acked = for {:ack, %EntiaDB.Message{lease: lease}} <- ops, do: {lease.object, lease.token}
+    grants = Enum.uniq(grants ++ acked)
 
     with {:ok, config} <- checked(fn -> Keyword.validate!(opts, atomic: true) end),
          {:ok, ops} <- checked(fn -> Enum.map(ops, &write_op/1) end),
          {:ok, revision, _} <- command(db, {:write, ops, config[:atomic], grants}) do
-      Enum.each(acked, &EntiaDB.Runtime.acked(&1.lease, &1.id))
-
-      if Enum.any?(ops, &(elem(&1, 0) in [:send, :schedule])),
-        do: EntiaDB.Runtime.wake(db)
-
       {:ok, revision}
     end
   end
@@ -780,6 +846,7 @@ defmodule EntiaDB do
      opts[:priority], opts[:require]}
   end
 
+  defp write_op({:emit, name, fields}), do: {:emit, name, Map.new(fields)}
   defp write_op(op), do: op
 
   @typedoc "Una lease o più lease dello stesso database: l'autorità di chi scrive."
@@ -834,6 +901,30 @@ defmodule EntiaDB do
              {:dynamic, name, Keyword.fetch!(opts, :type), op, field, value}
            end) do
       command(db, cmd)
+    end
+  end
+
+  @doc """
+  Apre un selettore per un'istanza di `DEFINE WORLD`. Legge il catalogo una
+  volta, senza caricare i membri. Dopo una ridefinizione riaprire il selettore
+  per usare la nuova griglia.
+
+      {:ok, world} = EntiaDB.world(db, :universe, 7)
+      {:ok, ids} = EntiaDB.members(db, world)
+      {:ok, sub} = EntiaDB.subscribe(db, EntiaDB.World.cell(world, 10, -5))
+  """
+  @spec world(db(), atom() | String.t(), key()) :: {:ok, EntiaDB.World.t()} | {:error, Error.t()}
+  def world(db, name, key) do
+    with {:ok, grid} <- read(db, {:world, {:group, name, key}}) do
+      {:ok,
+       %EntiaDB.World{
+         name: to_string(name),
+         key: key,
+         by: grid["by"],
+         x: grid["x"],
+         y: grid["y"],
+         cell_size: grid["cell"]
+       }}
     end
   end
 
@@ -1016,12 +1107,39 @@ defmodule EntiaDB do
              {:temporal, target, field, Keyword.fetch!(opts, :initial),
               Keyword.fetch!(opts, :rate), ms, opts[:min], opts[:max], opts[:start_at]}
            end) do
-      timed(db, cmd)
+      timer(db, cmd)
     end
   end
 
-  @doc "Imposta la durata in millisecondi. nil annulla la scadenza."
-  def ttl(db, target, ms), do: timed(db, {:ttl, target, ms})
+  @doc """
+  Scrive un campo opzionale e ne programma la rimozione nello stesso commit.
+  Accetta una durata in millisecondi oppure `until: {:event, nome, campo, chiave}`.
+  Senza la chiave esplicita il confronto usa l'identità del bersaglio.
+  Cambiare il valore annulla la scadenza.
+  """
+  def temporary(db, target, field, value, lifetime),
+    do: timer(db, {:temporary, target, field, value, deadline(lifetime)})
+
+  @doc """
+  Rimuove l'oggetto alla scadenza in millisecondi o al verificarsi di un evento
+  come in `temporary/5`. `nil` annulla la scadenza individuale, salvo per
+  un attore con durata temporale obbligatoria.
+  """
+  def ttl(db, target, lifetime), do: timer(db, {:ttl, target, deadline(lifetime)})
+
+  defp deadline(until: event) when is_tuple(event), do: event
+  defp deadline(value), do: value
+
+  @doc """
+  Emette un evento EAL nella stessa transazione delle regole e scadenze attivate.
+  Per includere altre modifiche usare `{:emit, nome, campi}` in `write/2`.
+  """
+  def emit(db, name, fields \\ %{}), do: write(db, [{:emit, name, fields}])
+
+  defp timer(db, cmd) do
+    {db, grants} = authority(db)
+    timed(db, Tuple.insert_at(cmd, tuple_size(cmd), grants))
+  end
 
   @doc """
   Accoda un comando a un oggetto oppure ai membri attuali di un selettore.
@@ -1036,7 +1154,6 @@ defmodule EntiaDB do
   # della sua mailbox.
   def send(db, {:actor, _, _} = target, name, payload, opts) do
     with {:ok, revision} <- write(db, [{:send, target, name, payload, opts}]) do
-      EntiaDB.Runtime.wake(db)
       {:ok, nil, revision}
     end
   end
@@ -1056,6 +1173,39 @@ defmodule EntiaDB do
       timed(db, cmd)
     end
   end
+
+  @doc """
+  Avvisa quando una mailbox di attore senza lease ha messaggi dovuti.
+  Un lavoratore per famiglia invoca `activate.({:actor, family, key})`. La
+  callback deve avviare o svegliare il proprietario e tornare rapidamente.
+  Gli avvisi possono ripetersi fino alla claim. Solo la lease consegna i messaggi.
+
+  La registrazione è locale al database aperto. Registrarla di nuovo dopo
+  la riapertura recupera anche il lavoro scaduto mentre il DB era chiuso.
+  """
+  @spec on_ready(db(), atom() | String.t(), (tuple() -> term())) ::
+          {:ok, pid()} | {:error, term()}
+  def on_ready(db, family, activate)
+      when (is_atom(family) or is_binary(family)) and is_function(activate, 1) do
+    DynamicSupervisor.start_child(
+      EntiaDB.Workers,
+      {EntiaDB.Runtime.Ready, {db, family, activate}}
+    )
+  end
+
+  @doc "Interrompe gli avvisi di una famiglia senza modificare le mailbox."
+  def off_ready(db, family) do
+    if pid = EntiaDB.Runtime.lookup(db, {:ready, to_string(family)}), do: GenServer.stop(pid)
+    :ok
+  end
+
+  @doc "PID della lease attiva, oppure nil. La ricerca non avvia il runtime."
+  @spec lease_owner(db(), tuple()) :: pid() | nil
+  def lease_owner(db, target), do: EntiaDB.Runtime.lease_owner(db, target)
+
+  @doc false
+  def valid_lease?(%EntiaDB.Lease{} = lease),
+    do: match?({:ok, _}, read(lease.db, {:check_lease, lease.object, lease.token}))
 
   @doc "Acquisisce una lease e consegna al processo un comando per volta. Durata predefinita 30 s."
   def claim(db, target, pid \\ self(), opts \\ []) do
@@ -1111,32 +1261,29 @@ defmodule EntiaDB do
     end
   end
 
-  @doc "Associa un piano EAL al tipo e al comando. I parametri sono $self e i campi del messaggio."
+  @doc """
+  Associa un piano EAL al tipo o a `{:actor, famiglia}` e al comando.
+  Per un attore `$self` indica l'unico `STATE` e `$actor_key` la chiave del destinatario.
+  Gli altri parametri provengono dal messaggio.
+  """
   def on_message(db, type, name, eal), do: command(db, {:handler, type, name, eal})
 
   @doc "Esegue il gestore registrato e conferma il messaggio nello stesso commit."
   def handle(%EntiaDB.Message{lease: lease, id: id}, opts \\ []) do
-    with {:ok, _, _} = result <-
-           command(
-             lease.db,
-             {:ack, lease.object, lease.token, id, nil, Keyword.get(opts, :repeat, true)}
-           ) do
-      EntiaDB.Runtime.acked(lease, id)
-      result
-    end
+    command(
+      lease.db,
+      {:ack, lease.object, lease.token, id, nil, Keyword.get(opts, :repeat, true)}
+    )
   end
 
   @doc "Applica la patch e rimuove il messaggio in un unico commit durevole."
   def ack(%EntiaDB.Message{lease: lease, id: id}, opts \\ []) do
-    with {:ok, _, _} = result <-
-           command(
-             lease.db,
-             {:ack, lease.object, lease.token, id, Map.new(Keyword.get(opts, :update, %{})),
-              Keyword.get(opts, :repeat, true)}
-           ) do
-      EntiaDB.Runtime.acked(lease, id)
-      result
-    end
+    update = Map.new(Keyword.get(opts, :update, %{}))
+
+    command(
+      lease.db,
+      {:ack, lease.object, lease.token, id, update, Keyword.get(opts, :repeat, true)}
+    )
   end
 
   @doc "Conferma i messaggi elaborati su una sottoscrizione con max_pending."
@@ -1169,6 +1316,7 @@ defmodule EntiaDB do
     end
   end
 
+  defp selector(%EntiaDB.World{name: name, key: key}), do: {:group, name, key}
   defp selector({:intersection, groups}), do: {:intersection, Enum.map(groups, &selector/1)}
   defp selector({:relation, target, kind}), do: {:relation, target, kind, :outgoing}
 
@@ -1215,7 +1363,7 @@ defmodule EntiaDB do
     end
   end
 
-  @doc "Rende durevoli le scritture buffered ancora in attesa."
+  @doc "Rende durevoli le scritture buffered ed esegue il checkpoint del WAL su redb."
   def flush(db), do: command(db, {:flush})
 
   @doc "Valida una definizione EAL e ne conserva il sorgente. Il piano si ricostruisce alla riapertura."

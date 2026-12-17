@@ -452,6 +452,22 @@ impl<'a, S: ReadState> Tx<'a, S> {
         Ok(())
     }
 
+    /// Una scadenza causata da un evento è una normale scrittura della
+    /// transazione. Ripetere l'evento su un bersaglio assente non ha effetti.
+    pub(crate) fn expire(&mut self, id: &Identity, field: Option<&str>) -> Result<bool> {
+        self.charge(1)?;
+        let Some(row) = self.read(id) else { return Ok(false) };
+        if let Some(field) = field {
+            if !row.fields.contains_key(field) {
+                return Ok(false);
+            }
+            Arc::make_mut(&mut self.write(id)?.fields).remove(field);
+        } else {
+            self.delete_object(id.clone())?;
+        }
+        Ok(true)
+    }
+
     fn put(&mut self, identity: &Identity, fields: &Fields) -> Result<()> {
         check_field_count(fields)?;
         match self.read(identity) {
@@ -507,6 +523,20 @@ impl<'a, S: ReadState> Tx<'a, S> {
                 Some(_) => self.delete_object(identity.clone()),
                 None => Ok(()),
             },
+            WriteOp::Emit(name, payload) => {
+                if self.events.len() >= limits::MAX_EVENTS {
+                    return Err(exec_err("limit_exceeded", "too many events"));
+                }
+                check_field_count(payload)?;
+                self.events.push(Event {
+                    name: name.clone(),
+                    fields: payload
+                        .iter()
+                        .map(|(field, value)| (field.to_string(), value.clone()))
+                        .collect(),
+                });
+                Ok(())
+            }
             WriteOp::Send(identity, name, payload, delay) => {
                 // Gli attori non sono oggetti: il database ne verifica la dichiarazione.
                 if !identity.ty.as_str().starts_with(crate::db::ACTOR) {

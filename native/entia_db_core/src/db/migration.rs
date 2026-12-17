@@ -58,11 +58,13 @@ impl Database {
         }
         for id in self.views.types.get(ty).into_iter().flatten() {
             if let Some(clocks) = self.actors.clocks.get(id) {
-                for f in clocks.keys() {
+                for (f, timer) in clocks {
                     if drop.contains(f)
                         || rename.contains_key(f)
                         || rename.values().any(|v| v == f)
-                        || schema.get(f).is_some_and(|kind| kind != "number")
+                        || schema
+                            .get(f)
+                            .is_some_and(|kind| kind != "number" || matches!(timer, actors::FieldTimer::Remove(_)))
                     {
                         return Err(fail("invalid_param", "cannot change a temporal field"));
                     }

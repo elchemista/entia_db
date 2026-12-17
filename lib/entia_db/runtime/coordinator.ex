@@ -47,7 +47,11 @@ defmodule EntiaDB.Runtime.Coordinator do
     if s.timer, do: :erlang.cancel_timer(s.timer)
 
     case EntiaDB.Native.execute(s.db, :due, nil) do
-      {:ok, {partitions, mail, actions, flush, leases}} ->
+      {:ok, {partitions, mail, actions, flush, leases, activate}} ->
+        Enum.each(activate, fn family ->
+          if pid = Runtime.lookup(s.db, {:ready, family}), do: GenServer.cast(pid, :wake)
+        end)
+
         Enum.each(partitions, fn index ->
           if pid = Runtime.lookup(s.db, {:partition, index}), do: Partition.work(pid)
         end)
@@ -60,7 +64,10 @@ defmodule EntiaDB.Runtime.Coordinator do
           |> Enum.filter(&(is_integer(&1) and &1 > 0))
           |> Enum.min(fn -> nil end)
 
-        idle = partitions == [] and leases == 0 and is_nil(later) and actions != 0 and flush != 0
+        idle =
+          activate == [] and partitions == [] and leases == 0 and is_nil(later) and actions != 0 and
+            flush != 0
+
         timer = if later, do: :erlang.start_timer(min(later, 4_294_967_295), self(), :tick)
         # I worker segnalano la fine del lavoro con un nuovo risveglio.
         {:noreply, %{s | timer: timer, idle: idle_timer(s, idle)}}
@@ -85,7 +92,7 @@ defmodule EntiaDB.Runtime.Coordinator do
     Registry.unregister(EntiaDB.Processes, {s.db, :runtime})
 
     case EntiaDB.Native.execute(s.db, :due, nil) do
-      {:ok, {[], nil, nil, nil, 0}} ->
+      {:ok, {[], nil, nil, nil, 0, []}} ->
         {:stop, :normal, s}
 
       {:ok, _} ->

@@ -94,6 +94,31 @@ fn positive(t: &Term) -> Result<i64> {
     }
     Ok(n)
 }
+
+fn expiry(term: &Term, id: &Identity, timed: fn(i64) -> Definition) -> Result<Definition> {
+    if let Term::Tuple(parts) = term {
+        let [tag, event, by, key @ ..] = parts.as_slice() else {
+            return Err(invalid("expected an event and key field"));
+        };
+        if !tag.is_atom("event") || key.len() > 1 {
+            return Err(invalid("expected {:event, name, field[, key]}"));
+        }
+        let key = match key.first() {
+            Some(value) => crate::Key::from_value(&scalar(value)?)?,
+            None => id.id.clone(),
+        };
+        return Ok(Definition::UntilEvent(catalog::EventKey {
+            event: name(event)?,
+            by: name(by)?,
+            key,
+        }));
+    }
+    let at = now()
+        .checked_add(positive(term)?)
+        .ok_or_else(|| invalid("lifetime overflow"))?;
+    Ok(timed(at))
+}
+
 fn names(t: &Term) -> Result<BTreeMap<String, String>> {
     let mut m = BTreeMap::new();
     for (from, to) in decode::pairs(t, "fields")? {
@@ -131,7 +156,7 @@ fn fields(t: &Term) -> Result<Fields> {
     Ok(m)
 }
 
-fn write_op(t: &Term) -> Result<super::WriteOp> {
+fn write_op(db: &Database, t: &Term) -> Result<super::WriteOp> {
     use super::WriteOp;
     let Term::Tuple(items) = t else {
         return Err(invalid("expected a write operation tuple"));
@@ -139,16 +164,18 @@ fn write_op(t: &Term) -> Result<super::WriteOp> {
     let Some((kind, args)) = items.split_first() else {
         return Err(invalid("empty write operation"));
     };
+    let state = |t| db.state_target(decode::identity(t)?);
     match (kind.as_name(), args) {
         (Some("append"), [ty, map]) => Ok(WriteOp::Append(name(ty)?, fields(map)?)),
-        (Some("expect"), [id, Term::Nil]) => Ok(WriteOp::Expect(decode::identity(id)?, None)),
+        (Some("expect"), [id, Term::Nil]) => Ok(WriteOp::Expect(state(id)?, None)),
         (Some("expect"), [id, version]) => {
             let v = u64::try_from(integer(version)?).map_err(|_| invalid("negative version"))?;
-            Ok(WriteOp::Expect(decode::identity(id)?, Some(v)))
+            Ok(WriteOp::Expect(state(id)?, Some(v)))
         }
-        (Some("put"), [id, map]) => Ok(WriteOp::Put(decode::identity(id)?, fields(map)?)),
-        (Some("patch"), [id, map]) => Ok(WriteOp::Patch(decode::identity(id)?, fields(map)?)),
-        (Some("delete"), [id]) => Ok(WriteOp::Delete(decode::identity(id)?)),
+        (Some("put"), [id, map]) => Ok(WriteOp::Put(state(id)?, fields(map)?)),
+        (Some("patch"), [id, map]) => Ok(WriteOp::Patch(state(id)?, fields(map)?)),
+        (Some("delete"), [id]) => Ok(WriteOp::Delete(state(id)?)),
+        (Some("emit"), [n, map]) => Ok(WriteOp::Emit(name(n)?, fields(map)?)),
         (Some("send"), [id, n, map, delay]) => Ok(WriteOp::Send(
             decode::identity(id)?,
             name(n)?,
@@ -165,7 +192,7 @@ fn write_op(t: &Term) -> Result<super::WriteOp> {
             };
             let decl = crate::ast::ScheduleDecl {
                 action: name(action)?,
-                target: decode::identity(target)?,
+                target: state(target)?,
                 key: match key {
                     Term::Nil => None,
                     k => Some(name(k)?),
@@ -212,7 +239,7 @@ impl Database {
             Some(t) => decode::grants(t)?,
             None => Grants::default(),
         };
-        let ops = ops.iter().map(write_op).collect::<Result<Vec<_>>>()?;
+        let ops = ops.iter().map(|op| write_op(self, op)).collect::<Result<Vec<_>>>()?;
         Ok(Some((ops, relaxed, grants)))
     }
 
@@ -262,6 +289,13 @@ impl Database {
             return Err(invalid("empty command"));
         };
         match (tag.as_name(), args) {
+            (Some("state_target"), [target]) => {
+                Ok(Reply::Identities(vec![self.state_target(decode::identity(target)?)?]))
+            }
+            (Some("check_lease"), [target, Term::Str(token)]) => {
+                self.actors.authorize(&decode::identity(target)?, token)?;
+                Ok(Reply::Done)
+            }
             (Some("fetch"), [ty, Term::List(keys)]) => {
                 let ty = crate::compact::Name::intern(&name(ty)?);
                 let rows = keys
@@ -320,6 +354,22 @@ impl Database {
                     .cloned();
                 Ok(Reply::Records(ids.map(|id| self.record_row(id)).collect()))
             }
+            (Some("world"), [selector]) => {
+                let group = decode::group_key(selector)?;
+                let world = self
+                    .views
+                    .worlds
+                    .get(&group.name)
+                    .ok_or_else(|| fail("not_found", "unknown world definition"))?;
+                let mut fields = Fields::default();
+                fields.insert("by", Value::str(&world.field));
+                if let Some(grid) = &world.grid {
+                    fields.insert("x", Value::str(&grid.x));
+                    fields.insert("y", Value::str(&grid.y));
+                    fields.insert("cell", Value::Float(grid.cell));
+                }
+                Ok(Reply::Fields(fields))
+            }
             (Some("actor_members"), [target]) => Ok(Reply::Identities(self.actor_members(&decode::identity(target)?)?)),
             (Some("owner"), [target]) => {
                 let owner = self.owner_of(&decode::identity(target)?)?;
@@ -354,12 +404,15 @@ impl Database {
                 Ok(Reply::Rows(self.snapshot(decode::watch(selector, opts)?, delivery)?))
             }
             (Some("members"), [group]) => {
-                let group = decode::group_key(group)?;
+                let (group, ty) = decode::group_selector(group)?;
                 self.view_revision(&Selector::Group {
                     group: group.clone(),
                     ty: None,
                 })?;
-                Ok(Reply::Identities(self.members(&group)))
+                Ok(Reply::Identities(Self::collect_ids(
+                    self.groups.get(&group),
+                    ty.as_deref(),
+                )))
             }
             (Some("at"), [target, revision]) => {
                 let id = decode::identity(target)?;
@@ -427,6 +480,23 @@ impl Database {
         })
     }
 
+    fn timer_target(&self, target: &Term, leases: &[Term]) -> Result<(Identity, Grants)> {
+        let grants = match leases {
+            [] => Grants::default(),
+            [terms] => decode::grants(terms)?,
+            _ => return Err(invalid("expected a list of leases")),
+        };
+        self.authorize(&grants)?;
+        let id = self.state_target(decode::identity(target)?)?;
+        // Anche la sola modifica di una scadenza richiede l'autorità sul record.
+        let record = self.existing(&id)?;
+        self.actors.guard(&id, grants.token(&id))?;
+        if let Some(owner) = self.views.owner(&id, record)? {
+            self.actors.guard(&owner, grants.token(&owner))?;
+        }
+        Ok((id, grants))
+    }
+
     pub fn command(&mut self, cmd: &Term) -> Result<(Reply, Vec<Notification>)> {
         self.check_storage()?;
         if self.command_waits(cmd) {
@@ -443,6 +513,7 @@ impl Database {
         let mut changes = Vec::new();
         let mut output = Reply::Done;
         let mut prepared = None;
+        let mut grants = Grants::default();
         match (tag.as_name(), args) {
             (Some("policies"), [pairs]) => {
                 let declarations = decode::pairs(pairs, "persistence")?
@@ -489,10 +560,17 @@ impl Database {
                 edits.insert(Slot::Action(name(n)?), Some(Definition::Action(src.clone())));
             }
             (Some("handler"), [ty, n, Term::Str(src)]) => {
-                edits.insert(
-                    Slot::Handler(name(ty)?, name(n)?),
-                    Some(Definition::Action(src.clone())),
-                );
+                let ty = match ty {
+                    Term::Tuple(pair) if pair.len() == 2 && pair[0].is_atom("actor") => {
+                        let family = name(&pair[1])?;
+                        if !self.views.actors.contains_key(&family) {
+                            return Err(fail("not_found", "unknown actor"));
+                        }
+                        format!("{ACTOR}{family}")
+                    }
+                    _ => name(ty)?,
+                };
+                edits.insert(Slot::Handler(ty, name(n)?), Some(Definition::Action(src.clone())));
             }
             (Some("reaction"), [ty, n, op, field, rhs, Term::Str(src)]) => {
                 let op = name(op)?;
@@ -530,8 +608,11 @@ impl Database {
                 for id in self.views.types.get(&ty).into_iter().flatten() {
                     behavior::check_schema(&schema, &self.objects[id])?;
                     if let Some(clocks) = self.actors.clocks.get(id) {
-                        for field in clocks.keys() {
-                            if schema.get(field).is_some_and(|k| k != "number") {
+                        for (field, timer) in clocks {
+                            if schema
+                                .get(field)
+                                .is_some_and(|k| k != "number" || matches!(timer, actors::FieldTimer::Remove(_)))
+                            {
                                 return Err(invalid("temporal fields require type number"));
                             }
                         }
@@ -549,7 +630,7 @@ impl Database {
             }
             (Some("after_commit"), []) => return self.process_job(),
             // Il worker di persistenza: il flush avviene nella NIF, fuori dal lock.
-            (Some("persist"), []) => return read(Reply::Pending(self.persistence.delay())),
+            (Some("persist"), []) => return read(Reply::Pending(self.flush_delay())),
             (Some("write"), _) => {
                 let (ops, relaxed, grants) = self
                     .decode_write(cmd)?
@@ -628,10 +709,29 @@ impl Database {
                 let (slot, def) = self.aggregate_definition(decl)?;
                 edits.insert(slot, Some(def));
             }
-            (Some("temporal"), [target, f, initial, rate, step, min, max, start]) => {
-                let id = decode::identity(target)?;
+            (Some("temporary"), [target, f, value, ms, leases @ ..]) => {
+                let id;
+                (id, grants) = self.timer_target(target, leases)?;
                 let field = name(f)?;
-                self.actors.guard(&id, None)?;
+                let ty = id.ty.as_str();
+                self.views.check_timer_key(ty, &field)?;
+                if self
+                    .behavior
+                    .schemas
+                    .get(ty)
+                    .is_some_and(|schema| schema.contains_key(&field))
+                    || self.views.unique(ty, &field)
+                {
+                    return Err(invalid("temporary fields must be optional and non-unique"));
+                }
+                let deadline = expiry(ms, &id, Definition::FieldExpiry)?;
+                changes = self.patch(&id, Fields::from([(field.clone(), scalar(value)?)]))?;
+                edits.insert(Slot::Temporal(id, field), Some(deadline));
+            }
+            (Some("temporal"), [target, f, initial, rate, step, min, max, start, leases @ ..]) => {
+                let id;
+                (id, grants) = self.timer_target(target, leases)?;
+                let field = name(f)?;
                 if self
                     .behavior
                     .schemas
@@ -664,18 +764,16 @@ impl Database {
                 changes = self.patch(&id, Fields::from([(field.clone(), clock.sample(now()).0)]))?;
                 edits.insert(Slot::Temporal(id, field), Some(Definition::Temporal(clock)));
             }
-            (Some("ttl"), [target, ms]) => {
-                let id = decode::identity(target)?;
-                self.existing(&id)?;
-                self.actors.guard(&id, None)?;
+            (Some("ttl"), [target, ms, leases @ ..]) => {
+                let id;
+                (id, grants) = self.timer_target(target, leases)?;
                 let expires = if *ms == Term::Nil {
+                    if matches!(self.ephemeral(&id), Some((_, Lifetime::After(_)))) {
+                        return Err(invalid("an ephemeral actor requires a lifetime"));
+                    }
                     None
                 } else {
-                    Some(Definition::Expires(
-                        now()
-                            .checked_add(positive(ms)?)
-                            .ok_or_else(|| invalid("ttl overflow"))?,
-                    ))
+                    Some(expiry(ms, &id, Definition::Expires)?)
                 };
                 edits.insert(Slot::Expires(id), expires);
             }
@@ -758,14 +856,27 @@ impl Database {
                     partition,
                 )?));
             }
+            (Some("watch_ready"), [family, Term::Bool(enabled)]) => {
+                self.watch_ready(&name(family)?, *enabled)?;
+                return read(Reply::Done);
+            }
+            (Some("ready_actors"), [family, limit]) => {
+                let limit = positive(limit)?.min(1024) as usize;
+                return read(Reply::Identities(self.ready_actors(&name(family)?, limit)?));
+            }
             (Some("reset_partition"), [partition]) => {
                 self.reset_partition(u32::try_from(integer(partition)?).map_err(|_| invalid("partition"))?)?;
                 return read(Reply::Done);
             }
             (Some("release"), [target, Term::Str(token)]) => {
                 let id = decode::identity(target)?;
-                self.actors.authorize(&id, token)?;
-                self.actors.release(&id);
+                // Il timer OTP può arrivare dopo la scadenza. Rimuove solo
+                // il proprio token, mai quello di un nuovo proprietario.
+                let valid = self.actors.authorize(&id, token);
+                if self.actors.leases.get(&id).is_some_and(|l| l.token == *token) {
+                    self.actors.release(&id);
+                }
+                valid?;
                 return read(Reply::Done);
             }
             (Some("peek"), [target, Term::Str(token)]) => {
@@ -801,7 +912,28 @@ impl Database {
                 prepared = Some(self.compile_program(slot, def)?);
             }
         }
-        let outcome = self.commit(changes, vec![], edits, Output::None, CommitKind::Strongest)?;
+        // Valida anche eventuali cambiamenti di proprietario o di oggetti figli.
+        // Tick e scadenze già autorizzati usano direttamente commit().
+        if !changes.is_empty() {
+            let rev = self
+                .base_revision()
+                .checked_add(1)
+                .ok_or_else(|| fail("overflow", "revision exhausted"))?;
+            self.assign_groups(&mut changes, rev)?;
+            let tokens = grants.tokens(changes.len());
+            for change in &changes {
+                self.guard_change(change, &tokens)?;
+            }
+        }
+        // Anche cambiare il solo filtro di un evento invalida le proposte
+        // concorrenti, pur lasciando invariata la versione del record.
+        let changed_filter = edits
+            .iter()
+            .any(|(slot, d)| matches!(d, Some(Definition::UntilEvent(_))) || self.actors.event_expiry(slot));
+        let outcome = self.commit_assigned(changes, vec![], edits, Output::None, CommitKind::Strongest)?;
+        if changed_filter {
+            self.catalog_epoch += 1;
+        }
         if let Some(program) = prepared {
             self.install_program(program);
         }

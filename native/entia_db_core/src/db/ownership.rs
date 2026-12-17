@@ -31,19 +31,33 @@ pub(super) fn describe(id: &Identity) -> String {
     }
 }
 
-/// Ogni tipo ha al più un proprietario di scrittura: un solo attore, e una
-/// sola via (`OWNS GROUP` oppure `STATE`).
+pub(super) struct Owner {
+    ty: crate::compact::Name,
+    family: Option<String>,
+}
+
 impl views::Views {
-    pub(super) fn check_single_owner(&self) -> Result<()> {
-        let mut owners = BTreeMap::new();
+    /// Compila l'unico proprietario per tipo al cambio del catalogo. Include
+    /// i tipi che ereditano il gruppo attraverso una catena WITHIN.
+    pub(super) fn compile_owners(&mut self) -> Result<()> {
+        let mut owners = HashMap::new();
         let types: BTreeSet<_> = self.keyed.values().flat_map(|(_, types)| types.iter()).collect();
         for (actor, def) in &self.actors {
-            let owned = types
-                .iter()
-                .copied()
-                .filter(|ty| def.family.as_ref().is_some_and(|family| self.in_family(ty, family)));
-            for ty in owned.chain(&def.state) {
-                if let Some(other) = owners.insert(ty, actor) {
+            let actor_type = crate::compact::Name::intern(&format!("{ACTOR}{actor}"));
+            let groups = def.family.iter().flat_map(|family| {
+                types
+                    .iter()
+                    .copied()
+                    .filter(|ty| self.in_family(ty, family))
+                    .map(|ty| (ty, Some(family.clone())))
+            });
+            for (ty, family) in groups.chain(def.state.iter().map(|ty| (ty, None))) {
+                let owner = Owner {
+                    ty: actor_type.clone(),
+                    family,
+                };
+                if let Some(other) = owners.insert(ty.clone(), owner) {
+                    let other = other.ty.as_str().trim_start_matches(ACTOR);
                     return Err(fail(
                         "already_exists",
                         format!("type `{ty}` would have two write owners (`{other}` and `{actor}`)"),
@@ -51,67 +65,54 @@ impl views::Views {
                 }
             }
         }
+        self.hierarchy.owners = owners;
         Ok(())
     }
 
-    /// Istanze di attori proprietarie del record, una per attore che ne copre
-    /// il tipo. Fallisce se il tipo è posseduto e manca una chiave valida.
-    pub(super) fn owners(&self, id: &Identity, r: &Record) -> Result<Vec<Identity>> {
-        let mut out = Vec::new();
-        for (actor, def) in &self.actors {
-            // Lo stato proprio: `tipo(chiave)` appartiene a `attore(chiave)`.
-            if def.state.iter().any(|t| t == id.ty.as_str()) {
-                out.push(actor_identity(actor, id.id.clone()));
-            }
-            let Some(family) = &def.family else { continue };
-            if !self.in_family(id.ty.as_str(), family) {
-                continue;
-            }
-            // Il gruppo della famiglia, proprio o ereditato dal contenitore.
-            match r.groups.iter().find(|g| g.name == family.as_str()) {
-                Some(g) => out.push(actor_identity(actor, g.key.clone())),
-                None => {
-                    return Err(fail(
-                        "owner_required",
-                        format!("{id} belongs to no `{family}` group: it needs an {actor} owner"),
-                    ))
-                }
-            }
-        }
-        Ok(out)
+    pub(super) fn owner(&self, id: &Identity, r: &Record) -> Result<Option<Identity>> {
+        let Some(owner) = self.hierarchy.owners.get(id.ty.as_str()) else {
+            return Ok(None);
+        };
+        let key = if let Some(family) = &owner.family {
+            let group = r.groups.iter().find(|g| g.name == family.as_str()).ok_or_else(|| {
+                let actor = owner.ty.as_str().trim_start_matches(ACTOR);
+                fail(
+                    "owner_required",
+                    format!("{id} belongs to no `{family}` group: it needs an {actor} owner"),
+                )
+            })?;
+            &group.key
+        } else {
+            &id.id
+        };
+        Ok(Some(Identity::new(&owner.ty, key.clone())))
     }
 }
 
 impl Database {
     /// Il proprietario dell'oggetto, se un attore lo possiede.
     pub fn owner_of(&self, id: &Identity) -> Result<Option<Identity>> {
-        let r = self.existing(id)?;
-        Ok(self.views.owners(id, r)?.into_iter().next())
+        self.views.owner(id, self.existing(id)?)
     }
 
-    /// Ogni modifica rispetta il lease dell'oggetto e quelli dei proprietari
-    /// prima e dopo: un trasferimento richiede entrambi.
-    pub(super) fn guard_change(&self, ch: &Change, grants: &Grants) -> Result<()> {
+    /// Un trasferimento richiede sia il vecchio lease che quello nuovo.
+    pub(super) fn guard_change(&self, ch: &Change, grants: &Tokens<'_>) -> Result<()> {
         if !self.overlay().is_some_and(|o| o.released.contains(&ch.identity)) {
             self.actors.guard(&ch.identity, grants.token(&ch.identity))?;
         }
-        if !self
-            .views
-            .actors
-            .values()
-            .any(|d| d.family.is_some() || !d.state.is_empty())
-        {
+        if self.views.hierarchy.owners.is_empty() {
             return Ok(());
         }
-        let mut owners = BTreeSet::new();
-        if let Some(before) = &ch.before {
-            // Un oggetto precedente all'attore può non avere ancora la chiave.
-            owners.extend(self.views.owners(&ch.identity, before).unwrap_or_default());
-        }
-        if let Some(after) = &ch.after {
-            owners.extend(self.views.owners(&ch.identity, after)?);
-        }
-        for owner in &owners {
+        // Un record precedente alla definizione può non avere ancora la chiave.
+        let old = ch
+            .before
+            .as_ref()
+            .and_then(|r| self.views.owner(&ch.identity, r).ok().flatten());
+        let new = match &ch.after {
+            Some(r) => self.views.owner(&ch.identity, r)?,
+            None => None,
+        };
+        for owner in old.iter().chain(new.iter().filter(|_| old != new)) {
             self.actors.guard(owner, grants.token(owner))?;
         }
         Ok(())
@@ -130,10 +131,15 @@ impl Database {
             if !names.insert(d.name.as_str()) {
                 return Err(fail("duplicate_argument", format!("actor `{}` declared twice", d.name)));
             }
-            if !d.mailbox.valid() {
+            if d.mailbox.is_some_and(|p| !p.valid()) {
                 return Err(fail("invalid_param", "invalid mailbox policy"));
             }
-            for family in d.members.iter().chain(&d.family) {
+            for family in d
+                .members
+                .iter()
+                .filter(|name| !next.worlds.contains(name))
+                .chain(&d.family)
+            {
                 if !next.keyed.contains_key(family) {
                     return Err(fail(
                         "invalid_param",
@@ -181,9 +187,30 @@ impl Database {
                 state: d.state.clone(),
                 members: d.members.clone(),
                 mailbox: d.mailbox,
+                lifetime: d.lifetime.clone(),
             };
             if self.views.actors.get(&d.name) == Some(&def) {
                 continue;
+            }
+            if d.lifetime.is_some() {
+                if d.state.len() != 1 || d.family.is_some() || d.mailbox.is_some_and(|p| p != catalog::Policy::Durable)
+                {
+                    return Err(fail(
+                        "invalid_param",
+                        "EPHEMERAL needs one STATE, durable mail and no OWNS GROUP",
+                    ));
+                }
+                if self.views.types.get(&d.state[0]).is_some_and(|ids| !ids.is_empty()) {
+                    return Err(fail("already_exists", "declare EPHEMERAL before creating instances"));
+                }
+            }
+            if self
+                .views
+                .actors
+                .get(&d.name)
+                .is_some_and(|old| old.lifetime.is_some() || d.lifetime.is_some())
+            {
+                return Err(fail("already_exists", "cannot change an ephemeral actor definition"));
             }
             if self.views.actors.contains_key(&d.name)
                 && self
@@ -197,15 +224,34 @@ impl Database {
             next.actors.insert(d.name.clone(), def.clone());
             edits.insert(
                 Slot::Actor(d.name.clone()),
-                Some(Definition::Actor {
-                    family: def.family,
-                    state: def.state,
-                    members: def.members,
-                    mailbox: def.mailbox,
+                Some(match (def.mailbox, def.lifetime) {
+                    (None, lifetime) => Definition::InheritActor {
+                        family: def.family,
+                        state: def.state,
+                        members: def.members,
+                        lifetime,
+                    },
+                    (_, Some(Lifetime::Until { event, by })) => Definition::EventActor {
+                        state: def.state[0].clone(),
+                        members: def.members,
+                        event,
+                        by,
+                    },
+                    (_, Some(Lifetime::After(lifetime_ms))) => Definition::Ephemeral {
+                        state: def.state[0].clone(),
+                        members: def.members,
+                        lifetime_ms,
+                    },
+                    (Some(mailbox), None) => Definition::Actor {
+                        family: def.family,
+                        state: def.state,
+                        members: def.members,
+                        mailbox,
+                    },
                 }),
             );
         }
-        next.check_single_owner()
+        next.compile_owners()
     }
 
     /// Lease su un oggetto o su un'istanza di attore, riservando sul disco un
@@ -223,14 +269,10 @@ impl Database {
         {
             return Err(fail("lease_busy", "pending batch owns this identity"));
         }
-        match actor_name(&id) {
-            Some(name) if !self.views.actors.contains_key(name) => {
-                return Err(fail("not_found", format!("actor `{name}` is not defined")));
-            }
-            Some(_) => {}
-            None => {
-                self.existing(&id)?;
-            }
+        if actor_name(&id).is_some() {
+            self.check_recipient(&id, &Edits::new(), &BTreeMap::new())?;
+        } else {
+            self.existing(&id)?;
         }
         if let Some(token) = self.actors.claim(id.clone(), ms, renew, partition)? {
             return Ok(token);
@@ -254,27 +296,103 @@ impl Database {
     /// Policy della mailbox per un destinatario attore, `None` per un oggetto.
     pub(super) fn mailbox_policy(&self, id: &Identity) -> Option<catalog::Policy> {
         actor_name(id).map(|name| {
-            self.views
-                .actors
-                .get(name)
-                .map_or(catalog::Policy::Durable, |d| d.mailbox)
+            use catalog::Policy;
+            let Some(d) = self.views.actors.get(name) else {
+                return Policy::Durable;
+            };
+            if let Some(policy) = d.mailbox {
+                return policy;
+            }
+            let policies = &self.persistence.policies;
+            let world = d
+                .members
+                .as_deref()
+                .and_then(|n| self.views.worlds.get(n))
+                .and_then(|w| w.persistence);
+            d.state
+                .iter()
+                .map(|ty| {
+                    let Some(default) = policies.worlds.get(ty).copied().or(world) else {
+                        return Policy::Durable;
+                    };
+                    match policies.types.get(ty).copied().unwrap_or(default) {
+                        Policy::Memory => Policy::Durable,
+                        p => p,
+                    }
+                })
+                .reduce(Policy::strongest)
+                .or(world)
+                .unwrap_or(Policy::Durable)
         })
     }
 
-    /// Un destinatario attore deve essere dichiarato.
-    pub(super) fn check_recipient(&self, id: &Identity) -> Result<()> {
-        match actor_name(id) {
-            Some(name) if !self.views.actors.contains_key(name) => {
-                Err(fail("not_found", format!("actor `{name}` is not defined")))
+    /// Un indirizzo con STATE singolo può fungere da bersaglio di $self e timer.
+    pub(super) fn state_target(&self, id: Identity) -> Result<Identity> {
+        let Some(name) = actor_name(&id) else { return Ok(id) };
+        Ok(Identity::new(self.state_type(name)?, id.id))
+    }
+
+    /// Risolve il tipo STATE sotto lo stesso lock di lettura del record.
+    pub fn state_type(&self, name: &str) -> Result<&str> {
+        let def = self
+            .views
+            .actors
+            .get(name)
+            .ok_or_else(|| fail("not_found", "unknown actor"))?;
+        let [ty] = def.state.as_slice() else {
+            return Err(fail("invalid_param", "expected an actor with exactly one STATE"));
+        };
+        Ok(ty)
+    }
+
+    pub(super) fn ephemeral(&self, state: &Identity) -> Option<(Identity, &Lifetime)> {
+        let family = self.actors.ephemeral_by_type.get(state.ty.as_str())?;
+        let lifetime = self.views.actors.get(family)?.lifetime.as_ref()?;
+        Some((actor_identity(family, state.id.clone()), lifetime))
+    }
+
+    /// Anche una creazione e il primo invio nello stesso commit sono validi.
+    pub(super) fn check_recipient(
+        &self,
+        id: &Identity,
+        edits: &Edits,
+        instances: &BTreeMap<Identity, bool>,
+    ) -> Result<()> {
+        let Some(name) = actor_name(id) else { return Ok(()) };
+        let def = self
+            .views
+            .actors
+            .get(name)
+            .ok_or_else(|| fail("not_found", format!("actor `{name}` is not defined")))?;
+        if let Some(lifetime) = &def.lifetime {
+            let state = Identity::new(def.state[0].as_str(), id.id.clone());
+            let slot = Slot::Expires(state.clone());
+            let active = match lifetime {
+                Lifetime::Until { .. } => instances
+                    .get(&state)
+                    .copied()
+                    .unwrap_or_else(|| self.working_object(&state).is_some() && self.actors.unexpired(&state)),
+                Lifetime::After(_) => match edits
+                    .get(&slot)
+                    .or_else(|| self.overlay().and_then(|o| o.catalog.get(&slot)))
+                {
+                    Some(Some(Definition::Expires(at))) => *at > actors::now(),
+                    Some(Some(Definition::UntilEvent(_))) => true,
+                    Some(_) => false,
+                    None => self.actors.expires.contains_key(&state) && self.actors.unexpired(&state),
+                },
+            };
+            if !active {
+                return Err(fail("not_found", "missing or expired actor"));
             }
-            _ => Ok(()),
         }
+        Ok(())
     }
 }
 
 impl Database {
     /// Rimuove un messaggio confermato e, se ricorrente, accoda il prossimo.
-    pub(super) fn ack_edits(&self, id: &Identity, seq: u64, grants: &Grants, edits: &mut Edits) -> Result<()> {
+    pub(super) fn ack_edits(&self, id: &Identity, seq: u64, grants: &Tokens<'_>, edits: &mut Edits) -> Result<()> {
         let token = grants
             .token(id)
             .ok_or_else(|| fail("lease_expired", format!("ack needs the lease of {}", describe(id))))?;

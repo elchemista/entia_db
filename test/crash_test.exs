@@ -12,9 +12,9 @@ defmodule EntiaDB.CrashTest do
   @moduletag timeout: 300_000
 
   @child ~S"""
-  [path, policy, atomic] = System.argv()
+  [path, policy, atomic, wal] = System.argv()
   {:ok, _} = Application.ensure_all_started(:entia_db)
-  {:ok, db} = EntiaDB.open(path)
+  {:ok, db} = EntiaDB.open(path, wal: if(wal == "true", do: 8192, else: false))
 
   plan =
     case policy do
@@ -44,7 +44,7 @@ defmodule EntiaDB.CrashTest do
   Process.sleep(:infinity)
   """
 
-  defp run_and_kill(dir, policy, atomic, after_ms) do
+  defp run_and_kill(dir, policy, atomic, after_ms, wal \\ false) do
     script = Path.join(dir, "child.exs")
     File.write!(script, @child)
     path = Path.join(dir, "crash.redb")
@@ -61,7 +61,7 @@ defmodule EntiaDB.CrashTest do
         :binary,
         :exit_status,
         {:line, 256},
-        args: paths ++ [script, path, policy, atomic]
+        args: paths ++ [script, path, policy, atomic, to_string(wal)]
       ])
 
     {:os_pid, os_pid} = Port.info(port, :os_pid)
@@ -147,6 +147,23 @@ defmodule EntiaDB.CrashTest do
         {"mixed", "strongest"} -> assert a == b
         # RELAXED: la parte buffered può mancare, mai il contrario.
         {"mixed", "relaxed"} -> assert MapSet.subset?(b, a)
+      end
+    end
+  end
+
+  for policy <- ["durable", "mixed", "buffered"] do
+    test "WAL #{policy} keeps whole batches across SIGKILL and checkpoints", %{tmp_dir: dir} do
+      {path, acked} = run_and_kill(dir, unquote(policy), "strongest", 400, true)
+      assert acked != []
+      assert File.exists?(path <> ".wal")
+      db = reopen(path)
+      a = ids(db, "a")
+      assert a == ids(db, "b")
+      {:ok, %{revision: revision}} = DB.info(db)
+      assert revision >= acked |> Enum.map(&elem(&1, 1)) |> Enum.max()
+
+      if unquote(policy) != "buffered" do
+        for {i, _} <- acked, do: assert(MapSet.member?(a, i), "acked #{i} lost")
       end
     end
   end

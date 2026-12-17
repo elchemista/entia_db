@@ -120,9 +120,14 @@ can share one call to `EntiaDB.execute/2`. Each target can occur once.
 DEFINE TYPE <type> PERSIST <policy> [FORCE]
 DEFINE GROUP <family> PERSIST <policy> [AT LEAST | OVERRIDE] [FORCE]
 DEFINE GROUP <family> BY <field> FOR <type>, … [WITHIN <type>] [PERSIST <policy> [AT LEAST | OVERRIDE] [FORCE]]
-DEFINE ACTOR <name> [OWNS GROUP <keyed family>] [STATE <type>, …] [MEMBERS GROUP <keyed family>] [MAILBOX <policy>] END
+DEFINE WORLD <name> BY <field> FOR <type>, … [SPATIAL USING <x>, <y> CELL <size>] [PERSIST <world_policy>] END
+DEFINE ACTOR <name> [OWNS GROUP <keyed family>] [STATE <type>, …] [MEMBERS GROUP <family>] [MAILBOX <policy>] END
+DEFINE ACTOR <name> STATE <type> [MEMBERS GROUP <family>] EPHEMERAL <positive integer> <unit> END
+DEFINE ACTOR <name> STATE <type> [MEMBERS GROUP <family>] EPHEMERAL UNTIL EVENT "<event>" BY <field> END
+<unit> = MILLISECONDS | SECONDS | MINUTES
 DEFINE AGGREGATE <name> COUNT | SUM | MIN | MAX | AVG [<field>] [BY <field>] OVER GROUP <family>(<key> | *)
-<policy> = DURABLE | BUFFERED <positive integer> MS | MEMORY
+<world_policy> = DURABLE | BUFFERED <positive integer> MS
+<policy> = <world_policy> | MEMORY
 ```
 
 `FORCE` is valid only for `MEMORY` and is required when a declaration
@@ -156,13 +161,21 @@ DEFINE ACTOR empire OWNS GROUP empire END
 -- and owned by {:actor, "empire", 7}; SET fleet(1).player_id TO 8 moves it.
 ```
 
+`DEFINE WORLD` derives membership from a required integer or string key.
+The optional grid maintains spatial cells within each world instance.
+`PERSIST` supplies a default for the listed types and their actor mailboxes.
+Explicit type and mailbox policies take precedence. See
+[World persistence](guide.md#world-persistence-and-the-write-ahead-log).
+An actor can read a world through `MEMBERS GROUP`. Write ownership and
+object identities stay independent of the world key. See [Worlds](guide.md#worlds).
+
 `DEFINE ACTOR <name> OWNS GROUP <family> END` makes the instance
 `<name>(<key>)` the owner of every object in `<family>(<key>)`. The family
 must be a keyed group, owned by one actor only. Owned objects need a valid
 key, own or inherited (`owner_required`). While an instance is leased (`{:actor, name, key}`),
 writes to its objects must present the lease. Moving an object between two
 leased owners needs both leases. `MAILBOX` sets the persistence of the
-messages sent to `{:actor, name, key}` (default `DURABLE`). A buffered
+messages sent to `{:actor, name, key}` (world default or `DURABLE`). A buffered
 message is written in the same flush as the buffered rows of its commit. A
 `MEMORY` message never reaches the disk.
 
@@ -171,6 +184,15 @@ of the lease on `<name>(<key>)` writes it. `MEMBERS GROUP <family>` names
 the actor's parts, `<family>(<key>)`: the actor reads them but does not own
 them. Each part joins or leaves by changing its own field, with its own
 owner's lease. A group is an actor that does not take its members (a holon).
+
+`EPHEMERAL` attaches a lifetime to creation of a single persistent `STATE`.
+The mailbox can inherit buffered world persistence or use explicit `DURABLE`.
+An ordinary update preserves the lifetime.
+`EPHEMERAL UNTIL EVENT "done" BY job` removes instance `42` in the
+transaction that emits `EMIT "done" WITH job = 42`. Event fields can
+include `id`. Object identities remain immutable. After expiration,
+further messages require a new instance. See
+[Ephemeral actors](guide.md#ephemeral-actors) for the Elixir API and cleanup rules.
 
 `DEFINE AGGREGATE … OVER GROUP <family>(*)` keeps one aggregate for every
 group of the family, updated in the commit that changes a member. Each row
@@ -294,7 +316,7 @@ parameters. Replacing an action must invalidate the plans of the previous
 version.
 
 **P1 · Messages and reactions.** `DEFINE OBJECT` describes fields and
-indexes. `SEND` enqueues a durable message. A declarative `ON MESSAGE`
+indexes. `SEND` enqueues a message under its destination policy. A declarative `ON MESSAGE`
 handler or an OTP process holding the lease processes each message with an
 atomic update and acknowledgment. For a group, pin the recipients to a
 revision and track delivery to each one separately. An error on one fleet

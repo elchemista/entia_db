@@ -763,20 +763,37 @@ fn encode_key<'a>(env: Env<'a>, k: &core::Key) -> Term<'a> {
     }
 }
 
-fn encode_identity<'a>(env: Env<'a>, i: &core::Identity) -> Term<'a> {
-    if i.ty == "\0aggregate" {
-        return (atoms::aggregate(), encode_key(env, &i.id)).encode(env);
+/// In una cella o in un delta molte identità consecutive condividono il
+/// tipo. Riusa la stessa coppia di termini solo per la durata della risposta.
+fn identity_encoder<'a, 'b>(env: Env<'a>) -> impl FnMut(&'b core::Identity) -> Term<'a> {
+    let mut previous = None;
+    move |id| {
+        let ty = id.ty.as_str();
+        let key = encode_key(env, &id.id);
+        if ty == "\0aggregate" {
+            return (atoms::aggregate(), key).encode(env);
+        }
+        let (kind, name) = match previous {
+            Some((last, pair)) if last == ty => pair,
+            _ => {
+                let (kind, name) = if let Some(name) = ty.strip_prefix("\0aggregate\0") {
+                    (atoms::aggregate(), name)
+                } else if let Some(name) = ty.strip_prefix(core::db::ACTOR) {
+                    (atoms::actor(), name)
+                } else {
+                    (atoms::object(), ty)
+                };
+                let pair = (kind.encode(env), name.encode(env));
+                previous = Some((ty, pair));
+                pair
+            }
+        };
+        make_tuple(env, &[kind, name, key])
     }
-    if let Some(name) = i.ty.strip_prefix("\0aggregate\0") {
-        return (atoms::aggregate(), name, encode_key(env, &i.id)).encode(env);
-    }
-    if let Some(name) = i.ty.strip_prefix(core::db::ACTOR) {
-        return (atoms::actor(), name, encode_key(env, &i.id)).encode(env);
-    }
-    make_tuple(
-        env,
-        &[atoms::object().encode(env), i.ty.encode(env), encode_key(env, &i.id)],
-    )
+}
+
+fn encode_identity<'a>(env: Env<'a>, id: &core::Identity) -> Term<'a> {
+    identity_encoder(env)(id)
 }
 
 fn encode_pairs<'a, 'b, K: AsRef<str> + ?Sized + 'b>(
@@ -946,11 +963,12 @@ fn encode_output<'a>(env: Env<'a>, out: &core::Output) -> Term<'a> {
 }
 
 fn encode_message<'a>(env: Env<'a>, id: u64, message: &core::Message) -> Term<'a> {
+    let mut encode_id = identity_encoder(env);
     match message {
         core::Message::Snapshot { revision, rows } => {
             let rows: Vec<Term> = rows
                 .iter()
-                .map(|(i, p)| make_tuple(env, &[encode_identity(env, i), encode_payload(env, p)]))
+                .map(|(i, p)| make_tuple(env, &[encode_id(i), encode_payload(env, p)]))
                 .collect();
             make_tuple(
                 env,
@@ -970,7 +988,7 @@ fn encode_message<'a>(env: Env<'a>, id: u64, message: &core::Message) -> Term<'a
                         env,
                         &[
                             atoms::enter().encode(env),
-                            encode_identity(env, identity),
+                            encode_id(identity),
                             encode_payload(env, payload),
                         ],
                     ),
@@ -982,13 +1000,13 @@ fn encode_message<'a>(env: Env<'a>, id: u64, message: &core::Message) -> Term<'a
                         env,
                         &[
                             atoms::change().encode(env),
-                            encode_identity(env, identity),
+                            encode_id(identity),
                             encode_payload(env, payload),
                             removed.encode(env),
                         ],
                     ),
                     core::RowChange::Exit { identity } => {
-                        make_tuple(env, &[atoms::exit().encode(env), encode_identity(env, identity)])
+                        make_tuple(env, &[atoms::exit().encode(env), encode_id(identity)])
                     }
                     core::RowChange::Event(e) => encode_event(env, e),
                 })
@@ -1131,16 +1149,14 @@ fn encode_reply<'a>(env: Env<'a>, reply: core::db::Reply) -> Term<'a> {
                 .collect::<Vec<_>>()
                 .encode(env)
         }
-        Reply::Identities(ids) => ids
-            .iter()
-            .map(|id| encode_identity(env, id))
-            .collect::<Vec<_>>()
-            .encode(env),
-        Reply::Rows(rows) => rows
-            .iter()
-            .map(|(id, p)| (encode_identity(env, id), encode_payload(env, p)).encode(env))
-            .collect::<Vec<_>>()
-            .encode(env),
+        Reply::Identities(ids) => ids.iter().map(identity_encoder(env)).collect::<Vec<_>>().encode(env),
+        Reply::Rows(rows) => {
+            let mut encode_id = identity_encoder(env);
+            rows.iter()
+                .map(|(id, p)| (encode_id(id), encode_payload(env, p)).encode(env))
+                .collect::<Vec<_>>()
+                .encode(env)
+        }
         Reply::Lease(token) => token.encode(env),
         Reply::Pending(delay) => (atoms::pending(), delay).encode(env),
         Reply::Mail(n, name, fields) => (atoms::mail(), n, name, encode_pairs(env, fields.iter())).encode(env),
@@ -1234,6 +1250,16 @@ fn open<'a>(env: Env<'a>, path: Term<'a>, opts: Term<'a>) -> Term<'a> {
                     options.log_retention = v
                         .decode::<u64>()
                         .map_err(|_| arg_error("history must be a non-negative integer"))?
+                }
+                "wal" => {
+                    options.wal_checkpoint_bytes =
+                        match v.decode::<bool>() {
+                            Ok(true) => 4 * 1024 * 1024,
+                            Ok(false) => 0,
+                            Err(_) => v.decode::<u64>().ok().filter(|n| *n > 0).ok_or_else(|| {
+                                arg_error("wal must be boolean or a positive checkpoint size in bytes")
+                            })?,
+                        }
                 }
                 "temporal_interval" => {
                     options.temporal_interval = v
@@ -1503,7 +1529,14 @@ fn execute_db<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, action: Term<'a>, 
         let work = database.due_work();
         return Ok((
             atoms::ok(),
-            (work.partitions, work.mail, work.actions, work.flush, work.leases),
+            (
+                work.partitions,
+                work.mail,
+                work.actions,
+                work.flush,
+                work.leases,
+                work.activate,
+            ),
         )
             .encode(env));
     }
@@ -1511,9 +1544,9 @@ fn execute_db<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, action: Term<'a>, 
     if action.decode::<Atom>().is_ok_and(|a| a == atoms::take_ready()) {
         let (partition, limit): (u32, usize) = params.decode().map_err(|_| arg_error("expected {partition, limit}"))?;
         let mut state = Session::new(env, db);
+        advance(env, db, &mut state)?;
         let (slot, _) = state.parts();
         let database = slot.as_mut().ok_or_else(closed)?;
-        database.check_storage()?;
         let (ready, next) = database.take_ready(partition, limit);
         drop(state);
         let messages: Vec<Term> = ready
@@ -1627,8 +1660,7 @@ fn execute_db<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, action: Term<'a>, 
             None
         };
         let rev = database.revision();
-        let wake = matches!(&cmd, core::Term::Tuple(parts) if parts.first().is_some_and(|tag| tag.is_atom("write")))
-            && database.take_wakeup();
+        let wake = flush.is_none() && database.take_wakeup();
         deliver(env, db, slot, subs, events);
         drop(state);
         if let Some(flush) = flush {
@@ -1860,10 +1892,11 @@ fn cache_read<'a>(env: Env<'a>, sub: &SubResource, op: Atom, params: Term<'a>) -
         return Ok(atoms::ok().encode(env));
     };
     let mut maps = BatchMaps::default();
+    let mut encode_id = identity_encoder(env);
     let rows = page
         .rows
         .iter()
-        .map(|(id, fields)| ((sub.id, encode_identity(env, id)), maps.encode(env, fields)).encode(env))
+        .map(|(id, fields)| ((sub.id, encode_id(id)), maps.encode(env, fields)).encode(env))
         .collect::<Vec<_>>();
     Ok((atoms::ok(), (page.revision, rows, page.done)).encode(env))
 }

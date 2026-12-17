@@ -131,7 +131,7 @@ impl Validator {
             StmtKind::Require(e) => self.expr(e),
             StmtKind::Create { target, fields } | StmtKind::Update { target, fields } => {
                 self.target(target)?;
-                self.assigns(fields, "field")
+                self.assigns(fields, "field", false)
             }
             StmtKind::Get { target, fields, .. } | StmtKind::ReturnRef { target, fields } => {
                 self.target(target)?;
@@ -175,13 +175,13 @@ impl Validator {
                 }
                 self.target(target)?;
                 check_name_len(name, "message name")?;
-                self.assigns(fields, "message field")
+                self.assigns(fields, "message field", false)
             }
             StmtKind::Schedule(sch) => {
                 check_name_len(&sch.action, "action name")?;
                 self.target(&sch.target)?;
                 self.expr(&sch.delay.0)?;
-                self.assigns(&sch.params, "schedule parameter")?;
+                self.assigns(&sch.params, "schedule parameter", false)?;
                 if sch.params.iter().any(|(n, _)| n == "self") {
                     return Err(Error::new(
                         "invalid_param",
@@ -235,7 +235,7 @@ impl Validator {
             }
             StmtKind::Emit { name, fields } => {
                 check_name_len(name, "event name")?;
-                self.assigns(fields, "event field")
+                self.assigns(fields, "event field", true)
             }
             StmtKind::Return(items) => {
                 for item in items.iter() {
@@ -260,13 +260,14 @@ impl Validator {
         }
     }
 
-    fn assigns(&mut self, fields: &Assigns, what: &str) -> Result<()> {
+    fn assigns(&mut self, fields: &Assigns, what: &str, allow_id: bool) -> Result<()> {
         unique_names(fields.iter().map(|(n, _)| n), what)?;
         if fields.len() > limits::MAX_FIELDS_PER_OBJECT {
             return Err(Error::new("limit_exceeded", Phase::Validate, "too many fields"));
         }
         for (n, e) in fields {
-            if n == "id" {
+            // Gli eventi sono payload senza identità propria.
+            if !allow_id && n == "id" {
                 return Err(Error::new(
                     "invalid_ast",
                     Phase::Validate,

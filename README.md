@@ -64,6 +64,10 @@ commands and many readers need a live view of the same state.
 
 Elixir runs your algorithms and supervision. The Rust engine runs transactions,
 maintains indexes and views, and stores durable data in a local redb file.
+An [optional write-ahead log](docs/guide.md#world-persistence-and-the-write-ahead-log)
+lets durable commits sync a sequential log and lets OTP checkpoint it to redb.
+Use `PERSIST BUFFERED 50 MS` on a world for immediate publication in RAM
+when losing pending changes after a crash is acceptable.
 The working set lives in memory. Plan for it to fit in RAM. EntiaDB is in
 development and has no built-in replication, network server or access control.
 
@@ -386,6 +390,7 @@ selects one. It verifies the actual delta as well as the routing counters.
 ## Explore further
 
 - [Full user guide](docs/guide.md) · [Elixir API](lib/entia_db.ex) · [EAL syntax](docs/actions.md#p0-syntax)
+- [Worlds](docs/guide.md#worlds) · [Ephemeral actors](docs/guide.md#ephemeral-actors) · [Local PID references](docs/guide.md#local-process-references) · [Temporary fields](docs/guide.md#temporary-fields)
 - [Actor ownership and mailboxes](docs/guide.md#mailboxes-and-leases) · [Groups as actors](docs/guide.md#groups-as-actors-holons) · [OTP runtime](docs/guide.md#the-runtime-timers-schedules-and-deliveries)
 - [Indexes and schemas](docs/guide.md#fields-schemas-and-indexes) · [Spatial views](docs/guide.md#watch-a-region) · [Replay](docs/guide.md#resume-from-a-snapshot)
 - [Diagnostics](docs/guide.md#performance-diagnostics) · [Limits](docs/guide.md#errors-and-limits) · [Development and tests](docs/guide.md#development) · [Changelog](CHANGELOG.md)
