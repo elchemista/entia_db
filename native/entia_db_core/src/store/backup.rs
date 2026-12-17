@@ -34,7 +34,7 @@ impl RedbStorage {
         let (db, _) = open_backup(source)?;
         let read = db.begin_read().map_err(storage_err)?;
         // Carica gli oggetti e ricompila il catalogo prima di pubblicare il file.
-        copy_to(&read, path, false, |db, _| open(Self { db: Arc::new(db) }))
+        copy_to(&read, path, false, |db, _| open(Self::new(db, path)))
     }
 }
 
@@ -58,6 +58,18 @@ fn open_backup(source: &Path) -> Result<(redb::ReadOnlyDatabase, bool)> {
         .set_check_integrity_on_open(true)
         .open_read_only_with_backend(FileBackend::new(file))
         .map_err(storage_err)?;
+    // Un database con WAL attivo non è un backup autonomo.
+    let read = db.begin_read().map_err(storage_err)?;
+    let meta = read.open_table(META).map_err(storage_err)?;
+    if meta
+        .get("format")
+        .map_err(storage_err)?
+        .is_some_and(|v| read_u64(v.value()) == Some(wal::FORMAT))
+    {
+        return Err(storage_err("use a standalone backup, not a live WAL database"));
+    }
+    drop(meta);
+    drop(read);
     Ok((db, gzip))
 }
 
@@ -141,7 +153,7 @@ fn metadata(read: &ReadTransaction) -> Result<(u128, u64)> {
     let meta = read.open_table(META).map_err(storage_err)?;
     let get = |key: &str| meta.get(key).map_err(storage_err)?.ok_or_else(|| corrupt(key));
     let format = get("format")?;
-    if read_u64(format.value()) != Some(FORMAT_VERSION) {
+    if !matches!(read_u64(format.value()), Some(FORMAT_VERSION | wal::FORMAT)) {
         return Err(Error::new(
             "unsupported_format",
             Phase::Storage,

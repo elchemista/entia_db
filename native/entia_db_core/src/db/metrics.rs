@@ -62,7 +62,8 @@ impl Database {
     pub fn metrics(&self) -> &Metrics {
         &self.metrics
     }
-    pub fn diagnostics(&self) -> [(&'static str, u64); 15] {
+    pub fn diagnostics(&self) -> [(&'static str, u64); 17] {
+        let (bytes, checkpoints) = self.storage.wal_stats();
         let [objects, dependencies, candidates, rows] = self.subs.diagnostics();
         let failed = self.jobs.len() - self.ready_jobs.len();
         [
@@ -84,6 +85,8 @@ impl Database {
             ("groups", self.groups.len() as u64),
             ("physical_writes", self.persistence.writes()),
             ("storage_us", self.persistence.storage_us()),
+            ("wal_bytes", bytes),
+            ("wal_checkpoints", checkpoints),
         ]
     }
 }

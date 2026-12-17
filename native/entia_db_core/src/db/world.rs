@@ -13,6 +13,12 @@ impl WorldDecl {
     pub(super) fn validate(&self) -> Result<()> {
         check_name_len(&self.name, "world")?;
         check_name_len(&self.field, "world key")?;
+        if self
+            .persistence
+            .is_some_and(|p| !p.valid() || p == catalog::Policy::Memory)
+        {
+            return Err(fail("invalid_param", "WORLD requires DURABLE or BUFFERED persistence"));
+        }
         if self.types.is_empty() {
             return Err(fail("invalid_param", "a world needs at least one type"));
         }
@@ -82,6 +88,19 @@ impl Worlds {
 
     pub fn contains(&self, name: &str) -> bool {
         self.definitions.contains_key(name)
+    }
+
+    pub fn defaults(&self) -> HashMap<String, catalog::Policy> {
+        self.by_type
+            .iter()
+            .filter_map(|(ty, worlds)| {
+                let policy = worlds
+                    .iter()
+                    .filter_map(|w| w.persistence)
+                    .reduce(catalog::Policy::strongest)?;
+                Some((ty.clone(), policy))
+            })
+            .collect()
     }
 
     pub fn install(&mut self, world: WorldDecl) {
@@ -187,7 +206,11 @@ impl Worlds {
                 return Err(fail("already_exists", format!("group `{}` already exists", world.name)));
             }
             affected.extend(world.types.iter().cloned());
-            edits.insert(Slot::World(world.name.clone()), Some(Definition::World(world.clone())));
+            let definition = match world.persistence {
+                Some(p) => Definition::WorldPolicy(world.clone(), p),
+                None => Definition::World(world.clone()),
+            };
+            edits.insert(Slot::World(world.name.clone()), Some(definition));
             self.install(world);
         }
         Ok(affected)

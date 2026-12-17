@@ -131,7 +131,7 @@ impl Database {
             if !names.insert(d.name.as_str()) {
                 return Err(fail("duplicate_argument", format!("actor `{}` declared twice", d.name)));
             }
-            if !d.mailbox.valid() {
+            if d.mailbox.is_some_and(|p| !p.valid()) {
                 return Err(fail("invalid_param", "invalid mailbox policy"));
             }
             for family in d
@@ -193,7 +193,8 @@ impl Database {
                 continue;
             }
             if d.lifetime.is_some() {
-                if d.state.len() != 1 || d.family.is_some() || d.mailbox != catalog::Policy::Durable {
+                if d.state.len() != 1 || d.family.is_some() || d.mailbox.is_some_and(|p| p != catalog::Policy::Durable)
+                {
                     return Err(fail(
                         "invalid_param",
                         "EPHEMERAL needs one STATE, durable mail and no OWNS GROUP",
@@ -223,23 +224,29 @@ impl Database {
             next.actors.insert(d.name.clone(), def.clone());
             edits.insert(
                 Slot::Actor(d.name.clone()),
-                Some(match def.lifetime {
-                    Some(Lifetime::Until { event, by }) => Definition::EventActor {
+                Some(match (def.mailbox, def.lifetime) {
+                    (None, lifetime) => Definition::InheritActor {
+                        family: def.family,
+                        state: def.state,
+                        members: def.members,
+                        lifetime,
+                    },
+                    (_, Some(Lifetime::Until { event, by })) => Definition::EventActor {
                         state: def.state[0].clone(),
                         members: def.members,
                         event,
                         by,
                     },
-                    Some(Lifetime::After(lifetime_ms)) => Definition::Ephemeral {
+                    (_, Some(Lifetime::After(lifetime_ms))) => Definition::Ephemeral {
                         state: def.state[0].clone(),
                         members: def.members,
                         lifetime_ms,
                     },
-                    None => Definition::Actor {
+                    (Some(mailbox), None) => Definition::Actor {
                         family: def.family,
                         state: def.state,
                         members: def.members,
-                        mailbox: def.mailbox,
+                        mailbox,
                     },
                 }),
             );
@@ -289,10 +296,33 @@ impl Database {
     /// Policy della mailbox per un destinatario attore, `None` per un oggetto.
     pub(super) fn mailbox_policy(&self, id: &Identity) -> Option<catalog::Policy> {
         actor_name(id).map(|name| {
-            self.views
-                .actors
-                .get(name)
-                .map_or(catalog::Policy::Durable, |d| d.mailbox)
+            use catalog::Policy;
+            let Some(d) = self.views.actors.get(name) else {
+                return Policy::Durable;
+            };
+            if let Some(policy) = d.mailbox {
+                return policy;
+            }
+            let policies = &self.persistence.policies;
+            let world = d
+                .members
+                .as_deref()
+                .and_then(|n| self.views.worlds.get(n))
+                .and_then(|w| w.persistence);
+            d.state
+                .iter()
+                .map(|ty| {
+                    let Some(default) = policies.worlds.get(ty).copied().or(world) else {
+                        return Policy::Durable;
+                    };
+                    match policies.types.get(ty).copied().unwrap_or(default) {
+                        Policy::Memory => Policy::Durable,
+                        p => p,
+                    }
+                })
+                .reduce(Policy::strongest)
+                .or(world)
+                .unwrap_or(Policy::Durable)
         })
     }
 

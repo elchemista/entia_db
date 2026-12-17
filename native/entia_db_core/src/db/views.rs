@@ -77,7 +77,7 @@ pub(super) struct ActorDef {
     pub family: Option<String>,
     pub state: Vec<String>,
     pub members: Option<String>,
-    pub mailbox: catalog::Policy,
+    pub mailbox: Option<catalog::Policy>,
     pub lifetime: Option<crate::ast::Lifetime>,
 }
 

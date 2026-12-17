@@ -1113,8 +1113,9 @@ END
 ### Actor mailboxes
 
 An actor instance `{:actor, name, key}` has its own mailbox. `MAILBOX` sets
-the persistence of its messages: `DURABLE` (default), `BUFFERED n MS`, or
-`MEMORY`. A buffered message reaches the disk in the same flush as the
+message persistence to `DURABLE`, `BUFFERED n MS` or `MEMORY`.
+Omitting it uses the [world default](#world-persistence-and-the-write-ahead-log)
+when available and `DURABLE` otherwise. A buffered message reaches the disk in the same flush as the
 buffered rows of the commit that sent it, so a crash loses both or neither.
 
 ```elixir
@@ -1291,7 +1292,8 @@ commit together. Use explicit object identities for actors with multiple
 state records.
 
 Declare the ephemeral family before creating any instances. It requires
-one durable state type and a durable mailbox. It may read `MEMBERS`.
+one persistent state type. A buffered world can supply both state and
+mailbox persistence. An explicit mailbox must be `DURABLE`. It may read `MEMBERS`.
 `OWNS GROUP` is excluded to avoid implicit deletion of other records.
 The duration is a positive integer in `MILLISECONDS`, `SECONDS` or `MINUTES`.
 Creating the state records the deadline in the same commit. Updates and lease
@@ -1500,18 +1502,18 @@ Each successful request adds its changes to a private overlay. The leader
 checks the objects, group members and catalog version read by each prepared
 action. It reuses valid proposals and reruns stale actions against the
 successful prefix. Three concurrent increments can return 1, 2 and 3 at
-three successive revisions with one redb transaction. A failed requirement
+three successive revisions with one physical commit. A failed requirement
 or unique constraint rejects just that request. Each revision keeps its
 own result, events, jobs, messages, aggregate changes and history entry.
 `write/3` also joins the batch, including `:append` with a revision key.
 
-For durable batches redb writes outside the database lock, including
+For durable batches the storage backend writes outside the database lock, including
 aggregates with persistent history. Point reads, snapshots, aggregate values, group and index lookups, history
 queries and proposals see the last published revision during that write. The leader publishes the
 successful revisions in order under one exclusive lock, then releases the
 results. Buffered and memory data retain their [durability policies](#mixed-transactions).
 
-A **definite abort** discards the batch. If redb cannot confirm whether a
+A **definite abort** discards the batch. If the backend cannot confirm whether a
 commit reached disk, the instance returns `:storage_uncertain` on subsequent
 data operations. Close and reopen the database to recover the committed state.
 Check the recovered state before retrying an operation such as an increment.
@@ -1650,6 +1652,72 @@ and backups to that file. Object IDs are relative to the handle. Plans
 and references are bound to an instance. An action cannot span namespaces.
 Applications still control who can open each path.
 
+### World persistence and the write-ahead log
+
+```elixir
+{:ok, db} = DB.open("data/sim.redb", wal: true)
+{:ok, _, _} = DB.execute(db, """
+DEFINE WORLD scene BY map FOR fleet, trade
+  SPATIAL USING x, y CELL 32
+  PERSIST BUFFERED 50 MS
+END
+DEFINE ACTOR pilot STATE fleet END
+DEFINE TYPE trade PERSIST DURABLE
+""")
+pilot = {:actor, :pilot, 7}
+{:ok, _} = DB.write(db, [
+  {:put, pilot, %{map: 1, x: 4, y: 8}},
+  {:send, pilot, :arrive, %{}, after: 60_000}
+])
+{:ok, :ok, _} = DB.flush(db)
+:ok = DB.close(db)
+```
+
+EAL validates the action and all synchronous rules first. The engine
+publishes the new revision, spatial memberships, messages and subscription
+deltas together. Persistence determines when publication may proceed.
+
+- **Buffered** publishes in RAM and wakes the existing OTP persister. The
+  shortest interval sets the flush target. A slow disk or a busy worker
+  can delay the flush. **A crash can lose every change still in RAM.**
+  Reserving revision numbers occasionally requires a synchronous write.
+- **Durable** waits for the storage sync, including the pending prefix.
+  With `wal: true` each physical commit appends one checksummed frame to
+  `<database>.wal`. The frame contains the final values, deletions, catalog
+  edits and revision metadata. Without WAL the commit goes directly to redb.
+- **Checkpoint** applies the log to redb and records the last applied
+  sequence in the same transaction. Only then can that space be reused.
+  The persister checkpoints outside the engine lock at 4 MiB by default.
+  Pass a positive byte threshold such as `wal: 1048576` to override it.
+  At twice the threshold a writer can checkpoint before appending, which
+  also bounds growth for standalone Rust users without an OTP worker.
+
+A world accepts `DURABLE` or `BUFFERED n MS`. The strongest explicit world
+default wins for types in multiple worlds. A type declaration takes
+precedence and the existing group rules apply afterwards. An actor with
+no explicit `MAILBOX` inherits from its world-backed state types, using
+the strongest policy across them. `MEMBERS GROUP` can supply a world
+default too. Old catalog entries retain their saved mailbox policy.
+Object mail, TTLs, temporal fields and scheduled actions follow the
+target's policy. Changing a schedule's target respects both policies.
+Schema changes, lease reservations and `AFTER COMMIT` jobs remain durable.
+
+`DB.flush/1`, clean close and backup flush outstanding writes and checkpoint
+the WAL. Keep both database files together, including after a clean close.
+The active file uses format 3 so older readers cannot bypass recovery.
+Opening without `wal: true` recovers the log before returning to direct
+redb writes (format 2). The empty journal header can remain on disk.
+Use `DB.backup/2` for a standalone copy. Recovery skips frames already
+checkpointed, discards an incomplete final append and rejects foreign logs,
+missing active journals and checksum errors. It applies the recorded
+values without running EAL or emitting the original notifications again.
+
+`DB.metrics/1` reports logical `wal_bytes` since checkpoint and
+`wal_checkpoints` for this instance. The journal reserves space in 256 KiB
+blocks. The file length includes unused space. Run `MIX_ENV=test mix run
+bench/wal.exs` to compare time from a movement and delayed message to the
+subscriber delta, with a separate final flush time.
+
 ### Choose durability by type and group
 
 Install a plan at startup with one call. EntiaDB validates the declarations
@@ -1675,7 +1743,7 @@ END
 {:ok, {:buffered, 50}} = DB.persistence(db, DB.object(:fleet, 42))
 ```
 
-A type defaults to `DURABLE`. A group declaration applies to all keys of
+A type without a world default starts as `DURABLE`. A group declaration applies to all keys of
 an explicit or keyed family, such as `fleet(42)` and `fleet(77)`. Dynamic groups
 have no effect. Membership at the end of the action counts, so the example
 above buffers the new fleet immediately. Deletes use the previous membership.
@@ -1687,7 +1755,7 @@ above buffers the new fleet immediately. Deletes use the previous membership.
 
 | Policy, strongest first | Elixir | When the policy governs the commit |
 | --- | --- | --- |
-| `DURABLE` | `:durable` | Commit to redb before returning, together with earlier buffered writes in the same transaction (one fsync). |
+| `DURABLE` | `:durable` | Sync the WAL or commit to redb before returning, including earlier buffered writes. |
 | `BUFFERED 50 MS` | `{:buffered, 50}` | Return after updating RAM and schedule a flush. A shorter interval wins. |
 | `MEMORY` | `:memory` | Keep the current row in RAM only. It never reaches the disk. |
 
@@ -1727,8 +1795,8 @@ part of a relaxed command.** The same choice is available through
 `DB.write(db, ops)` and `DB.write(db, ops, atomic: false)`, respectively.
 
 An explicit `JOIN` or `LEAVE` that makes a stored object `MEMORY` removes
-its saved copy. Mailboxes, temporal fields and TTLs require an effective
-`DURABLE` policy.
+its saved copy. Object mail, temporal fields and TTLs require an effective
+`DURABLE` or `BUFFERED` policy.
 
 #### Changing a plan
 

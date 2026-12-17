@@ -1251,6 +1251,16 @@ fn open<'a>(env: Env<'a>, path: Term<'a>, opts: Term<'a>) -> Term<'a> {
                         .decode::<u64>()
                         .map_err(|_| arg_error("history must be a non-negative integer"))?
                 }
+                "wal" => {
+                    options.wal_checkpoint_bytes =
+                        match v.decode::<bool>() {
+                            Ok(true) => 4 * 1024 * 1024,
+                            Ok(false) => 0,
+                            Err(_) => v.decode::<u64>().ok().filter(|n| *n > 0).ok_or_else(|| {
+                                arg_error("wal must be boolean or a positive checkpoint size in bytes")
+                            })?,
+                        }
+                }
                 "temporal_interval" => {
                     options.temporal_interval = v
                         .decode::<u64>()
@@ -1650,9 +1660,7 @@ fn execute_db<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, action: Term<'a>, 
             None
         };
         let rev = database.revision();
-        let wake = matches!(&cmd, core::Term::Tuple(parts)
-            if parts.first().is_some_and(|tag| tag.is_atom("write") || tag.is_atom("ack")))
-            && database.take_wakeup();
+        let wake = flush.is_none() && database.take_wakeup();
         deliver(env, db, slot, subs, events);
         drop(state);
         if let Some(flush) = flush {

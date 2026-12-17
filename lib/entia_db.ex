@@ -54,6 +54,13 @@ defmodule EntiaDB do
       Si recuperano con `EntiaDB.Cache.fetch/2`. Vedi `cache/3`.
     * `:persistent_history` — salva la finestra di replay, ereditata alle
       aperture successive. Disattivata sui nuovi file, `false` rimuove lo storico salvato.
+    * `:wal` — `true` sincronizza un registro append-only con checkpoint su
+      redb a 4 MiB. Un intero positivo imposta la soglia in byte. Il valore
+      predefinito `false` scrive direttamente in redb. La riapertura recupera
+      sempre il WAL attivo. Conservare il file `.wal` accanto al database.
+      I commit `DURABLE` attendono la sincronizzazione del registro.
+      `DEFINE WORLD ... PERSIST BUFFERED 50 MS END` pubblica in RAM prima
+      del flush. Un arresto può perdere le modifiche ancora in attesa.
     * `:persistence` — modalità per tipo, ad esempio `[session: :memory, sensor: {:buffered, 100}]`
     * `:history` — numero massimo di commit conservati nell'anello in RAM
       dell'istanza (predefinito 256). Con `0` rimangono attive le notifiche
@@ -187,7 +194,7 @@ defmodule EntiaDB do
 
   Riconosce automaticamente gzip. Conserva `db_id`, politiche di persistenza e
   scadenze. Accetta `:namespace`, `:history` (o `:log_retention`),
-  `:persistent_history` e `:temporal_interval`, come `open/2`.
+  `:persistent_history`, `:wal` e `:temporal_interval`, come `open/2`.
 
       {:ok, revision} = EntiaDB.backup(db, "backups/logistics.redb")
       {:ok, restored} = EntiaDB.restore("backups/logistics.redb", "data/restored.redb")
@@ -1356,7 +1363,7 @@ defmodule EntiaDB do
     end
   end
 
-  @doc "Rende durevoli le scritture buffered ancora in attesa."
+  @doc "Rende durevoli le scritture buffered ed esegue il checkpoint del WAL su redb."
   def flush(db), do: command(db, {:flush})
 
   @doc "Valida una definizione EAL e ne conserva il sorgente. Il piano si ricostruisce alla riapertura."

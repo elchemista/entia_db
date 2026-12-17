@@ -83,6 +83,8 @@ pub struct Options {
     /// sempre l'istante esatto: questo limite riguarda solo i commit prodotti
     /// dal timer, che raggruppano tutti i campi dovuti.
     pub temporal_interval: u64,
+    /// Zero usa redb direttamente, altrimenti soglia del WAL in byte.
+    pub wal_checkpoint_bytes: u64,
 }
 
 impl Default for Options {
@@ -92,6 +94,7 @@ impl Default for Options {
             persistent_history: None,
             namespace: None,
             temporal_interval: 100,
+            wal_checkpoint_bytes: 0,
         }
     }
 }
@@ -367,7 +370,10 @@ pub struct Database {
 impl Database {
     /// Apre o crea un database redb nel percorso indicato.
     pub fn open(path: impl AsRef<Path>, options: Options) -> Result<Database> {
-        Database::with_storage(Box::new(RedbStorage::open(options.file_path(path.as_ref())?)?), options)
+        Database::with_storage(
+            Box::new(RedbStorage::open(options.file_path(path.as_ref())?)?.with_wal(options.wal_checkpoint_bytes)),
+            options,
+        )
     }
 
     /// Copia isolata dello stato corrente, solo in RAM: oggetti, gruppi,
@@ -377,12 +383,7 @@ impl Database {
     pub fn fork(&self) -> Result<Database> {
         self.check_storage()?;
         let objects = self.objects.iter().map(|(id, r)| (id.clone(), r.clone())).collect();
-        let catalog = self
-            .storage
-            .catalog()?
-            .into_iter()
-            .filter(|(slot, _)| !matches!(slot, Slot::History(_) | Slot::HistoryMode | Slot::Job(..)))
-            .collect();
+        let catalog = self.fork_catalog()?;
         let storage = crate::store::MemoryStorage::new(self.db_id, self.revision, objects, catalog);
         Database::with_storage(
             Box::new(storage),
@@ -1177,9 +1178,16 @@ impl Database {
             | Slot::Keyed(..)
             | Slot::Spatial(..) => self.install_view(slot, definition),
             Slot::World(_) => {
-                if let Definition::World(world) = definition {
-                    self.views.worlds.install(world);
-                }
+                let world = match definition {
+                    Definition::World(world) => world,
+                    Definition::WorldPolicy(mut world, p) => {
+                        world.persistence = Some(p);
+                        world
+                    }
+                    _ => unreachable!("validated world definition"),
+                };
+                self.views.worlds.install(world);
+                self.persistence.policies.worlds = self.views.worlds.defaults();
             }
             Slot::HistoryMode | Slot::History(_) => {}
             Slot::ViewSince(g) => {
@@ -1239,8 +1247,20 @@ impl Database {
                         family,
                         state,
                         members,
-                        mailbox,
+                        mailbox: Some(mailbox),
                         lifetime: None,
+                    },
+                    Definition::InheritActor {
+                        family,
+                        state,
+                        members,
+                        lifetime,
+                    } => views::ActorDef {
+                        family,
+                        state,
+                        members,
+                        lifetime,
+                        mailbox: None,
                     },
                     Definition::Ephemeral {
                         state,
@@ -1250,7 +1270,7 @@ impl Database {
                         family: None,
                         state: vec![state],
                         members,
-                        mailbox: catalog::Policy::Durable,
+                        mailbox: Some(catalog::Policy::Durable),
                         lifetime: Some(Lifetime::After(lifetime_ms)),
                     },
                     Definition::EventActor {
@@ -1258,22 +1278,22 @@ impl Database {
                         members,
                         event,
                         by,
-                    } => {
-                        self.actors
-                            .event_families
-                            .entry(event.clone())
-                            .or_default()
-                            .push((by.clone(), state.clone()));
-                        views::ActorDef {
-                            family: None,
-                            state: vec![state],
-                            members,
-                            mailbox: catalog::Policy::Durable,
-                            lifetime: Some(Lifetime::Until { event, by }),
-                        }
-                    }
+                    } => views::ActorDef {
+                        family: None,
+                        state: vec![state],
+                        members,
+                        mailbox: Some(catalog::Policy::Durable),
+                        lifetime: Some(Lifetime::Until { event, by }),
+                    },
                     _ => unreachable!("validated actor definition"),
                 };
+                if let Some(Lifetime::Until { event, by }) = &def.lifetime {
+                    self.actors
+                        .event_families
+                        .entry(event.clone())
+                        .or_default()
+                        .push((by.clone(), def.state[0].clone()));
+                }
                 if def.lifetime.is_some() {
                     self.actors.ephemeral_by_type.insert(def.state[0].clone(), name.clone());
                 }

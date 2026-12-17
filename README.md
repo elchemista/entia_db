@@ -64,6 +64,10 @@ commands and many readers need a live view of the same state.
 
 Elixir runs your algorithms and supervision. The Rust engine runs transactions,
 maintains indexes and views, and stores durable data in a local redb file.
+An [optional write-ahead log](docs/guide.md#world-persistence-and-the-write-ahead-log)
+lets durable commits sync a sequential log and lets OTP checkpoint it to redb.
+Use `PERSIST BUFFERED 50 MS` on a world for immediate publication in RAM
+when losing pending changes after a crash is acceptable.
 The working set lives in memory. Plan for it to fit in RAM. EntiaDB is in
 development and has no built-in replication, network server or access control.
 

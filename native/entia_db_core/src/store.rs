@@ -1,5 +1,5 @@
-//! Persistenza. Il motore usa il trait [`Storage`]; P0 offre un solo
-//! backend, [`RedbStorage`], in modalità `durable`.
+//! Persistenza tramite [`Storage`]. [`RedbStorage`] scrive direttamente
+//! in redb oppure sincronizza il WAL e aggiorna redb al checkpoint.
 //!
 //! Formato su disco (versione [`FORMAT_VERSION`], redb 5):
 //!
@@ -29,6 +29,7 @@ use crate::value::{Identity, Record};
 
 mod backup;
 mod memory;
+mod wal;
 pub use backup::{verify_backup, BackupInfo};
 pub use memory::MemoryStorage;
 
@@ -89,10 +90,24 @@ pub trait Storage: Send + Sync {
     fn detach(&self) -> Option<Box<dyn Storage>> {
         None
     }
+    fn checkpoint_due(&self) -> bool {
+        false
+    }
+    fn checkpoint(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Byte in attesa di checkpoint, numero di checkpoint eseguiti.
+    fn wal_stats(&self) -> (u64, u64) {
+        (0, 0)
+    }
 }
 
+#[derive(Clone)]
 pub struct RedbStorage {
     db: Arc<Database>,
+    path: std::path::PathBuf,
+    checkpoint_bytes: u64,
+    wal: Option<Arc<wal::Log>>,
 }
 
 fn storage_err(e: impl std::fmt::Display) -> Error {
@@ -143,12 +158,27 @@ impl RedbStorage {
             }
         }
         let db = Database::create(path).map_err(storage_err)?;
-        Ok(RedbStorage { db: Arc::new(db) })
+        Ok(Self::new(db, path))
+    }
+
+    fn new(db: Database, path: &Path) -> Self {
+        Self {
+            db: Arc::new(db),
+            path: path.to_owned(),
+            checkpoint_bytes: 0,
+            wal: None,
+        }
+    }
+
+    pub(crate) fn with_wal(mut self, bytes: u64) -> Self {
+        self.checkpoint_bytes = bytes;
+        self
     }
 }
 
 impl Storage for RedbStorage {
     fn begin_backup(&self) -> Result<Box<dyn Backup>> {
+        self.checkpoint()?;
         backup::begin(&self.db)
     }
 
@@ -169,7 +199,7 @@ impl Storage for RedbStorage {
                         .map_err(storage_err)?;
                     loaded.db_id = db_id;
                 }
-                Some(Some(version @ (1 | FORMAT_VERSION))) => {
+                Some(Some(version @ (1 | FORMAT_VERSION | wal::FORMAT))) => {
                     let get = |k: &str| -> Result<Vec<u8>> {
                         Ok(meta
                             .get(k)
@@ -202,6 +232,13 @@ impl Storage for RedbStorage {
                     ))
                 }
             }
+            drop(meta);
+            let active = format == Some(Some(wal::FORMAT));
+            if active || self.checkpoint_bytes != 0 {
+                let log = wal::Log::open(&self.path, &txn, active, self.checkpoint_bytes)?;
+                log.recover(&txn, &mut loaded)?;
+                self.wal = Some(Arc::new(log));
+            }
             txn.open_table(CATALOG).map_err(storage_err)?;
             let objects = txn.open_table(OBJECTS).map_err(storage_err)?;
             for row in objects.iter().map_err(storage_err)? {
@@ -212,10 +249,17 @@ impl Storage for RedbStorage {
             }
         }
         txn.commit().map_err(storage_err)?;
+        if let Some(log) = &self.wal {
+            log.reset()?;
+            if self.checkpoint_bytes == 0 {
+                self.wal = None;
+            }
+        }
         Ok(loaded)
     }
 
     fn catalog(&self) -> Result<Vec<(Slot, Definition)>> {
+        self.checkpoint()?;
         let tx = self.db.begin_read().map_err(storage_err)?;
         let table = tx.open_table(CATALOG).map_err(storage_err)?;
         let mut rows = Vec::new();
@@ -239,65 +283,94 @@ impl Storage for RedbStorage {
     }
 
     fn detach(&self) -> Option<Box<dyn Storage>> {
-        Some(Box::new(RedbStorage {
-            db: Arc::clone(&self.db),
-        }))
+        Some(Box::new(self.clone()))
+    }
+    fn checkpoint_due(&self) -> bool {
+        self.wal.as_ref().is_some_and(|log| log.due())
+    }
+    fn checkpoint(&self) -> Result<()> {
+        self.wal.as_ref().map_or(Ok(()), |log| log.checkpoint(&self.db))
+    }
+    fn wal_stats(&self) -> (u64, u64) {
+        self.wal.as_ref().map_or((0, 0), |log| log.stats())
     }
 }
 
 impl RedbStorage {
-    // Una transazione redb, quindi un solo fsync, per dati, catalogo,
-    // revisione e limite delle revisioni pubblicate.
     fn write(&mut self, revision: u64, reserved: Option<u64>, changes: &[Change], edits: &Edits) -> Result<()> {
-        let txn = self.db.begin_write().map_err(storage_err)?;
-        {
-            if !edits.is_empty() {
-                let mut table = txn.open_table(CATALOG).map_err(storage_err)?;
-                for (slot, value) in edits {
-                    let k = encode(slot)?;
-                    if let Some(v) = value {
-                        table.insert(k.as_slice(), encode(v)?.as_slice()).map_err(storage_err)?;
+        let objects = changes.iter().map(|ch| {
+            let value = ch
+                .after
+                .as_ref()
+                .map(|record| {
+                    // Le appartenenze calcolate si ricostruiscono dal catalogo.
+                    if record.groups.iter().any(|g| g.name == crate::db::views::DYNAMIC) {
+                        let mut raw = record.clone();
+                        raw.groups.retain(|g| g.name != crate::db::views::DYNAMIC);
+                        encode(&raw)
                     } else {
-                        table.remove(k.as_slice()).map_err(storage_err)?;
+                        encode(record)
                     }
-                }
-            }
-            let mut objects = txn.open_table(OBJECTS).map_err(storage_err)?;
-            for ch in changes {
-                let key = encode(&ch.identity)?;
-                match &ch.after {
-                    Some(record) => {
-                        // Le appartenenze calcolate si ricostruiscono dal catalogo.
-                        let bytes = if record.groups.iter().any(|g| g.name == crate::db::views::DYNAMIC) {
-                            let mut raw = record.clone();
-                            raw.groups.retain(|g| g.name != crate::db::views::DYNAMIC);
-                            encode(&raw)?
-                        } else {
-                            encode(record)?
-                        };
-                        objects.insert(key.as_slice(), bytes.as_slice()).map_err(storage_err)?;
-                    }
-                    None => {
-                        objects.remove(key.as_slice()).map_err(storage_err)?;
-                    }
-                }
-            }
-            let mut meta = txn.open_table(META).map_err(storage_err)?;
-            meta.insert("revision", revision.to_le_bytes().as_slice())
-                .map_err(storage_err)?;
-            // Senza un nuovo limite resta quello già salvato: abbassarlo
-            // potrebbe far riusare revisioni pubblicate prima di un arresto.
-            if let Some(r) = reserved {
-                meta.insert("reserved", r.to_le_bytes().as_slice())
-                    .map_err(storage_err)?;
+                })
+                .transpose()?;
+            Ok((encode(&ch.identity)?, value))
+        });
+        let catalog = edits
+            .iter()
+            .map(|(slot, v)| Ok((encode(slot)?, v.as_ref().map(encode).transpose()?)));
+        if let Some(log) = &self.wal {
+            return log.append(&self.db, revision, reserved, objects, catalog);
+        }
+        let txn = self.db.begin_write().map_err(storage_err)?;
+        apply(&txn, revision, reserved, objects, catalog)?;
+        txn.commit().map_err(uncertain)
+    }
+}
+
+type Row = (Vec<u8>, Option<Vec<u8>>);
+
+fn apply(
+    txn: &redb::WriteTransaction,
+    revision: u64,
+    reserved: Option<u64>,
+    objects: impl Iterator<Item = Result<Row>>,
+    catalog: impl Iterator<Item = Result<Row>>,
+) -> Result<()> {
+    fn update(
+        txn: &redb::WriteTransaction,
+        table: TableDefinition<&[u8], &[u8]>,
+        rows: impl Iterator<Item = Result<Row>>,
+    ) -> Result<()> {
+        if rows.size_hint().1 == Some(0) {
+            return Ok(());
+        }
+        let mut table = txn.open_table(table).map_err(storage_err)?;
+        for row in rows {
+            let (k, v) = row?;
+            if let Some(v) = v {
+                table.insert(k.as_slice(), v.as_slice()).map_err(storage_err)?;
+            } else {
+                table.remove(k.as_slice()).map_err(storage_err)?;
             }
         }
-        txn.commit().map_err(|e| {
-            Error::new(
-                "storage_uncertain",
-                crate::Phase::Storage,
-                format!("redb commit outcome unknown, reopen the database: {e}"),
-            )
-        })
+        Ok(())
     }
+    update(txn, OBJECTS, objects)?;
+    update(txn, CATALOG, catalog)?;
+    let mut meta = txn.open_table(META).map_err(storage_err)?;
+    meta.insert("revision", revision.to_le_bytes().as_slice())
+        .map_err(storage_err)?;
+    if let Some(r) = reserved {
+        meta.insert("reserved", r.to_le_bytes().as_slice())
+            .map_err(storage_err)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn uncertain(e: impl std::fmt::Display) -> Error {
+    Error::new(
+        "storage_uncertain",
+        Phase::Storage,
+        format!("storage outcome unknown, reopen the database: {e}"),
+    )
 }

@@ -630,7 +630,7 @@ impl Database {
             }
             (Some("after_commit"), []) => return self.process_job(),
             // Il worker di persistenza: il flush avviene nella NIF, fuori dal lock.
-            (Some("persist"), []) => return read(Reply::Pending(self.persistence.delay())),
+            (Some("persist"), []) => return read(Reply::Pending(self.flush_delay())),
             (Some("write"), _) => {
                 let (ops, relaxed, grants) = self
                     .decode_write(cmd)?

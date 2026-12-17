@@ -586,8 +586,10 @@ impl Parser {
         self.expect_kw("FOR")?;
         let types = self.name_list()?;
         let grid = self.eat_kw("SPATIAL").then(|| self.grid()).transpose()?;
+        let persistence = self.eat_kw("PERSIST").then(|| self.policy_value()).transpose()?;
         self.expect_kw("END")?;
         Ok(WorldDecl {
+            persistence,
             name,
             field,
             types,
@@ -719,7 +721,7 @@ impl Parser {
             state,
             members,
             lifetime,
-            mailbox: mailbox.unwrap_or(crate::db::catalog::Policy::Durable),
+            mailbox,
         })
     }
 

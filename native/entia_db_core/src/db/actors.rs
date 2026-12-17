@@ -538,7 +538,7 @@ impl Database {
             activate,
             mail,
             actions: self.action_delay(),
-            flush: self.persistence.delay(),
+            flush: self.flush_delay(),
             leases: self.actors.leases.len(),
         }
     }
@@ -628,7 +628,7 @@ impl Database {
     }
 
     pub fn delay(&self) -> Option<u64> {
-        self.action_delay().into_iter().chain(self.persistence.delay()).min()
+        self.action_delay().into_iter().chain(self.flush_delay()).min()
     }
 
     pub fn advance(&mut self) -> Result<Vec<Notification>> {

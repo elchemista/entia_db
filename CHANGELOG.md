@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Write-ahead log.** `DB.open(path, wal: true)` syncs each durable batch
+  to a checksummed log. OTP checkpoints it to redb. Reopening recovers
+  outstanding batches even when switching back to direct redb writes.
+  Backups remain self-contained. Metrics include `wal_bytes` and `wal_checkpoints`.
+- **World persistence.** `DEFINE WORLD scene BY map FOR ship PERSIST BUFFERED 50 MS END`
+  sets the default for state and inherited actor mailboxes. Buffered
+  objects can carry clocks, expiry, messages and scheduled work. Explicit
+  type and mailbox policies still apply. Forks include pending catalog edits.
+
 - **Actor performance.** Point reads resolve a single state in the native
   read path. The catalog indexes owners by type. Patches retain unchanged
   index entries and group memberships. Large acknowledgments index lease
