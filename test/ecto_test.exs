@@ -51,6 +51,31 @@ defmodule EntiaDB.EctoTest do
     def __entia_etf_fields__, do: [:trajectory, :cargo]
   end
 
+  defmodule Crate do
+    use Ecto.Schema
+
+    schema "crate" do
+      field(:label, :string)
+      field(:contents, :map, default: %{})
+      field(:seals, {:array, :map})
+      field(:packed_at, :utc_datetime_usec)
+    end
+
+    def __entia_maps__, do: :etf
+  end
+
+  # Same columns, stored as JSON.
+  defmodule JsonCrate do
+    use Ecto.Schema
+
+    schema "crate" do
+      field(:label, :string)
+      field(:contents, :map, default: %{})
+      field(:seals, {:array, :map})
+      field(:packed_at, :utc_datetime_usec)
+    end
+  end
+
   @moduletag :tmp_dir
 
   setup %{tmp_dir: dir} do
@@ -90,6 +115,38 @@ defmodule EntiaDB.EctoTest do
     assert b.trajectory == legacy.trajectory
     assert_raise ArgumentError, fn -> Objects.dump(trip, etf: [:id]) end
     assert_raise ArgumentError, fn -> Objects.dump(trip, etf: [:typo]) end
+  end
+
+  test "binary maps give back exactly what JSON maps do", %{db: db} do
+    at = ~U[2026-01-02 03:04:05.000006Z]
+
+    contents = %{
+      :gold => 3,
+      "weight" => 1.0,
+      7 => nil,
+      day: ~D[2026-01-02],
+      nested: %{state: :open, at: at, list: [1, nil, "è", %{ok: true}]}
+    }
+
+    fields = [id: 1, label: "a", contents: contents, seals: [%{by: :ann}], packed_at: at]
+    dumped = Objects.dump(struct(Crate, fields))
+    assert %{"contents" => {:bytes, _}, "seals" => {:bytes, _}, "label" => "a"} = dumped
+    assert is_binary(Objects.dump(struct(JsonCrate, fields))["contents"])
+
+    {:ok, _} = EntiaDB.write(db, [Objects.put_op(struct(Crate, fields))])
+    binary = Objects.get(db, Crate, 1)
+    # A row written before the option was enabled still loads.
+    {:ok, _} = EntiaDB.write(db, [Objects.put_op(struct(JsonCrate, [{:id, 2} | tl(fields)]))])
+    json = Objects.get(db, Crate, 2)
+    assert %{binary | id: 2} == json
+    assert binary.contents["nested"]["at"] == "2026-01-02T03:04:05.000006Z"
+    assert %{"7" => nil, "gold" => 3, "day" => "2026-01-02"} = binary.contents
+    assert Ecto.get_meta(binary, :state) == :loaded
+
+    # A change keeps the encoding of the schema.
+    {:ok, _} = EntiaDB.write(db, [Objects.change_op(%{json | contents: %{gold: 4}}, json)])
+    assert Objects.get(db, Crate, 2).contents == %{"gold" => 4}
+    assert {:ok, %{"contents" => <<131, _::binary>>}} = EntiaDB.get(db, EntiaDB.object(:crate, 2))
   end
 
   test "ETF changesets keep embedded structs and optimistic versions", %{db: db} do

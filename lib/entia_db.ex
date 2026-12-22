@@ -246,6 +246,16 @@ defmodule EntiaDB do
   @spec metrics(db()) :: {:ok, map()} | {:error, Error.t()}
   def metrics(db), do: Native.execute(db, :metrics, nil) |> wrap()
 
+  @doc """
+  Where the resident memory goes, by object type: `:objects`, and estimated bytes
+  of `:fields` (keys and values) and `:memberships` (groups, indexes, type lists).
+  It walks every object under the read lock: a diagnostic, not a gauge to poll.
+  """
+  @spec memory(db()) ::
+          {:ok, %{String.t() => %{objects: integer(), fields: integer(), memberships: integer()}}}
+          | {:error, Error.t()}
+  def memory(db), do: Native.execute(db, :memory, nil) |> wrap()
+
   @doc "Summary of the current state, performance and asynchronous rules waiting or failed."
   @spec diagnostics(db()) :: {:ok, map()} | {:error, Error.t()}
   def diagnostics(db) do
@@ -663,6 +673,20 @@ defmodule EntiaDB do
   @spec dictionary(db(), atom() | String.t()) ::
           {:ok, EntiaDB.Service.dictionary()} | {:error, Error.t()}
   defdelegate dictionary(db, name), to: EntiaDB.Service
+
+  @doc """
+  Ask a subscription to confirm where it is. The subscribed process receives
+  `{:cache_sync, id, revision, tag}` after the changes of every earlier commit,
+  also of commits that did not concern it. Returns an error if the subscription
+  overflowed: `{:resync_required, id}` is then already in the mailbox.
+  """
+  @spec mark(Subscription.t(), term()) :: :ok | {:error, Error.t()}
+  def mark(%Subscription{resource: resource}, tag),
+    do:
+      with(
+        {:error, details} <- Native.execute(resource, :cache_sync, tag),
+        do: wrap({:error, details})
+      )
 
   @doc "Stops deliveries and releases the cursor."
   @spec unsubscribe(Subscription.t()) :: :ok

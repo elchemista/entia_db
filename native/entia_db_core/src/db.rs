@@ -36,6 +36,7 @@ pub use persistence::GroupFlush;
 pub use persistence::PendingFlush;
 mod after_commit;
 pub mod members;
+pub mod memory;
 mod metrics;
 mod migration;
 pub use metrics::Metrics;

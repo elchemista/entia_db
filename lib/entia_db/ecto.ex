@@ -33,6 +33,11 @@ if Code.ensure_loaded?(Ecto.Schema) do
     ETF stores the original Elixir value, including map key types, and loads
     it with `:erlang.binary_to_term/2` and `[:safe]`. Atoms in a term must
     already exist on the reading node. Existing JSON fields still load.
+
+    Define `def __entia_maps__, do: :etf` to store every `:map` and
+    `{:array, :map}` field as ETF with the values JSON would give back:
+    string keys, and dates as text. Reads skip the JSON parser and the application sees no difference. Rules and
+    indexes cannot look inside such a field, as they cannot with JSON text.
     Maps, arrays and embedded schemas stored as JSON need OTP 27 or later (`:json`).
     """
 
@@ -78,27 +83,41 @@ if Code.ensure_loaded?(Ecto.Schema) do
           value <- [Map.fetch!(struct, field)],
           value != nil,
           into: %{} do
-        stored =
-          if field in raw,
-            do: EntiaDB.etf(value),
-            else: dump_value(schema.__schema__(:type, field), value)
-
-        {source(schema, field), stored}
+        {source(schema, field), stored(schema, field, value, raw)}
       end
     end
 
     @doc "Struct of `schema` from EntiaDB fields."
     @spec load(module(), map()) :: struct()
     def load(schema, fields) do
-      values =
-        for field <- schema.__schema__(:fields),
-            stored <- [Map.get(fields, Atom.to_string(schema.__schema__(:field_source, field)))],
-            stored != nil,
-            into: %{} do
-          {field, load_value(schema.__schema__(:type, field), stored)}
-        end
+      {blank, plan} = loader(schema)
 
-      schema |> struct(values) |> Ecto.put_meta(state: :loaded)
+      Enum.reduce(plan, blank, fn {field, source, type}, record ->
+        case fields do
+          %{^source => stored} when stored != nil -> %{record | field => load_value(type, stored)}
+          _ -> record
+        end
+      end)
+    end
+
+    # What a load needs to know about a schema, computed once per compiled
+    # version of the module: a code reload replaces it.
+    defp loader(schema) do
+      version = schema.module_info(:md5)
+
+      case :persistent_term.get({__MODULE__, schema}, nil) do
+        {^version, loader} ->
+          loader
+
+        _ ->
+          plan =
+            for field <- schema.__schema__(:fields),
+                do: {field, source(schema, field), schema.__schema__(:type, field)}
+
+          loader = {schema |> struct() |> Ecto.put_meta(state: :loaded), plan}
+          :persistent_term.put({__MODULE__, schema}, {version, loader})
+          loader
+      end
     end
 
     # Primitives already in EntiaDB's representation need no Ecto conversion.
@@ -148,6 +167,9 @@ if Code.ensure_loaded?(Ecto.Schema) do
     def load_value(type, {:bytes, data}), do: load_value(type, data)
     def load_value(_, <<131, _::binary>> = data), do: :erlang.binary_to_term(data, [:safe])
     def load_value(type, value) when native_scalar(type, value), do: value
+
+    def load_value(:utc_datetime_usec, stored) when is_integer(stored),
+      do: DateTime.from_unix!(stored, :microsecond)
 
     def load_value(type, stored) do
       value = decode_scalar(Ecto.Type.type(type), stored)
@@ -723,7 +745,7 @@ if Code.ensure_loaded?(Ecto.Schema) do
       ref = {schema, id}
       if action == :insert, do: :ok = Transaction.absent(ref)
       {_, original} = Transaction.first(schema, id) || {nil, nil}
-      normalize = opts[:normalize] || fn value -> nulls(jsonable(value)) end
+      normalize = opts[:normalize] || (&plain/1)
 
       pending =
         row
@@ -824,11 +846,35 @@ if Code.ensure_loaded?(Ecto.Schema) do
       end
     end
 
-    defp stored(schema, key, value, raw) do
-      if key in raw,
-        do: EntiaDB.etf(value),
-        else: dump_value(schema.__schema__(:type, key), value)
+    defp stored(schema, field, value, raw) do
+      type = schema.__schema__(:type, field)
+
+      cond do
+        field in raw -> EntiaDB.etf(value)
+        type in [:map, {:array, :map}] and etf_maps?(schema) -> EntiaDB.etf(plain(value))
+        true -> dump_value(type, value)
+      end
     end
+
+    defp etf_maps?(schema),
+      do: function_exported?(schema, :__entia_maps__, 0) and schema.__entia_maps__() == :etf
+
+    # The value a JSON column gives back after a round trip.
+    defp plain(value) when value in [nil, true, false] or is_number(value) or is_binary(value),
+      do: value
+
+    defp plain(%_{} = struct) do
+      case jsonable(struct) do
+        text when is_binary(text) -> text
+        fields -> nulls(fields)
+      end
+    end
+
+    defp plain(map) when is_map(map),
+      do: Map.new(map, fn {k, v} -> {if(is_binary(k), do: k, else: to_string(k)), plain(v)} end)
+
+    defp plain(list) when is_list(list), do: Enum.map(list, &plain/1)
+    defp plain(value), do: value |> jsonable() |> nulls()
 
     @doc "`EntiaDB.write/2` operation that deletes a struct or `{schema, id}`."
     @spec delete_op(struct() | {module(), term()}) :: tuple()

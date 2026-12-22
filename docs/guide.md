@@ -788,6 +788,13 @@ live rows lazily and can span revisions. Closing the database, unsubscribing
 or exiting the process that opened the view releases it. Caches are rebuilt
 from the selected rows on each configured open.
 
+Pass `notify: true` to build a projection of your own on top of a view. The
+process that opened it gets `{:cache_changed, pid, revision, identities}`
+once the rows of a commit are readable, and `{:cache_reloaded, pid, revision}`
+after an overflow, when any row may differ. There is no second subscription
+to keep aligned: when `Cache.sync/2` returns, the messages of every earlier
+commit are already in the mailbox.
+
 ### Update an existing ETS view with a callback
 
 Use `EntiaDB.watch/4` inside the GenServer that owns a protected ETS table.

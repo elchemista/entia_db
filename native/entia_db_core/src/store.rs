@@ -151,6 +151,10 @@ pub(crate) fn random_u128() -> u128 {
     ((words[0] as u128) << 64) | words[1] as u128
 }
 
+/// Every object already lives in memory and the file is read in full only at
+/// startup. The default page cache (1 GiB) would keep a second copy of it.
+const PAGE_CACHE_BYTES: usize = 8 << 20;
+
 impl RedbStorage {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
@@ -159,7 +163,10 @@ impl RedbStorage {
                 std::fs::create_dir_all(parent).map_err(storage_err)?;
             }
         }
-        let db = Database::create(path).map_err(storage_err)?;
+        let db = Database::builder()
+            .set_cache_size(PAGE_CACHE_BYTES)
+            .create(path)
+            .map_err(storage_err)?;
         Ok(Self::new(db, path))
     }
 
