@@ -311,7 +311,8 @@ object. A batch accepts up to 262,144 distinct writes. See
 Use `DB.bytes(binary)` for arbitrary bytes, including non-UTF-8 data.
 `DB.etf(term)` wraps `:erlang.term_to_binary/1` for a field that the engine
 can treat as opaque. Reads return the binary itself. Wrap it in `DB.bytes/1`
-again when writing it back. Keep fields used by EAL, indexes and aggregates
+again when writing it back. Terms over 4 KiB are compressed, which
+`binary_to_term` reads as they are. Keep fields used by EAL, indexes and aggregates
 as ordinary scalars.
 
 ```elixir

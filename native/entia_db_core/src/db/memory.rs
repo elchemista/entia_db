@@ -43,9 +43,12 @@ impl Seen {
         }
     }
 
-    fn members(&mut self, members: &BTreeSet<Identity>) -> usize {
+    fn members(&mut self, members: &Members) -> usize {
         let keys: usize = members.iter().map(|id| self.key(&id.id)).sum();
-        tree(members.len(), size_of::<Identity>()) + keys
+        keys + match members {
+            Members::Few(ids) => BLOCK + ids.capacity() * size_of::<Identity>(),
+            Members::Many(ids) => tree(ids.len(), size_of::<Identity>()),
+        }
     }
 
     fn value(&mut self, value: &Value) -> usize {
@@ -89,7 +92,7 @@ impl Database {
             entry.memberships += groups as u64;
         }
         for (group, members) in &self.groups {
-            let slot = (size_of::<Group>() + size_of::<BTreeSet<Identity>>()) * 3 / 2;
+            let slot = (size_of::<Group>() + size_of::<Members>()) * 3 / 2;
             let bytes = slot + seen.key(&group.key) + seen.members(members);
             Self::charge(&mut types, members, bytes);
         }
@@ -103,7 +106,7 @@ impl Database {
         types
     }
 
-    fn charge(types: &mut BTreeMap<String, TypeMemory>, members: &BTreeSet<Identity>, bytes: usize) {
+    fn charge(types: &mut BTreeMap<String, TypeMemory>, members: &Members, bytes: usize) {
         // Un gruppo misto pesa sul tipo del primo membro: basta per orientarsi.
         if let Some(id) = members.first() {
             types.entry(id.ty.to_string()).or_default().memberships += bytes as u64;

@@ -69,7 +69,7 @@ pub fn matches(v: &Value, op: &str, rhs: &Value) -> bool {
 #[derive(Default)]
 struct Index {
     unique: bool,
-    rows: BTreeMap<Vec<Scalar>, BTreeSet<Identity>>,
+    rows: BTreeMap<Vec<Scalar>, Members>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -91,7 +91,7 @@ struct Rule {
 pub(super) struct Views {
     pub(super) hierarchy: hierarchy::Hierarchy,
     pub(super) worlds: world::Worlds,
-    pub types: HashMap<String, BTreeSet<Identity>>,
+    pub types: HashMap<String, Members>,
     indexes: HashMap<String, BTreeMap<Vec<String>, Index>>,
     rules: HashMap<String, BTreeMap<String, Vec<Rule>>>,
     pub created: HashMap<Group, u64>,
@@ -135,14 +135,14 @@ impl crate::exec::Classify for Views {
 
 impl Views {
     /// Byte stimati degli indici, per tipo.
-    pub(super) fn index_memory(&self, mut members: impl FnMut(&BTreeSet<Identity>) -> usize) -> Vec<(String, usize)> {
+    pub(super) fn index_memory(&self, mut members: impl FnMut(&Members) -> usize) -> Vec<(String, usize)> {
         let mut totals = Vec::new();
         for (ty, indexes) in &self.indexes {
             let mut bytes = 0;
             for index in indexes.values() {
                 bytes += memory::tree(
                     index.rows.len(),
-                    std::mem::size_of::<Vec<Value>>() + std::mem::size_of::<BTreeSet<Identity>>(),
+                    std::mem::size_of::<Vec<Value>>() + std::mem::size_of::<Members>(),
                 );
                 for (key, rows) in &index.rows {
                     bytes += memory::BLOCK + key.len() * std::mem::size_of::<Value>() + members(rows);
@@ -160,12 +160,12 @@ impl Views {
         fields.iter().map(|f| r.fields.get(f).cloned().map(Scalar)).collect()
     }
 
-    pub fn index_set(&self, ty: &str, field: &str, value: &Value) -> Option<Option<&BTreeSet<Identity>>> {
+    pub fn index_set(&self, ty: &str, field: &str, value: &Value) -> Option<Option<&Members>> {
         let index = self.indexes.get(ty)?.get([field.to_owned()].as_slice())?;
         Some(index.rows.get([Scalar(value.clone())].as_slice()))
     }
 
-    pub fn index_rows(&self, ty: &str, fields: &[String]) -> Option<&BTreeMap<Vec<Scalar>, BTreeSet<Identity>>> {
+    pub fn index_rows(&self, ty: &str, fields: &[String]) -> Option<&BTreeMap<Vec<Scalar>, Members>> {
         Some(&self.indexes.get(ty)?.get(fields)?.rows)
     }
 
@@ -542,7 +542,7 @@ impl Views {
         }
     }
 
-    pub fn publish_totals(&mut self, changes: &[Change], groups: &mut HashMap<Group, BTreeSet<Identity>>) {
+    pub fn publish_totals(&mut self, changes: &[Change], groups: &mut HashMap<Group, Members>) {
         for ch in changes {
             let id = &ch.identity;
             if let Some(after) = &ch.after {

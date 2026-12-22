@@ -284,9 +284,21 @@ defmodule EntiaDB do
   @spec bytes(binary()) :: {:bytes, binary()}
   def bytes(data) when is_binary(data), do: {:bytes, data}
 
-  @doc "Serializes a term as ETF for an opaque field. The engine stores only the bytes."
+  @doc """
+  Serializes a term as ETF for an opaque field. The engine stores only the bytes.
+
+  Terms over 4 KiB are compressed, in memory as on disk. `:erlang.binary_to_term/1`
+  reads both forms.
+  """
   @spec etf(term()) :: {:bytes, binary()}
-  def etf(value), do: bytes(:erlang.term_to_binary(value))
+  def etf(value) do
+    data = :erlang.term_to_binary(value)
+
+    # The fastest level: a field is written often and stays in memory.
+    if byte_size(data) > 4096,
+      do: bytes(:erlang.term_to_binary(value, compressed: 1)),
+      else: bytes(data)
+  end
 
   @doc "Local reference to a process, ready for a binary field or a message."
   @spec pid(pid()) :: {:bytes, binary()}
