@@ -7,9 +7,41 @@ use crate::lexer::{tokenize, Tok, Token};
 use crate::subscription::{EventMask, Selector, WatchSpec};
 use crate::value::{limits, Group, Identity, Key, Value};
 
+/// Limiti di annidamento. I sorgenti già nel catalogo possono precedere
+/// quelli attuali: si accettano fino a dove erano eseguibili, altrimenti il
+/// database che li contiene non si riaprirebbe.
+#[derive(Clone, Copy)]
+struct Nesting {
+    levels: usize,
+    operators: usize,
+}
+
+const CURRENT: Nesting = Nesting {
+    levels: limits::MAX_DEPTH,
+    operators: limits::MAX_OPERATORS,
+};
+const STORED: Nesting = Nesting {
+    levels: 100,
+    operators: 400,
+};
+
+/// Come [`parse_action`], per un sorgente già accettato e salvato.
+pub fn parse_stored_action(src: &str) -> Result<Action> {
+    action(src, STORED)
+}
+
+/// Come [`parse_catalog`], per un sorgente già accettato e salvato.
+pub fn parse_stored_catalog(src: &str) -> Result<CatalogStmt> {
+    catalog(src, STORED)
+}
+
 /// Analizza un'azione: `[VALIDATE | SIMULATE] (ATOMIC … END | istruzione)`.
 pub fn parse_action(src: &str) -> Result<Action> {
-    let mut p = Parser::new(src)?;
+    action(src, CURRENT)
+}
+
+fn action(src: &str, nesting: Nesting) -> Result<Action> {
+    let mut p = Parser::new(src, nesting)?;
     let mode = if p.eat_kw("VALIDATE") {
         Mode::Validate
     } else if p.eat_kw("SIMULATE") {
@@ -54,7 +86,7 @@ pub fn parse_action(src: &str) -> Result<Action> {
 
 /// Analizza una sottoscrizione `WATCH`.
 pub fn parse_watch(src: &str) -> Result<WatchSpec> {
-    let mut p = Parser::new(src)?;
+    let mut p = Parser::new(src, CURRENT)?;
     p.expect_kw("WATCH")?;
     let selector = if p.at_kw("AGGREGATE") || p.at_kw("DYNAMIC") {
         let kind = if p.eat_kw("DYNAMIC") {
@@ -236,7 +268,11 @@ pub fn is_catalog(src: &str) -> bool {
 /// END
 /// ```
 pub fn parse_catalog(src: &str) -> Result<CatalogStmt> {
-    let mut p = Parser::new(src)?;
+    catalog(src, CURRENT)
+}
+
+fn catalog(src: &str, nesting: Nesting) -> Result<CatalogStmt> {
+    let mut p = Parser::new(src, nesting)?;
     if p.eat_kw("DROP") {
         p.expect_kw("RULE")?;
         let name = p.name("a rule name")?;
@@ -295,7 +331,7 @@ pub fn parse_catalog(src: &str) -> Result<CatalogStmt> {
         match p.next() {
             Tok::Str(event) => Trigger::Event(event),
             _ => {
-                p.i -= 1;
+                p.back();
                 return Err(p.err("expected an event name in double quotes"));
             }
         }
@@ -305,7 +341,7 @@ pub fn parse_catalog(src: &str) -> Result<CatalogStmt> {
         let kind = match p.next() {
             Tok::Ident(w) => w.to_ascii_uppercase(),
             _ => {
-                p.i -= 1;
+                p.back();
                 return Err(p.err("expected CREATE, DELETE, CHANGE, WHEN, ENTER, EXIT, MOVE, LINK or UNLINK"));
             }
         };
@@ -339,7 +375,7 @@ pub fn parse_catalog(src: &str) -> Result<CatalogStmt> {
         match p.next() {
             Tok::Param(alias) => Some(alias),
             _ => {
-                p.i -= 1;
+                p.back();
                 return Err(p.err("expected an alias such as `$arrival`"));
             }
         }
@@ -405,17 +441,28 @@ const KEYWORDS: &[&str] = &[
 struct Parser {
     toks: Vec<Token>,
     i: usize,
+    /// Posizione prima dell'ultimo `next`, che a fine testo non avanza.
+    last: usize,
     depth: usize,
+    /// `FOR EACH` aperti, contati insieme alla profondità delle espressioni.
+    loops: usize,
+    nesting: Nesting,
+    /// Operatori binari annidati nell'ultima espressione letta.
+    height: usize,
     /// Testo sorgente, per conservare le condizioni `REQUIRE` di `SCHEDULE`.
     src: String,
 }
 
 impl Parser {
-    fn new(src: &str) -> Result<Self> {
+    fn new(src: &str, nesting: Nesting) -> Result<Self> {
         Ok(Parser {
             toks: tokenize(src)?,
             i: 0,
+            last: 0,
             depth: 0,
+            loops: 0,
+            nesting,
+            height: 0,
             src: src.to_string(),
         })
     }
@@ -433,11 +480,17 @@ impl Parser {
     }
 
     fn next(&mut self) -> Tok {
+        self.last = self.i;
         let t = self.toks[self.i].tok.clone();
         if self.i < self.toks.len() - 1 {
             self.i += 1;
         }
         t
+    }
+
+    /// Annulla l'ultimo `next`, per segnalare l'errore sul token letto.
+    fn back(&mut self) {
+        self.i = self.last;
     }
 
     fn err(&self, msg: impl Into<String>) -> Error {
@@ -541,20 +594,20 @@ impl Parser {
             priority: None,
         };
         loop {
-            if self.eat_kw("WITH") && stmt.params.is_empty() {
+            if stmt.params.is_empty() && self.eat_kw("WITH") {
                 stmt.params = self.assigns()?;
-            } else if self.eat_kw("REQUIRE") && stmt.require.is_none() {
+            } else if stmt.require.is_none() && self.eat_kw("REQUIRE") {
                 // Si conserva il testo: la condizione si ricompila all'esecuzione.
                 let from = byte_offset(&self.src, self.pos());
                 self.expr()?;
                 let to = byte_offset(&self.src, self.pos());
                 stmt.require = Some(self.src[from..to].trim().to_string());
-            } else if self.eat_kw("KEY") && stmt.key.is_none() {
+            } else if stmt.key.is_none() && self.eat_kw("KEY") {
                 stmt.key = Some(self.expr()?);
-            } else if self.eat_kw("EXPIRES") && stmt.expires.is_none() {
+            } else if stmt.expires.is_none() && self.eat_kw("EXPIRES") {
                 self.expect_kw("AFTER")?;
                 stmt.expires = Some((self.expr()?, self.time_unit()?));
-            } else if self.eat_kw("PRIORITY") && stmt.priority.is_none() {
+            } else if stmt.priority.is_none() && self.eat_kw("PRIORITY") {
                 stmt.priority = Some(self.expr()?);
             } else {
                 break;
@@ -607,7 +660,7 @@ impl Parser {
             Tok::Int(n) => n as f64,
             Tok::Float(f) => f,
             _ => {
-                self.i -= 1;
+                self.back();
                 return Err(self.err("expected a positive cell size"));
             }
         };
@@ -683,6 +736,7 @@ impl Parser {
                 lifetime = Some(if self.eat_kw("UNTIL") {
                     self.expect_kw("EVENT")?;
                     let Tok::Str(event) = self.next() else {
+                        self.back();
                         return Err(self.err("expected a quoted event name"));
                     };
                     crate::value::check_name_len(&event, "event")?;
@@ -814,8 +868,12 @@ impl Parser {
 
     fn enter(&mut self) -> Result<()> {
         self.depth += 1;
-        if self.depth > limits::MAX_DEPTH {
-            return Err(Error::new("limit_exceeded", Phase::Parse, "expression nested too deeply").at(self.pos()));
+        self.check_nesting()
+    }
+
+    fn check_nesting(&self) -> Result<()> {
+        if self.depth > limits::MAX_DEPTH || self.depth + self.loops > self.nesting.levels {
+            return Err(Error::new("limit_exceeded", Phase::Parse, "action nested too deeply").at(self.pos()));
         }
         Ok(())
     }
@@ -923,6 +981,8 @@ impl Parser {
             }
             "FOR" => {
                 self.expect_kw("EACH")?;
+                self.loops += 1;
+                self.check_nesting()?;
                 let ty = match self.peek() {
                     Tok::Ident(_) => Some(self.name("an object type")?),
                     _ => None,
@@ -930,7 +990,7 @@ impl Parser {
                 let var = match self.next() {
                     Tok::Param(name) => name,
                     _ => {
-                        self.i -= 1;
+                        self.back();
                         return Err(self.err("expected a `$variable`"));
                     }
                 };
@@ -947,13 +1007,14 @@ impl Parser {
                     self.skip_semis();
                 }
                 self.expect_kw("END")?;
+                self.loops -= 1;
                 StmtKind::ForEach { ty, var, group, body }
             }
             "SEND" => {
                 let name = match self.next() {
                     Tok::Str(s) | Tok::Ident(s) => s,
                     _ => {
-                        self.i -= 1;
+                        self.back();
                         return Err(self.err("expected a message name"));
                     }
                 };
@@ -991,7 +1052,7 @@ impl Parser {
                 let name = match self.next() {
                     Tok::Str(s) | Tok::Ident(s) => s,
                     _ => {
-                        self.i -= 1;
+                        self.back();
                         return Err(self.err("expected an event name"));
                     }
                 };
@@ -1021,7 +1082,7 @@ impl Parser {
                 }
             }
             _ => {
-                self.i -= 1;
+                self.back();
                 return Err(self.err("expected a statement"));
             }
         };
@@ -1163,7 +1224,7 @@ impl Parser {
             Tok::Ident(w) if !neg && w.eq_ignore_ascii_case("FALSE") => Value::Bool(false),
             Tok::Ident(w) if !neg && w.eq_ignore_ascii_case("NULL") => Value::Null,
             _ => {
-                self.i -= 1;
+                self.back();
                 return Err(self.err("expected a literal value"));
             }
         };
@@ -1173,27 +1234,74 @@ impl Parser {
     // expr := or
     fn expr(&mut self) -> Result<Expr> {
         self.enter()?;
+        // Un'espressione contenuta (chiave, parentesi) alza l'altezza di
+        // quella esterna, non la sostituisce.
+        let outer = std::mem::take(&mut self.height);
         let e = self.or_expr();
+        self.height = self.height.max(outer);
         self.depth -= 1;
         e
     }
 
-    fn or_expr(&mut self) -> Result<Expr> {
-        let mut left = self.and_expr()?;
-        while self.eat_kw("OR") {
-            let right = self.and_expr()?;
-            left = Expr::Bin(BinOp::Or, Box::new(left), Box::new(right));
+    /// Operando di una catena, con la sua altezza.
+    fn operand(&mut self, parse: fn(&mut Self) -> Result<Expr>) -> Result<(Expr, usize)> {
+        self.height = 0;
+        let e = parse(self)?;
+        Ok((e, self.height))
+    }
+
+    fn binary(&mut self, op: BinOp, left: (Expr, usize), right: (Expr, usize)) -> Result<(Expr, usize)> {
+        let height = left.1.max(right.1) + 1;
+        if height > self.nesting.operators {
+            return Err(Error::new(
+                "limit_exceeded",
+                Phase::Parse,
+                format!(
+                    "an expression is limited to {} nested operators",
+                    self.nesting.operators
+                ),
+            )
+            .at(self.pos()));
         }
-        Ok(left)
+        self.height = height;
+        Ok((Expr::Bin(op, Box::new(left.0), Box::new(right.0)), height))
+    }
+
+    /// `a AND b AND c`. Una catena lunga diventa un albero bilanciato: stesso
+    /// ordine di valutazione e stesso cortocircuito, senza ricorsione profonda.
+    fn logical(&mut self, kw: &str, op: BinOp, next: fn(&mut Self) -> Result<Expr>) -> Result<Expr> {
+        const FLAT: usize = 32;
+        let first = self.operand(next)?;
+        let mut terms = vec![first];
+        while self.eat_kw(kw) {
+            terms.push(self.operand(next)?);
+        }
+        while terms.len() > FLAT {
+            let mut level = Vec::with_capacity(terms.len() / 2 + 1);
+            let mut pairs = terms.into_iter();
+            while let Some(left) = pairs.next() {
+                level.push(match pairs.next() {
+                    Some(right) => self.binary(op, left, right)?,
+                    None => left,
+                });
+            }
+            terms = level;
+        }
+        let mut terms = terms.into_iter();
+        let mut left = terms.next().expect("at least one operand");
+        for right in terms {
+            left = self.binary(op, left, right)?;
+        }
+        self.height = left.1;
+        Ok(left.0)
+    }
+
+    fn or_expr(&mut self) -> Result<Expr> {
+        self.logical("OR", BinOp::Or, Self::and_expr)
     }
 
     fn and_expr(&mut self) -> Result<Expr> {
-        let mut left = self.not_expr()?;
-        while self.eat_kw("AND") {
-            let right = self.not_expr()?;
-            left = Expr::Bin(BinOp::And, Box::new(left), Box::new(right));
-        }
-        Ok(left)
+        self.logical("AND", BinOp::And, Self::not_expr)
     }
 
     fn not_expr(&mut self) -> Result<Expr> {
@@ -1207,7 +1315,7 @@ impl Parser {
     }
 
     fn cmp_expr(&mut self) -> Result<Expr> {
-        let left = self.add_expr()?;
+        let left = self.operand(Self::add_expr)?;
         let op = match self.peek() {
             Tok::Eq => BinOp::Eq,
             Tok::Ne => BinOp::Ne,
@@ -1215,42 +1323,46 @@ impl Parser {
             Tok::Le => BinOp::Le,
             Tok::Gt => BinOp::Gt,
             Tok::Ge => BinOp::Ge,
-            _ => return Ok(left),
+            _ => return Ok(left.0),
         };
         self.next();
-        let right = self.add_expr()?;
+        let right = self.operand(Self::add_expr)?;
         if matches!(self.peek(), Tok::Eq | Tok::Ne | Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge) {
             return Err(self.err("comparisons cannot be chained"));
         }
-        Ok(Expr::Bin(op, Box::new(left), Box::new(right)))
+        Ok(self.binary(op, left, right)?.0)
     }
 
     fn add_expr(&mut self) -> Result<Expr> {
-        let mut left = self.mul_expr()?;
+        let mut left = self.operand(Self::mul_expr)?;
         loop {
             let op = match self.peek() {
                 Tok::Plus => BinOp::Add,
                 Tok::Minus => BinOp::Sub,
-                _ => return Ok(left),
+                _ => break,
             };
             self.next();
-            let right = self.mul_expr()?;
-            left = Expr::Bin(op, Box::new(left), Box::new(right));
+            let right = self.operand(Self::mul_expr)?;
+            left = self.binary(op, left, right)?;
         }
+        self.height = left.1;
+        Ok(left.0)
     }
 
     fn mul_expr(&mut self) -> Result<Expr> {
-        let mut left = self.unary()?;
+        let mut left = self.operand(Self::unary)?;
         loop {
             let op = match self.peek() {
                 Tok::Star => BinOp::Mul,
                 Tok::Slash => BinOp::Div,
-                _ => return Ok(left),
+                _ => break,
             };
             self.next();
-            let right = self.unary()?;
-            left = Expr::Bin(op, Box::new(left), Box::new(right));
+            let right = self.operand(Self::unary)?;
+            left = self.binary(op, left, right)?;
         }
+        self.height = left.1;
+        Ok(left.0)
     }
 
     fn unary(&mut self) -> Result<Expr> {

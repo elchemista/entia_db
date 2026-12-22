@@ -3,6 +3,29 @@
 use super::*;
 use std::collections::VecDeque;
 
+/// Messaggi di una sottoscrizione in attesa di invio.
+#[derive(Default)]
+pub(super) struct Lane {
+    pub(super) queue: std::collections::VecDeque<(Outgoing, u64)>,
+    /// Un thread la sta inviando: gli altri non la toccano.
+    pub(super) active: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Lanes {
+    pub(super) lanes: HashMap<u64, Lane>,
+    /// Corsie con messaggi e nessun mittente, ciascuna una volta sola.
+    pub(super) ready: std::collections::VecDeque<u64>,
+    /// Messaggi e byte stimati in coda, per le metriche.
+    pub(super) workers: usize,
+    pub(super) stopping: bool,
+    pub(super) peak: u64,
+    pub(super) backlog: u64,
+    pub(super) bytes: u64,
+    /// Thread in attesa che una corsia attiva si liberi.
+    pub(super) sleepers: u64,
+}
+
 type Batch = VecDeque<(Outgoing, u64)>;
 pub(super) const TERMINAL: u64 = 16;
 
@@ -42,7 +65,9 @@ impl Pool {
                         let count = batch.len() as u64;
                         for (out, size) in batch {
                             bytes += size;
-                            match out.message {
+                            // Un messaggio che non si codifica non deve
+                            // fermare il worker né lasciare attiva la corsia.
+                            let sent = guarded(|| match out.message {
                                 DeliveryJob::Notification(message) => {
                                     env.run(|e| {
                                         let _ = e.send(&out.pid, encode_message(e, out.id, &message));
@@ -52,6 +77,9 @@ impl Pool {
                                 DeliveryJob::Marker(mut saved, term) => {
                                     let _ = saved.send_and_clear(&out.pid, |e| term.load(e));
                                 }
+                            });
+                            if sent.is_none() {
+                                env = rustler::OwnedEnv::new();
                             }
                         }
                         pool.finish(id, count, bytes);
@@ -97,7 +125,8 @@ impl Pool {
                 state.ready.push_back(id);
             }
         }
-        if state.ready.len() == 1 {
+        // Con qualcuno in `drain_lane` un solo segnale potrebbe andare a lui.
+        if state.ready.len() == 1 && state.sleepers == 0 {
             self.cv.notify_one();
         } else {
             self.cv.notify_all();

@@ -18,6 +18,7 @@ impl MemoryStorage {
                 db_id,
                 revision,
                 reserved: revision,
+                wal_discarded: 0,
                 objects,
             }),
             catalog,

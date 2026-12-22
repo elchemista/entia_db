@@ -301,7 +301,8 @@ repeated keys. Like `fetch/2`, `find/4` and `scan/2`, it holds one shared
 read lock to capture the rows at one revision. Rust releases the lock
 before encoding the result. A `write/2` batch is atomic. Its `:expect` checks run before the writes, and
 `nil` means the object must not exist. `:put` replaces the fields and keeps
-memberships, `:patch` changes some fields, and `:delete` ignores a missing
+memberships, `:patch` changes some fields
+(`remove: [name]` as a fourth element drops others), and `:delete` ignores a missing
 object. A batch accepts up to 262,144 distinct writes. See
 [mixed transactions](#mixed-transactions) for crash recovery guarantees.
 
@@ -1355,7 +1356,8 @@ DB.write(db, [{:patch, ship, %{"status" => "travelling"}}, {:schedule, :arrive, 
 The same key replaces a pending schedule (without `key:`, one per action and
 object). The entry is removed in the same commit as the action's effects, so
 the action never runs twice. A false `REQUIRE` or an expired schedule is dropped
-without effects. Other failures retry with a growing delay, three times.
+without effects. While another process holds a lease on the target, the action
+waits for its release. Other failures retry with a growing delay, three times.
 Schedules are stored in the catalog and survive reopening.
 
 ## Time-dependent fields and expiration
@@ -1708,8 +1710,10 @@ The active file uses format 3 so older readers cannot bypass recovery.
 Opening without `wal: true` recovers the log before returning to direct
 redb writes (format 2). The empty journal header can remain on disk.
 Use `DB.backup/2` for a standalone copy. Recovery skips frames already
-checkpointed, discards an incomplete final append and rejects foreign logs,
-missing active journals and checksum errors. It applies the recorded
+checkpointed and rejects foreign logs, missing active journals and a
+damaged frame followed by another one. A damaged final frame counts as an
+append interrupted by a power loss: recovery discards it, logs a warning and
+reports `wal_discarded_bytes` in `DB.metrics/1`. It applies the recorded
 values without running EAL or emitting the original notifications again.
 
 `DB.metrics/1` reports logical `wal_bytes` since checkpoint and
@@ -2069,7 +2073,7 @@ triggered it, for example ``rule `reserve_stock` on order(1002): REQUIRE
 condition is false``.
 
 The [engine limits](../native/entia_db_core/src/value.rs) include 64 KiB of EAL
-text, 256 statements, 256 explicit events, 4,096 modified objects per action,
+text, 256 statements, 32 nested levels, 256 nested operators per expression, 256 explicit events, 4,096 modified objects per action,
 1,024 fields per object, 255 bytes per name or string key, and 1 MiB per string
 or byte field. Bind large values as parameters.
 

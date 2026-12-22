@@ -17,7 +17,7 @@ impl Database {
             return Err(fail("invalid_param", "invalid schedule delay or expiry"));
         }
         if let Some(src) = &decl.require {
-            parser::parse_action(&format!("REQUIRE {src}"))?;
+            parser::parse_stored_action(&format!("REQUIRE {src}"))?;
         }
         let key = decl.key.unwrap_or_else(|| format!("{}:{}", decl.action, decl.target));
         check_name_len(&key, "schedule key")?;
@@ -41,10 +41,52 @@ impl Database {
         ))
     }
 
+    /// Modifiche al catalogo per le pianificazioni di un'azione. `true` se ne
+    /// aggiunge almeno una.
+    pub(super) fn schedule_edits(&self, planned: Vec<crate::exec::Planned>, edits: &mut Edits) -> Result<bool> {
+        use crate::exec::Planned;
+        let mut added = false;
+        for plan in planned {
+            match plan {
+                Planned::Set(decl, params) => {
+                    let (slot, def) = self.schedule_edit(*decl, params)?;
+                    edits.insert(slot, Some(def));
+                    added = true;
+                }
+                Planned::Cancel(key) => {
+                    let slot = Slot::Scheduled(key.clone());
+                    let exists = self
+                        .overlay()
+                        .and_then(|o| o.catalog.get(&slot))
+                        .map_or_else(|| self.schedules.contains_key(&key), Option::is_some);
+                    if exists {
+                        edits.insert(slot, None);
+                    } else {
+                        edits.remove(&slot);
+                    }
+                }
+            }
+        }
+        Ok(added)
+    }
+
+    /// Il bersaglio ha una lease attiva: non è un errore dell'azione. Si
+    /// riprova fra poco, senza consumare tentativi e senza scrivere su disco.
+    fn postpone_schedule(&mut self, key: &str) {
+        if let Some(s) = self.schedules.get_mut(key) {
+            self.ready_schedules
+                .remove(&(s.due, s.priority.saturating_neg(), key.to_string()));
+            s.due = actors::now() + after_commit::LEASED_RETRY_MS;
+            self.ready_schedules
+                .insert((s.due, s.priority.saturating_neg(), key.to_string()));
+        }
+    }
+
     pub(super) fn install_schedule(&mut self, key: String, s: Box<Scheduled>) {
         self.uninstall_schedule(&key);
         if s.attempts < after_commit::MAX_ATTEMPTS {
-            self.ready_schedules.insert((s.due, -s.priority, key.clone()));
+            self.ready_schedules
+                .insert((s.due, s.priority.saturating_neg(), key.clone()));
         }
         if self.ephemeral(&s.target).is_some() {
             self.ephemeral_schedules
@@ -57,7 +99,8 @@ impl Database {
 
     pub(super) fn uninstall_schedule(&mut self, key: &str) {
         if let Some(old) = self.schedules.remove(key) {
-            self.ready_schedules.remove(&(old.due, -old.priority, key.to_string()));
+            self.ready_schedules
+                .remove(&(old.due, old.priority.saturating_neg(), key.to_string()));
             if let Some(keys) = self.ephemeral_schedules.get_mut(&old.target) {
                 keys.remove(key);
                 if keys.is_empty() {
@@ -85,7 +128,7 @@ impl Database {
             return Ok(None);
         }
         let mut s = self.schedules[&key].clone();
-        let slot = Slot::Scheduled(key);
+        let slot = Slot::Scheduled(key.clone());
         let drop_it = |db: &mut Database| {
             let edits = Edits::from([(slot.clone(), None)]);
             db.commit(vec![], vec![], edits, Output::None, CommitKind::Strongest)
@@ -109,6 +152,10 @@ impl Database {
         match self.run_with(&plan, params, &Grants::default(), Edits::from([(slot.clone(), None)])) {
             Ok(out) => Ok(Some(out)),
             Err(e) if e.phase == Phase::Storage => Err(e),
+            Err(e) if e.code == "lease_busy" => {
+                self.postpone_schedule(&key);
+                Ok(None)
+            }
             // La condizione non vale più: si scarta senza effetti.
             Err(e) if e.code == "requirement_failed" && s.require.is_some() => drop_it(self).map(Some),
             Err(e) => {
@@ -127,7 +174,7 @@ impl Database {
         let registered = self.registered(&s.action)?;
         let mut stmts = Vec::new();
         if let Some(src) = &s.require {
-            stmts.extend(parser::parse_action(&format!("REQUIRE {src}"))?.stmts);
+            stmts.extend(parser::parse_stored_action(&format!("REQUIRE {src}"))?.stmts);
         }
         stmts.extend(registered.action.stmts.iter().cloned());
         self.prepare(crate::ast::Action {

@@ -188,3 +188,59 @@ fn parses_watch() {
     );
     let _ = Delivery::Delta;
 }
+
+#[test]
+fn long_chains_and_nested_loops_are_limited_before_recursion() {
+    let chain = |op: &str, n: usize| format!("RETURN {}1", format!("1 {op} ").repeat(n));
+    for op in ["+", "*"] {
+        assert!(parse_action(&chain(op, 256)).is_ok());
+        assert_eq!(parse_action(&chain(op, 257)).unwrap_err().code, "limit_exceeded");
+        assert_eq!(parse_action(&chain(op, 9000)).unwrap_err().code, "limit_exceeded");
+    }
+    // AND e OR lunghi si bilanciano: conta solo la profondità degli operandi.
+    for op in ["AND", "OR"] {
+        assert!(parse_action(&chain(op, 9000)).is_ok());
+        let deep = format!("RETURN TRUE {op} 1 = {}", &chain("+", 256)[7..]);
+        assert_eq!(parse_action(&deep).unwrap_err().code, "limit_exceeded");
+    }
+    // Gli annidamenti si sommano anche attraverso parentesi e chiavi.
+    let half = &chain("+", 150)[7..];
+    for src in [
+        format!("RETURN ({half}) + {half}"),
+        format!("RETURN t({half}).n + {half}"),
+    ] {
+        assert_eq!(parse_action(&src).unwrap_err().code, "limit_exceeded");
+    }
+    // Il limite vale per espressione, non per azione.
+    let one = chain("+", 200);
+    let two = format!("RETURN {} AS a, {} AS b", &one[7..], &one[7..]);
+    assert!(parse_action(&two).is_ok());
+    let nested = |n: usize| {
+        let open: String = (0..n).map(|i| format!("FOR EACH $v{i} IN GROUP g(1) DO ")).collect();
+        format!("{open} DELETE t(1) {}", "END ".repeat(n))
+    };
+    assert!(parse_action(&nested(31)).is_ok());
+    assert_eq!(parse_action(&nested(1500)).unwrap_err().code, "limit_exceeded");
+}
+
+#[test]
+fn errors_at_the_end_of_input_name_the_end() {
+    for src in ["EMIT", "SEND", "CREATE t(1) WITH a =", "FOR EACH"] {
+        let e = parse_action(src).unwrap_err();
+        assert!(e.message.contains("found end of input"), "{src}: {}", e.message);
+    }
+    assert!(parse_action("SCHEDULE ACTION a FOR t(1) AFTER 1 SECONDS WITH a = 1 WITH PRIORITY 3").is_err());
+}
+
+#[test]
+fn stored_sources_keep_the_nesting_they_were_accepted_with() {
+    use entia_db_core::parser::{parse_catalog, parse_stored_action, parse_stored_catalog};
+    let sum = |n: usize| format!("1{}", " + 1".repeat(n));
+    let action = format!("RETURN {}", sum(400));
+    assert_eq!(parse_action(&action).unwrap_err().code, "limit_exceeded");
+    assert!(parse_stored_action(&action).is_ok());
+    let rule = format!("DEFINE RULE r ON t CREATE DO SET $self.n TO {} END", sum(400));
+    assert_eq!(parse_catalog(&rule).unwrap_err().code, "limit_exceeded");
+    assert!(parse_stored_catalog(&rule).is_ok());
+    assert!(parse_stored_action(&format!("RETURN {}", sum(5000))).is_err());
+}

@@ -47,6 +47,8 @@ pub struct Loaded {
     pub revision: u64,
     /// Limite delle revisioni pubblicate, almeno `revision`.
     pub reserved: u64,
+    /// Byte dell'ultimo frame WAL, incompleto o alterato, scartati.
+    pub wal_discarded: u64,
     pub objects: Vec<(Identity, Record)>,
 }
 

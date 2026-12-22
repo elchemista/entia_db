@@ -120,13 +120,13 @@ pub fn verify_backup(source: impl AsRef<Path>) -> Result<BackupInfo> {
                 history_count += 1;
             }
             (_, Definition::Rule(src)) => {
-                crate::parser::parse_catalog(&src)?;
+                crate::parser::parse_stored_catalog(&src)?;
             }
             (_, Definition::Action(src) | Definition::Reaction { src, .. }) => {
-                crate::plan::validate(crate::parser::parse_action(&src)?, 0)?;
+                crate::plan::validate(crate::parser::parse_stored_action(&src)?, 0)?;
             }
             (_, Definition::Job(job)) => {
-                crate::parser::parse_catalog(&job.source)?;
+                crate::parser::parse_stored_catalog(&job.source)?;
             }
             _ => {}
         }

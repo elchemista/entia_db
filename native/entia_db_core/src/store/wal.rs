@@ -230,6 +230,13 @@ impl Log {
     }
 }
 
+/// Esito della lettura di un frame. Un errore di I/O non è un frame alterato.
+enum Frame {
+    End,
+    Valid(u64),
+    Bad(&'static str),
+}
+
 fn replay(txn: &redb::WriteTransaction, file: &mut File, mut recover: Option<&mut Loaded>) -> Result<u64> {
     let mut seq = txn
         .open_table(META)
@@ -239,68 +246,37 @@ fn replay(txn: &redb::WriteTransaction, file: &mut File, mut recover: Option<&mu
         .map(|v| read_u64(v.value()).ok_or_else(|| corrupt("wal_seq")))
         .transpose()?
         .unwrap_or(0);
-    file.seek(SeekFrom::Start(HEADER)).map_err(storage_err)?;
     let mut remaining = file
         .metadata()
         .map_err(storage_err)?
         .len()
         .checked_sub(HEADER)
         .ok_or_else(|| corrupt("WAL header"))?;
+    let mut start = file.seek(SeekFrom::Start(HEADER)).map_err(storage_err)?;
     let mut body = Vec::new();
     let mut previous = None;
-    while remaining > 0 {
-        if remaining < FRAME as u64 {
-            if recover.is_some() {
+    loop {
+        let current = match next_frame(file, remaining, &mut body)? {
+            Frame::End => break,
+            Frame::Valid(current) => current,
+            Frame::Bad(what) => {
+                let Some(loaded) = &mut recover else {
+                    return Err(corrupt(what));
+                };
+                // Un solo frame alla volta attende il sync, e le sue pagine
+                // possono raggiungere il disco in qualsiasi ordine. Se dopo
+                // non c'è un altro frame, il commit non era confermato.
+                loaded.wal_discarded = torn_tail(file, start, previous.unwrap_or(0))?.ok_or_else(|| corrupt(what))?;
                 break;
             }
-            zero_tail(file)?;
-            break;
-        }
-        let mut head = [0; FRAME];
-        file.read_exact(&mut head).map_err(storage_err)?;
-        remaining -= FRAME as u64;
-        if head == [0; FRAME] {
-            zero_tail(file)?;
-            break;
-        }
-        if checksum(&head[..20]).to_le_bytes() != head[20..] {
-            // Ultima intestazione interrotta nello spazio già riservato.
-            if recover.is_some() && head[20..] == [0; 4] {
-                zero_tail(file)?;
-                break;
-            }
-            return Err(corrupt("WAL header checksum"));
-        }
-        let current = read_u64(&head[..8]).unwrap();
-        let len = read_u64(&head[8..16]).unwrap();
+        };
         if current == 0 || current > seq.saturating_add(1) || previous.is_some_and(|p| p != current - 1) {
             return Err(corrupt("WAL sequence"));
         }
-        if len.saturating_add(END.len() as u64) > remaining {
-            if recover.is_some() {
-                break;
-            }
-            return Err(corrupt("short WAL frame"));
-        }
         previous = Some(current);
-        remaining -= len + END.len() as u64;
-        body.clear();
-        let size = usize::try_from(len).map_err(storage_err)?;
-        body.try_reserve(size).map_err(storage_err)?;
-        body.resize(size, 0);
-        file.read_exact(&mut body).map_err(storage_err)?;
-        let mut end = [0; 4];
-        file.read_exact(&mut end).map_err(storage_err)?;
-        if end != *END {
-            if recover.is_some() && (0..END.len()).any(|i| end[..i] == END[..i] && end[i..].iter().all(|b| *b == 0)) {
-                zero_tail(file)?;
-                break;
-            }
-            return Err(corrupt("WAL end marker"));
-        }
-        if checksum(&body).to_le_bytes() != head[16..20] {
-            return Err(corrupt("WAL checksum"));
-        }
+        let size = (FRAME + body.len() + END.len()) as u64;
+        remaining -= size;
+        start += size;
         if current <= seq {
             continue;
         }
@@ -327,16 +303,75 @@ fn replay(txn: &redb::WriteTransaction, file: &mut File, mut recover: Option<&mu
     Ok(seq)
 }
 
-fn zero_tail(file: &mut File) -> Result<()> {
-    // Un buco interno non può nascondere frame successivi.
+/// Sequenza e lunghezza di un'intestazione integra.
+fn header(head: &[u8]) -> Option<(u64, u64)> {
+    (checksum(&head[..20]).to_le_bytes() == head[20..FRAME])
+        .then(|| (read_u64(&head[..8]).unwrap(), read_u64(&head[8..16]).unwrap()))
+}
+
+fn next_frame(file: &mut File, remaining: u64, body: &mut Vec<u8>) -> Result<Frame> {
+    if remaining < FRAME as u64 {
+        return if zero_tail(file)? {
+            Ok(Frame::End)
+        } else {
+            Ok(Frame::Bad("WAL gap"))
+        };
+    }
+    let mut head = [0; FRAME];
+    file.read_exact(&mut head).map_err(storage_err)?;
+    if head == [0; FRAME] {
+        // Un buco interno non può nascondere frame successivi.
+        return if zero_tail(file)? {
+            Ok(Frame::End)
+        } else {
+            Ok(Frame::Bad("WAL gap"))
+        };
+    }
+    let Some((current, len)) = header(&head) else {
+        return Ok(Frame::Bad("WAL header checksum"));
+    };
+    if len.saturating_add(END.len() as u64) > remaining - FRAME as u64 {
+        return Ok(Frame::Bad("short WAL frame"));
+    }
+    body.clear();
+    let size = usize::try_from(len).map_err(storage_err)?;
+    body.try_reserve(size).map_err(storage_err)?;
+    body.resize(size, 0);
+    file.read_exact(body).map_err(storage_err)?;
+    let mut end = [0; 4];
+    file.read_exact(&mut end).map_err(storage_err)?;
+    if end != *END {
+        return Ok(Frame::Bad("WAL end marker"));
+    }
+    if checksum(body).to_le_bytes() != head[16..20] {
+        return Ok(Frame::Bad("WAL checksum"));
+    }
+    Ok(Frame::Valid(current))
+}
+
+/// Byte non nulli da `start`, oppure `None` se più avanti c'è l'intestazione
+/// di un frame successivo: in quel caso il frame alterato era confermato.
+fn torn_tail(file: &mut File, start: u64, previous: u64) -> Result<Option<u64>> {
+    file.seek(SeekFrom::Start(start)).map_err(storage_err)?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail).map_err(storage_err)?;
+    let later = tail
+        .windows(FRAME)
+        .skip(1)
+        .any(|w| w[..8] != [0; 8] && header(w).is_some_and(|(seq, _)| seq > previous));
+    let used = tail.iter().rposition(|b| *b != 0).map_or(0, |i| i as u64 + 1);
+    Ok((!later).then_some(used))
+}
+
+fn zero_tail(file: &mut File) -> Result<bool> {
     let mut buf = [0; 8192];
     loop {
         let n = file.read(&mut buf).map_err(storage_err)?;
         if n == 0 {
-            return Ok(());
+            return Ok(true);
         }
         if buf[..n].iter().any(|b| *b != 0) {
-            return Err(corrupt("WAL gap"));
+            return Ok(false);
         }
     }
 }

@@ -206,3 +206,41 @@ fn independent_restores_cannot_replay_each_others_wal() {
     fs::copy(dir.path().join("db.redb.wal"), dir.path().join("copy.wal")).unwrap();
     assert!(Database::open(&copy, Options::default()).is_err());
 }
+
+#[test]
+fn pages_of_the_last_frame_can_reach_the_disk_in_any_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("db.redb.wal");
+    let mut db = wal(&dir, 1 << 20);
+    let header = fs::metadata(&log).unwrap().len();
+    let rev = run(&mut db, "CREATE item(1) WITH n = 1").revision;
+    let start = (header + bytes(&db)) as usize;
+    let text = "z".repeat(40_000);
+    run(&mut db, &format!("CREATE item(2) WITH v = \"{text}\""));
+    let end = (header + bytes(&db)) as usize;
+    run(&mut db, "CREATE item(3) WITH n = 3");
+    drop(db);
+    let good = fs::read(&log).unwrap();
+    let disk = fs::read(dir.path().join("db.redb")).unwrap();
+    let holes = [(start, 4096), (8192, 12288), (8192, end), (start, start + 10)];
+    for (from, to) in holes {
+        // Un frame successivo dimostra che quello alterato era confermato.
+        let mut bad = good.clone();
+        bad[from..to].fill(0);
+        fs::write(&log, &bad).unwrap();
+        assert!(Database::open(dir.path().join("db.redb"), Options::default()).is_err());
+
+        bad[end..].fill(0);
+        let torn = tempfile::tempdir().unwrap();
+        fs::write(torn.path().join("db.redb"), &disk).unwrap();
+        fs::write(torn.path().join("db.redb.wal"), &bad).unwrap();
+        let mut db = wal(&torn, 1 << 20);
+        assert!(has(&db, "item", 1) && !has(&db, "item", 2));
+        assert_eq!(db.revision(), rev);
+        let lost = db.diagnostics().into_iter().find(|(k, _)| *k == "wal_discarded_bytes");
+        assert!(lost.unwrap().1 > 0);
+        run(&mut db, "CREATE item(4) WITH n = 4");
+        drop(db);
+        assert!(has(&wal(&torn, 1 << 20), "item", 4));
+    }
+}

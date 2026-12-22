@@ -284,7 +284,19 @@ impl Database {
                         return Err(fail("already_exists", format!("`{}` is a world", grid.name)));
                     }
                 }
+                let keyed: BTreeSet<String> = groups.iter().map(|g| g.name.clone()).collect();
                 let (mut changes, edits, tree) = self.stage_groups(groups, worlds, &actors)?;
+                // Griglie e aggregati si confermano dopo: se fossero rifiutati
+                // allora, i gruppi già applicati resterebbero e le loro
+                // notifiche andrebbero perse.
+                self.check_spatial(&spatial, &keyed)?;
+                let mut totals = Edits::new();
+                for decl in aggregates {
+                    let (slot, def) = self.aggregate_definition(decl)?;
+                    if totals.insert(slot, Some(def)).is_some() {
+                        return Err(fail("duplicate_argument", "aggregate declared twice"));
+                    }
+                }
                 let mut outcomes = Vec::new();
                 if !policies.is_empty() {
                     outcomes.push(self.define_policies(policies)?);
@@ -311,15 +323,8 @@ impl Database {
                 if !spatial.is_empty() {
                     outcomes.push(self.define_spatial(spatial)?);
                 }
-                if !aggregates.is_empty() {
-                    let mut edits = Edits::new();
-                    for decl in aggregates {
-                        let (slot, def) = self.aggregate_definition(decl)?;
-                        if edits.insert(slot, Some(def)).is_some() {
-                            return Err(fail("duplicate_argument", "aggregate declared twice"));
-                        }
-                    }
-                    outcomes.push(self.commit(Vec::new(), Vec::new(), edits, Output::None, CommitKind::Strongest)?);
+                if !totals.is_empty() {
+                    outcomes.push(self.commit(Vec::new(), Vec::new(), totals, Output::None, CommitKind::Strongest)?);
                 }
                 let mut out = Outcome {
                     output: Output::None,
@@ -364,7 +369,7 @@ impl Database {
 
     /// Ricompila una regola salvata nel catalogo, all'apertura.
     pub(super) fn load_rule(&mut self, src: &str) -> Result<()> {
-        let CatalogStmt::DefineRule(def) = parser::parse_catalog(src)? else {
+        let CatalogStmt::DefineRule(def) = parser::parse_stored_catalog(src)? else {
             return Err(fail("storage_error", "invalid stored rule"));
         };
         let rule = self.compile_rule(&def, src)?;

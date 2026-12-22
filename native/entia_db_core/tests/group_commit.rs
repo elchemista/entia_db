@@ -785,3 +785,19 @@ fn replacing_a_temporary_field_in_the_batch_cancels_the_old_event() {
     db.end_group(true);
     assert_eq!(db.object(&id(1)).unwrap().fields.get("v"), Some(&Value::Int(2)));
 }
+
+#[test]
+fn a_poisoned_database_refuses_work_and_publishes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(&dir);
+    db.write(&[WriteOp::Put(id(1), [("v", Value::Int(1))].into_iter().collect())])
+        .unwrap();
+    db.begin_group();
+    db.poison();
+    assert_eq!(db.take_group().err().unwrap().code, "storage_uncertain");
+    assert!(db.end_group(false).is_empty());
+    assert_eq!(
+        db.write(&[WriteOp::Delete(id(1))]).err().unwrap().code,
+        "storage_uncertain"
+    );
+}

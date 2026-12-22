@@ -159,6 +159,14 @@ pub enum PendingOutput {
     },
 }
 
+/// `SCHEDULE` e `CANCEL SCHEDULE` nell'ordine dell'azione: su una stessa
+/// chiave vale l'ultima istruzione.
+#[derive(Debug, Clone)]
+pub(crate) enum Planned {
+    Set(Box<crate::ast::ScheduleDecl>, Params),
+    Cancel(String),
+}
+
 pub struct Tx<'a, S: ReadState> {
     base: &'a S,
     params: &'a Params,
@@ -185,8 +193,7 @@ pub struct Tx<'a, S: ReadState> {
     pub events: Vec<Event>,
     pub mail: Vec<(Identity, String, Fields, i64)>,
     /// Pianificazioni e annullamenti, nel catalogo con il commit.
-    pub schedules: Vec<(crate::ast::ScheduleDecl, Params)>,
-    pub cancels: Vec<String>,
+    pub(crate) planned: Vec<Planned>,
     pub output: PendingOutput,
 }
 
@@ -213,8 +220,7 @@ impl<'a, S: ReadState> Tx<'a, S> {
             deleted: BTreeSet::new(),
             events: Vec::new(),
             mail: Vec::new(),
-            schedules: Vec::new(),
-            cancels: Vec::new(),
+            planned: Vec::new(),
             output: PendingOutput::None,
         }
     }
@@ -403,7 +409,8 @@ impl<'a, S: ReadState> Tx<'a, S> {
         }
         self.touch_budget = limits::MAX_BATCH_OBJECTS;
         for op in ops.iter().filter(|op| !matches!(op, WriteOp::Expect(..))) {
-            if matches!(op, WriteOp::Put(id,_)|WriteOp::Patch(id,_)|WriteOp::Delete(id) if appended.contains(id)) {
+            if matches!(op, WriteOp::Put(id,_)|WriteOp::Patch(id,_)|WriteOp::Revise(id,..)|WriteOp::Delete(id) if appended.contains(id))
+            {
                 return Err(exec_err(
                     "invalid_param",
                     "append key cannot be modified in the same commit",
@@ -418,6 +425,13 @@ impl<'a, S: ReadState> Tx<'a, S> {
     fn touch_limit(&self, identity: &Identity) -> Result<()> {
         if !self.writes.contains_key(identity) && self.writes.len() >= self.touch_budget {
             return Err(exec_err("limit_exceeded", "too many objects modified in one action"));
+        }
+        Ok(())
+    }
+
+    fn event_limit(&self) -> Result<()> {
+        if self.events.len() >= limits::MAX_EVENTS {
+            return Err(exec_err("limit_exceeded", "too many events"));
         }
         Ok(())
     }
@@ -519,14 +533,22 @@ impl<'a, S: ReadState> Tx<'a, S> {
                 }
                 check_field_count(map)
             }
+            WriteOp::Revise(identity, fields, removed) => {
+                let map = Arc::make_mut(&mut self.write(identity)?.fields);
+                for name in removed {
+                    map.remove(name);
+                }
+                for (name, value) in fields.iter() {
+                    map.insert(name.clone(), value.clone());
+                }
+                check_field_count(map)
+            }
             WriteOp::Delete(identity) => match self.read(identity) {
                 Some(_) => self.delete_object(identity.clone()),
                 None => Ok(()),
             },
             WriteOp::Emit(name, payload) => {
-                if self.events.len() >= limits::MAX_EVENTS {
-                    return Err(exec_err("limit_exceeded", "too many events"));
-                }
+                self.event_limit()?;
                 check_field_count(payload)?;
                 self.events.push(Event {
                     name: name.clone(),
@@ -550,9 +572,9 @@ impl<'a, S: ReadState> Tx<'a, S> {
                     .push((identity.clone(), name.clone(), payload.clone(), *delay));
                 Ok(())
             }
-            // Conferme e pianificazioni diventano modifiche del catalogo
-            // (Database::write_with).
-            WriteOp::Ack(..) | WriteOp::Schedule(..) | WriteOp::CancelSchedule(_) => Ok(()),
+            // Conferme e pianificazioni diventano modifiche del catalogo, le
+            // letture si controllano prima (Database::prepare_write).
+            WriteOp::Ack(..) | WriteOp::Schedule(..) | WriteOp::CancelSchedule(_) | WriteOp::Members(_) => Ok(()),
         }
     }
 
@@ -814,8 +836,8 @@ impl<'a, S: ReadState> Tx<'a, S> {
                 for (name, e) in &sch.params {
                     params.insert(name.clone(), Param::Value(self.eval(e)?));
                 }
-                self.schedules.push((
-                    crate::ast::ScheduleDecl {
+                self.planned.push(Planned::Set(
+                    Box::new(crate::ast::ScheduleDecl {
                         action: sch.action.clone(),
                         target,
                         key,
@@ -823,7 +845,7 @@ impl<'a, S: ReadState> Tx<'a, S> {
                         expires_ms,
                         priority,
                         require: sch.require.clone(),
-                    },
+                    }),
                     params,
                 ));
                 Ok(())
@@ -839,7 +861,7 @@ impl<'a, S: ReadState> Tx<'a, S> {
                         ))
                     }
                 };
-                self.cancels.push(key);
+                self.planned.push(Planned::Cancel(key));
                 Ok(())
             }
             StmtKind::ForEach { ty, var, group, body } => {
@@ -870,6 +892,7 @@ impl<'a, S: ReadState> Tx<'a, S> {
                 result
             }
             StmtKind::Emit { name, fields } => {
+                self.event_limit()?;
                 let fields = fields
                     .iter()
                     .map(|(n, e)| Ok((n.clone(), self.eval(e)?)))
@@ -1085,7 +1108,9 @@ impl<'a, S: ReadState> Tx<'a, S> {
             }
             "min" | "max" => {
                 let mut best: Option<Value> = None;
-                for v in values {
+                // Un NULL o un booleano non si ordina: se fosse il primo
+                // membro nasconderebbe tutti gli altri valori.
+                for v in values.into_iter().filter(|v| v.lang_cmp(v).is_some()) {
                     let better = match &best {
                         None => true,
                         Some(b) => v

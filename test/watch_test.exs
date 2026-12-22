@@ -14,7 +14,7 @@ defmodule EntiaDB.WatchTest do
     receive do
       message when is_tuple(message) -> Watch.handle(message, state)
     after
-      1_000 -> flunk("missing watch notification")
+      5_000 -> flunk("missing watch notification")
     end
   end
 

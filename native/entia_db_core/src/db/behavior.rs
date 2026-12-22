@@ -29,12 +29,18 @@ pub(super) enum Program {
 }
 
 impl Database {
-    pub(super) fn compile_program(&self, slot: &Slot, def: &Definition) -> Result<Program> {
+    /// `parse` distingue un sorgente nuovo da uno già salvato nel catalogo.
+    pub(super) fn compile_program(
+        &self,
+        slot: &Slot,
+        def: &Definition,
+        parse: fn(&str) -> Result<Action>,
+    ) -> Result<Program> {
         let src = match def {
             Definition::Action(src) | Definition::Reaction { src, .. } => src,
             _ => return Err(fail("storage_error", "expected action source")),
         };
-        let plan = self.prepare_text(src)?;
+        let plan = self.prepare(parse(src)?)?;
         if plan.action.mode != Mode::Execute {
             return Err(fail("invalid_param", "expected an executable action"));
         }
