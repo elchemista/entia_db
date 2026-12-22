@@ -1,5 +1,14 @@
 # EntiaDB
 
+[![CI](https://github.com/elchemista/entia_db/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/elchemista/entia_db/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![Elixir: 1.17+](https://img.shields.io/badge/Elixir-1.17%2B-4B275F?logo=elixir)](mix.exs)
+[![Rust: 1.91+](https://img.shields.io/badge/Rust-1.91%2B-B7410E?logo=rust)](native/Cargo.toml)
+[![Credo: strict](https://img.shields.io/badge/Credo-strict-4B275F)](docs/guide.md#development)
+[![Dialyzer: type analysis](https://img.shields.io/badge/Dialyzer-type%20analysis-4B275F)](docs/guide.md#development)
+
+![Glowing actor nodes linked to a copper database core on a spatial grid](docs/assets/entia-db-banner.webp)
+
 **EntiaDB is a high-performance embedded actor database for Elixir,
 built for multiplayer games and AI agents.** A Rust engine manages
 transactions, in-memory state and spatial indexes. Elixir/OTP handles
@@ -632,3 +641,7 @@ network access and authorization are application concerns.
 > [!WARNING]
 > Opening a v1 database upgrades its format and removes its old disk replay
 > log. Back up the closed database before opening it with this version.
+
+## License
+
+EntiaDB is licensed under the [MIT License](LICENSE).
