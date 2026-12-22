@@ -1,10 +1,10 @@
 defmodule EntiaDB.Service.Request do
   @moduledoc """
-  Richiesta risolta da un comando testuale o da una chiamata strutturata.
+  Request resolved from a text command or a structured call.
 
-  Un comando e la chiamata strutturata equivalente producono la stessa
-  richiesta: servizio, versione del servizio, azione e parametri dell'azione
-  con i valori già convertiti nel tipo dichiarato.
+  A command and its equivalent structured call produce the same request: service,
+  service version, action and action parameters, with values already converted to
+  the declared type.
   """
 
   defstruct [:service, :version, :action_id, :params]

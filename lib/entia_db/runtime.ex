@@ -82,7 +82,7 @@ defmodule EntiaDB.Runtime do
     end
   end
 
-  @doc "Segnala che c'è nuovo lavoro: i risvegli si accorpano nel coordinatore."
+  @doc "Signals new work. The coordinator merges close wake-ups."
   def wake(db) do
     case lookup(db, :runtime) do
       nil -> if pending?(db), do: Coordinator.wake(ensure(db))

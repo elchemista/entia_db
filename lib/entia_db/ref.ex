@@ -1,16 +1,14 @@
 defmodule EntiaDB.Ref do
   @moduledoc """
-  Lettura di un `ObjectRef`: snapshot immutabile di un oggetto a una revisione.
+  Reads an `ObjectRef`: an immutable snapshot of an object at one revision.
 
-  Un riferimento resta valido e invariato anche dopo nuovi commit, dopo la
-  cancellazione dell'oggetto e dopo la chiusura del database. Si può passare
-  ad altri processi.
+  A reference stays valid and unchanged after new commits, after the object is
+  deleted and after the database closes. It can be passed to other processes.
 
-  Passato come parametro di un'azione, un riferimento afferma la versione
-  osservata: se l'oggetto è cambiato, l'azione fallisce con
-  `:revision_conflict` prima di eseguire, sia in lettura sia in scrittura.
-  Un riferimento indica quindi sempre lo stesso stato. Per agire sullo stato
-  corrente si passa l'identità, ottenuta con `identity/1`.
+  As an action parameter, a reference asserts the version that was observed. If
+  the object has changed, the action fails with `:revision_conflict` before
+  running, for reads and writes alike, so a reference always means the same
+  state. To act on the current state, pass the identity from `identity/1`.
   """
 
   alias EntiaDB.{Error, Native}
@@ -18,9 +16,9 @@ defmodule EntiaDB.Ref do
   @type t :: reference()
 
   @doc """
-  Legge un campo. Restituisce `{:ok, valore}`, `:error` se il campo è assente
-  nello stato oppure `{:error, %EntiaDB.Error{code: :field_not_projected}}`
-  se il campo è stato escluso dalla proiezione.
+  Reads a field. Returns `{:ok, value}`, `:error` if the field is missing from
+  the state, or `{:error, %EntiaDB.Error{code: :field_not_projected}}` if the
+  projection excluded it.
   """
   @spec fetch(t(), String.t() | atom()) :: {:ok, term()} | :error | {:error, Error.t()}
   def fetch(ref, field) do
@@ -37,7 +35,7 @@ defmodule EntiaDB.Ref do
     end
   end
 
-  @doc "Come `fetch/2`, ma restituisce `default` per un campo assente."
+  @doc "Like `fetch/2`, but returns `default` for a missing field."
   @spec get(t(), String.t() | atom(), term()) :: term()
   def get(ref, field, default \\ nil) do
     case fetch(ref, field) do
@@ -47,13 +45,13 @@ defmodule EntiaDB.Ref do
     end
   end
 
-  @doc "Binary ETF immutabile che mantiene vivo il buffer nativo della proiezione."
+  @doc "Immutable ETF binary that keeps the native buffer of the projection alive."
   def binary(ref) do
     {:ok, bytes} = Native.execute(ref, :binary, nil)
     bytes
   end
 
-  @doc "Mappa di tutti i campi inclusi nella proiezione."
+  @doc "Map of all fields included in the projection."
   @spec to_map(t()) :: map()
   def to_map(ref) do
     {:ok, fields} = read(ref, :fields, nil)
@@ -61,13 +59,13 @@ defmodule EntiaDB.Ref do
   end
 
   @doc """
-  Identità dell'oggetto, da passare a un'azione che deve usare lo stato
-  corrente invece della versione osservata.
+  Identity of the object, for an action that must use the current state instead
+  of the observed version.
   """
   @spec identity(t()) :: EntiaDB.identity()
   def identity(ref), do: info(ref).identity
 
-  @doc "Identità, revisione della vista, versione dell'oggetto e proiezione."
+  @doc "Identity, view revision, object version and projection."
   @spec info(t()) :: %{
           identity: EntiaDB.identity(),
           revision: non_neg_integer(),
