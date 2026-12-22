@@ -195,6 +195,29 @@ defmodule EntiaDB.CacheTest do
     assert {:error, %{code: :invalid_param}} = DB.cache(db, {:type, :fleet}, notify: self())
   end
 
+  test "initial load defers notifications until the view is readable", %{db: db} do
+    {:ok, _} = DB.write(db, Enum.map(1..3000, &put/1))
+    {:ok, view} = DB.cache(db, {:type, :fleet}, notify: true, async: true, batch_size: 1)
+    pid = view.cache
+    :sys.suspend(pid)
+
+    {a, b} =
+      try do
+        assert Cache.status(view).state == :loading
+        {:ok, a} = DB.write(db, [{:patch, fleet(1), %{health: 7}}])
+        {:ok, b} = DB.write(db, [{:delete, fleet(3000)}])
+        {a, b}
+      after
+        :sys.resume(pid)
+      end
+
+    assert {:ok, ^b} = Cache.sync(view, 10_000)
+    assert {:ok, %{"health" => 7}} = Cache.get(view, fleet(1))
+    assert :error = Cache.get(view, fleet(3000))
+    assert_received {:cache_changed, ^pid, ^a, [{:object, "fleet", 1}]}
+    assert_received {:cache_changed, ^pid, ^b, [{:object, "fleet", 3000}]}
+  end
+
   test "no mixed revisions across multiple rows and the owner releases the view", %{db: db} do
     ids = Enum.map(1..30, &fleet/1)
     write = fn n -> DB.write(db, Enum.map(ids, &{:put, &1, %{"n" => n}})) end

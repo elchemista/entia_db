@@ -226,6 +226,8 @@ defmodule EntiaDB.Transaction do
   @doc "Cache a committed index result. Overlay pending changes after each call."
   @spec memo(term(), (-> value)) :: value when value: var
   def memo(key, read) do
+    key = {validating?(), key}
+
     case current() do
       nil ->
         read.()
@@ -273,25 +275,6 @@ defmodule EntiaDB.Transaction do
   end
 
   @doc false
-  # Records read by a query need no check of their own if the query proves
-  # that nothing it returned has changed after `since`.
-  def cover(module, ids, since) do
-    update_checked(fn tx ->
-      %{tx | seen: Enum.reduce(ids, tx.seen, &prove(&2, {module, &1}, since))}
-    end)
-  end
-
-  defp prove(seen, ref, since) do
-    case seen do
-      %{^ref => {version, row, false}} when is_integer(version) and version <= since ->
-        %{seen | ref => {version, row, true}}
-
-      _ ->
-        seen
-    end
-  end
-
-  @doc false
   # Whether reads made now are checked by a commit.
   def validating?, do: current() != nil and !Process.get(@observing)
 
@@ -324,7 +307,8 @@ defmodule EntiaDB.Transaction do
         {{version, row}, reads}
 
       {_, %{^ref => {version, row, _}}} ->
-        {{version, row}, if(since, do: prove(reads, ref, since), else: reads)}
+        # A later query can see a newer version. Keep the original proof.
+        {{version, row}, reads}
 
       _ ->
         {{version, row}, Map.put(reads, ref, {version, row, since != nil and version <= since})}
@@ -358,6 +342,13 @@ defmodule EntiaDB.Transaction do
   @doc "Remember the first record and version for a typed key, including missing records."
   @spec remember(module(), term(), EntiaDB.revision() | nil, struct() | nil) :: struct() | nil
   def remember(module, id, revision, row) do
+    remember(module, id, revision, row, nil)
+  end
+
+  @doc false
+  # A range covers only rows first fetched for that range. A missing row
+  # or a row changed since the key lookup needs its own revision check.
+  def remember(module, id, revision, row, since) do
     ref = {module, id}
 
     case current() do
@@ -369,7 +360,11 @@ defmodule EntiaDB.Transaction do
 
       tx ->
         cache = if Process.get(@observing), do: :observed, else: :seen
-        reads = Map.put_new(tx[cache], ref, {revision, row, false})
+
+        covered =
+          cache == :seen and is_integer(since) and is_integer(revision) and revision <= since
+
+        reads = Map.put_new(tx[cache], ref, {revision, row, covered})
         put(Map.put(tx, cache, reads))
         elem(Map.fetch!(reads, ref), 1)
     end
@@ -589,10 +584,15 @@ defmodule EntiaDB.Transaction do
   end
 
   defp checks(tx) do
-    read =
-      for {ref, {revision, _, false}} <- tx.seen, do: Records.expect(ref, revision)
+    # A projection can read the original row after an insert was staged.
+    # Its revision cannot replace the insert's absence requirement.
+    read = for {ref, {revision, _, false}} <- tx.seen, do: Records.expect(ref, revision)
 
-    new = for ref <- tx.absent, not is_map_key(tx.seen, ref), do: Records.expect(ref, nil)
+    new =
+      for ref <- tx.absent,
+          not match?({nil, _, false}, tx.seen[ref]),
+          do: Records.expect(ref, nil)
+
     read ++ new ++ for({_, {_, check}} <- tx.queries, do: check.())
   end
 

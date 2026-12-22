@@ -232,6 +232,10 @@ if Code.ensure_loaded?(Ecto.Schema) do
     @spec read(EntiaDB.db(), module(), [term()], ([term()] -> term()) | nil) ::
             {:ok, [{struct(), EntiaDB.revision() | nil} | nil]} | {:error, Error.t()}
     def read(db, schema, ids, loader \\ nil) do
+      read(db, schema, ids, loader, nil)
+    end
+
+    defp read(db, schema, ids, loader, since) do
       same_database!(db)
       pending = EntiaDB.Transaction.pending(schema)
       first = &EntiaDB.Transaction.first(schema, &1)
@@ -242,7 +246,7 @@ if Code.ensure_loaded?(Ecto.Schema) do
       # Before the load, which remembers its own results.
       seen = Map.new(ids, &{&1, first.(&1)})
 
-      with {:ok, fresh} <- read_fresh(schema, keys, load_keys(db, schema, loader)) do
+      with {:ok, fresh} <- read_fresh(schema, keys, load_keys(db, schema, loader), since) do
         {:ok, Enum.map(ids, &visible(&1, pending, seen[&1], fresh))}
       end
     end
@@ -252,16 +256,16 @@ if Code.ensure_loaded?(Ecto.Schema) do
     defp load_keys(_db, _schema, loader),
       do: fn keys -> with {:ok, rows} <- loader.(keys), do: {:ok, rows, nil} end
 
-    defp read_fresh(_schema, [], _loader), do: {:ok, %{}}
+    defp read_fresh(_schema, [], _loader, _since), do: {:ok, %{}}
 
-    defp read_fresh(schema, keys, loader) do
+    defp read_fresh(schema, keys, loader, since) do
       with {:ok, rows, revision} <- loader.(keys) do
         EntiaDB.Transaction.loaded(revision)
 
         {:ok,
          Map.new(Enum.zip(keys, rows), fn {id, result} ->
            {record, revision} = result || {nil, nil}
-           EntiaDB.Transaction.remember(schema, id, revision, record)
+           EntiaDB.Transaction.remember(schema, id, revision, record, since)
            {id, result}
          end)}
       end
@@ -375,19 +379,24 @@ if Code.ensure_loaded?(Ecto.Schema) do
         inside_row = fn {row, _} -> inside.(row) end
         {min, max} = {bounds[:include_min] != false, bounds[:include_max] != false}
         query = {:range, names, lo, hi, min, max, direction == :desc}
-        consumed = consume_range(schema, query, revision)
-        if first == [], do: consumed.(0, nil, true)
+        if first == [], do: consume_range(schema, query, revision).(0, nil, true)
 
+        # Each traversal owns its check. Taking a shorter prefix on a
+        # second pass must preserve the pages read during the first.
         rows =
           first
           |> range_pages(size, range)
-          |> Stream.transform(0, fn {page, last?}, count ->
-            count = count + length(page)
-            consumed.(count, List.last(page), last?)
-            ids = Enum.reject(page, &Map.has_key?(pending, &1))
-            records = range_records(db, schema, ids, revision, opts[:loader])
-            {Enum.filter(records, inside_row), count}
-          end)
+          |> Stream.transform(
+            fn -> {0, consume_range(schema, query, revision)} end,
+            fn {page, last?}, {count, consumed} ->
+              count = count + length(page)
+              consumed.(count, List.last(page), last?)
+              ids = Enum.reject(page, &Map.has_key?(pending, &1))
+              records = range_records(db, schema, ids, revision, opts[:loader])
+              {Enum.filter(records, inside_row), {count, consumed}}
+            end,
+            fn _ -> :ok end
+          )
 
         case staged_range(schema, pending, inside, values, direction) do
           [] -> {:ok, rows}
@@ -400,9 +409,8 @@ if Code.ensure_loaded?(Ecto.Schema) do
       do: Enum.zip_with(fields, types, &dump_value(&2, Map.fetch!(row, &1)))
 
     defp range_records(db, schema, ids, revision, loader) do
-      {:ok, records} = read(db, schema, ids, loader)
       # A custom loader can return older records: check them one by one.
-      if !loader, do: EntiaDB.Transaction.cover(schema, ids, revision)
+      {:ok, records} = read(db, schema, ids, loader, if(!loader, do: revision))
       Enum.reject(records, &is_nil/1)
     end
 

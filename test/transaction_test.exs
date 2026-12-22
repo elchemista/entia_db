@@ -51,6 +51,29 @@ defmodule EntiaDB.TransactionTest do
       assert %{owner: "bob"} = Records.get(db, Item, "a")
     end
 
+    test "a projection cannot turn an insert into an update", %{db: db} do
+      put(db, id: "a", owner: "bob")
+      opts = [projections: [{[Item], fn _ -> :ok end}]]
+
+      assert {:error, %Error{code: :revision_conflict}} =
+               Transaction.run(db, fn -> insert(id: "a", owner: "eve") end, opts)
+
+      assert Records.get(db, Item, "a").owner == "bob"
+      assert {:ok, _} = Transaction.run(db, fn -> insert(id: "b", owner: "eve") end, opts)
+
+      # Deletion after the projection read cannot make that old read valid.
+      delete = fn _ ->
+        elsewhere(fn -> EntiaDB.write(db, [Records.delete_op({Item, "a"})]) end)
+      end
+
+      assert {:error, %Error{code: :revision_conflict}} =
+               Transaction.run(db, fn -> insert(id: "a", owner: "eve") end,
+                 projections: [{[Item], delete}]
+               )
+
+      assert Records.get(db, Item, "a") == nil
+    end
+
     test "rejects a key staged twice and accepts one deleted first", %{db: db} do
       assert {:error, %Error{code: :already_exists}} =
                Transaction.run(db, fn ->
@@ -233,6 +256,68 @@ defmodule EntiaDB.TransactionTest do
         elsewhere(write)
         insert(id: "mine")
       end)
+    end
+
+    defp transfer(db, x, y) do
+      {:ok, _} =
+        EntiaDB.write(db, [
+          Records.put_op(%Item{id: "x", owner: "bob", n: x}),
+          Records.put_op(%Item{id: "y", owner: "ann", n: y})
+        ])
+    end
+
+    test "a later query cannot validate a stale point read", %{db: db} do
+      for query <- [
+            fn -> Records.indexed(db, Item, owner: "bob") end,
+            fn -> Records.records(db, Item) end,
+            fn ->
+              {:ok, rows} = Records.stream_range(db, Item, [:n], [0], [100])
+              Enum.to_list(rows)
+            end
+          ],
+          mode <- [:read, :write] do
+        transfer(db, 100, 0)
+
+        result =
+          Transaction.run(db, fn ->
+            {x, _} = read!(db, "x")
+            elsewhere(fn -> transfer(db, 0, 100) end)
+            query.()
+            {y, _} = read!(db, "y")
+            if mode == :write, do: Records.stage_record(%{x | n: x.n + 1}, :update)
+            x.n + y.n
+          end)
+
+        assert {:error, %Error{code: @conflict}} = result
+        assert Records.get(db, Item, "x").n == 0
+      end
+    end
+
+    test "an observed query does not seed a checked index read", %{db: db} do
+      transfer(db, 100, 0)
+
+      assert {:ok, 100} =
+               Transaction.run(db, fn ->
+                 index = fn -> Records.indexed(db, Item, owner: "bob") end
+                 assert {:ok, [{%{n: 100}, _}]} = Transaction.observe(index)
+                 elsewhere(fn -> transfer(db, 0, 100) end)
+                 {:ok, [{x, _}]} = index.()
+                 {y, _} = read!(db, "y")
+                 x.n + y.n
+               end)
+    end
+
+    test "a second traversal cannot shorten a previous range check", %{db: db} do
+      transfer(db, 100, 0)
+
+      read = fn ->
+        {:ok, rows} = Records.stream_range(db, Item, [:n], [0], [100], page_size: 1)
+        assert [_, _] = Enum.to_list(rows)
+        assert [_] = Enum.take(rows, 1)
+      end
+
+      assert {:error, %Error{code: @conflict}} =
+               interfered(db, read, fn -> put(db, id: "x", n: 42) end)
     end
 
     test "a record that enters a previous read is a conflict", %{db: db} do

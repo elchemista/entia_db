@@ -28,6 +28,8 @@ defmodule EntiaDB.Cache do
   identities: read the rows with `get_many/2`. A process that builds its own
   projection needs no second subscription, and after `sync/2` returns the
   messages of every earlier commit are already in its mailbox.
+  Changes received during the initial load are reported in order once the
+  view is ready. A reload notice supersedes changes lost to overflow.
 
   The reference can be shared with other processes. The view ends with the
   process that opened it, with `EntiaDB.unsubscribe/1` or when the database
@@ -284,6 +286,7 @@ defmodule EntiaDB.Cache do
         table: table,
         batch_size: config[:batch_size],
         notify: if(config[:notify], do: owner),
+        notices: [],
         sub: sub,
         visible: sub.id,
         rev: nil,
@@ -350,13 +353,12 @@ defmodule EntiaDB.Cache do
 
     if done do
       previous = s.visible
-      reloaded? = s.reloads > 0
       s = %{s | visible: id, rev: rev}
       publish(s, :ready)
-      if reloaded?, do: notify(s, {:cache_reloaded, self(), rev})
+      notify_ready(s)
       if previous != id, do: discard(s.table, previous)
       Enum.each(s.waiters, &GenServer.reply(&1, {:ok, rev}))
-      {:noreply, %{s | waiters: []}}
+      {:noreply, %{s | waiters: [], notices: []}}
     else
       publish(s, if(s.rev, do: :reloading, else: :loading))
       {:noreply, s, {:continue, :next}}
@@ -391,15 +393,7 @@ defmodule EntiaDB.Cache do
       end)
 
     if consistent do
-      s = if loading, do: s, else: %{s | rev: rev}
-
-      unless loading do
-        publish(s, :ready)
-        notify(s, {:cache_changed, self(), rev, Enum.map(changes, &elem(&1, 1))})
-      end
-
-      EntiaDB.demand(s.sub)
-      {:noreply, s}
+      {:noreply, applied(s, rev, changes)}
     else
       EntiaDB.unsubscribe(s.sub)
       reload(%{s | rev: nil})
@@ -409,6 +403,34 @@ defmodule EntiaDB.Cache do
   def handle_info({:resync_required, id}, %{sub: %{id: id}} = s), do: reload(s)
   def handle_info({:DOWN, _, :process, _, _}, s), do: {:stop, :normal, s}
   def handle_info(_, s), do: {:noreply, s}
+
+  defp applied(%{page: nil} = s, rev, changes) do
+    s = %{s | rev: rev}
+    publish(s, :ready)
+    if s.notify, do: send(s.notify, notice(rev, changes))
+    EntiaDB.demand(s.sub)
+    s
+  end
+
+  # Keep the identities within the subscription's pending window until
+  # the last page is visible. An overflow switches to a full reload notice.
+  defp applied(%{reloads: 0, notify: pid} = s, rev, changes) when is_pid(pid),
+    do: %{s | notices: [notice(rev, changes) | s.notices]}
+
+  defp applied(s, _, _) do
+    EntiaDB.demand(s.sub)
+    s
+  end
+
+  defp notice(rev, changes), do: {:cache_changed, self(), rev, Enum.map(changes, &elem(&1, 1))}
+
+  defp notify_ready(%{notices: [_ | _] = notices} = s) do
+    Enum.each(Enum.reverse(notices), &send(s.notify, &1))
+    EntiaDB.demand(s.sub, length(notices))
+  end
+
+  defp notify_ready(%{reloads: 0}), do: :ok
+  defp notify_ready(s), do: notify(s, {:cache_reloaded, self(), s.rev})
 
   defp notify(%{notify: nil}, _), do: :ok
   defp notify(%{notify: owner}, message), do: send(owner, message)
@@ -420,7 +442,17 @@ defmodule EntiaDB.Cache do
       {:ok, sub} ->
         if s.page || is_nil(s.rev), do: discard(s.table, s.sub.id)
         visible = if s.rev, do: s.visible, else: sub.id
-        s = %{s | sub: sub, visible: visible, pages: 0, page: nil, reloads: s.reloads + 1}
+
+        s = %{
+          s
+          | sub: sub,
+            visible: visible,
+            pages: 0,
+            page: nil,
+            notices: [],
+            reloads: s.reloads + 1
+        }
+
         publish(s, if(s.rev, do: :reloading, else: :loading))
         {:noreply, s, {:continue, :next}}
 
