@@ -67,11 +67,7 @@ if Code.ensure_loaded?(Ecto.Schema) do
       fields = schema.__schema__(:fields)
 
       raw =
-        Keyword.get_lazy(opts, :etf, fn ->
-          if function_exported?(schema, :__entia_etf_fields__, 0),
-            do: schema.__entia_etf_fields__(),
-            else: []
-        end)
+        Keyword.get_lazy(opts, :etf, fn -> etf_fields(schema) end)
 
       unless is_list(raw) and
                Enum.all?(raw, &(&1 in fields and &1 not in schema.__schema__(:primary_key))) do
@@ -207,12 +203,74 @@ if Code.ensure_loaded?(Ecto.Schema) do
 
     # ---- Reads ------------------------------------------------------------
 
+    @doc """
+    Read typed records through the current transaction, retaining original revisions.
+    A newly staged record has a nil revision. Missing and deleted keys return nil.
+    """
+    @spec read(EntiaDB.db(), module(), [term()], ([term()] -> term()) | nil) ::
+            {:ok, [{struct(), EntiaDB.revision() | nil} | nil]} | {:error, Error.t()}
+    def read(db, schema, ids, loader \\ nil) do
+      same_database!(db)
+      pending = EntiaDB.Transaction.pending(schema)
+      first = &EntiaDB.Transaction.first(schema, &1)
+
+      keys =
+        ids |> Enum.uniq() |> Enum.reject(&(Map.has_key?(pending, &1) or first.(&1) != nil))
+
+      # Before the load, which remembers its own results.
+      seen = Map.new(ids, &{&1, first.(&1)})
+
+      with {:ok, fresh} <- read_fresh(schema, keys, load_keys(db, schema, loader)) do
+        {:ok, Enum.map(ids, &visible(&1, pending, seen[&1], fresh))}
+      end
+    end
+
+    defp load_keys(db, schema, nil), do: &fetch_rows(db, schema, &1)
+
+    defp load_keys(_db, _schema, loader),
+      do: fn keys -> with {:ok, rows} <- loader.(keys), do: {:ok, rows, nil} end
+
+    defp read_fresh(_schema, [], _loader), do: {:ok, %{}}
+
+    defp read_fresh(schema, keys, loader) do
+      with {:ok, rows, revision} <- loader.(keys) do
+        EntiaDB.Transaction.loaded(revision)
+
+        {:ok,
+         Map.new(Enum.zip(keys, rows), fn {id, result} ->
+           {record, revision} = result || {nil, nil}
+           EntiaDB.Transaction.remember(schema, id, revision, record)
+           {id, result}
+         end)}
+      end
+    end
+
+    # A pending write wins over the first read, which wins over a new one.
+    defp visible(id, pending, original, fresh) do
+      case {pending, original} do
+        {%{^id => :deleted}, _} -> nil
+        {%{^id => record}, _} -> {record, original && elem(original, 0)}
+        {_, nil} -> fresh[id]
+        {_, {_, nil}} -> nil
+        {_, {revision, record}} -> {record, revision}
+      end
+    end
+
+    defp same_database!(db) do
+      if EntiaDB.Transaction.database() not in [nil, db],
+        do: raise(ArgumentError, "wrong transaction database")
+    end
+
     @doc "Structs with these primary keys and their versions; `nil` for missing ones."
     @spec fetch(EntiaDB.db(), module(), [term()]) ::
             {:ok, [{struct(), pos_integer()} | nil]} | {:error, Error.t()}
     def fetch(db, schema, ids) do
-      with {:ok, rows, _} <- EntiaDB.fetch(db, type(schema), ids) do
-        {:ok, Enum.map(rows, &row(schema, &1))}
+      with {:ok, rows, _} <- fetch_rows(db, schema, ids), do: {:ok, rows}
+    end
+
+    defp fetch_rows(db, schema, ids) do
+      with {:ok, rows, revision} <- EntiaDB.fetch(db, type(schema), ids) do
+        {:ok, Enum.map(rows, &row(schema, &1)), revision}
       end
     end
 
@@ -242,6 +300,10 @@ if Code.ensure_loaded?(Ecto.Schema) do
     @spec find(EntiaDB.db(), module(), atom() | [atom()], term()) ::
             {:ok, [{struct(), pos_integer()}]} | {:error, Error.t()}
     def find(db, schema, field, value) do
+      with {:ok, rows, _} <- find_rows(db, schema, field, value), do: {:ok, rows}
+    end
+
+    defp find_rows(db, schema, field, value) do
       {names, values} =
         if is_list(field),
           do:
@@ -249,8 +311,322 @@ if Code.ensure_loaded?(Ecto.Schema) do
              Enum.zip_with(field, value, &dump_value(schema.__schema__(:type, &1), &2))},
           else: {source(schema, field), dump_value(schema.__schema__(:type, field), value)}
 
-      with {:ok, rows, _} <- EntiaDB.find(db, type(schema), names, values) do
-        {:ok, Enum.map(rows, &row(schema, &1))}
+      with {:ok, rows, revision} <- EntiaDB.find(db, type(schema), names, values) do
+        {:ok, Enum.map(rows, &row(schema, &1)), revision}
+      end
+    end
+
+    @doc """
+    Read an ordered composite index, decoding records in bounded pages. Pending
+    updates are merged by their new index values, including entries moved into
+    or out of the range. Consume the stream inside the calling transaction.
+
+    The first page of the index is read at once, the rest only if the stream
+    gets that far. If another commit changes the part already consumed, the transaction conflicts. Under
+    `EntiaDB.Transaction.observe/1`, or outside a transaction, records that
+    left the range in the meantime are skipped.
+    """
+    @spec stream_range(EntiaDB.db(), module(), [atom()], list(), list(), keyword()) ::
+            {:ok, Enumerable.t()} | {:error, Error.t()}
+    def stream_range(db, schema, fields, lower, upper, opts \\ []) do
+      alias EntiaDB.Transaction
+      same_database!(db)
+      types = Enum.map(fields, &schema.__schema__(:type, &1))
+      encode = fn values -> Enum.zip_with(types, values, &dump_value/2) end
+      {lo, hi} = {encode.(lower), encode.(upper)}
+      names = Enum.map(fields, &source(schema, &1))
+      bounds = Keyword.take(opts, [:include_min, :include_max])
+      direction = Keyword.get(opts, :order, :asc)
+
+      size = Keyword.get(opts, :page_size, 128)
+
+      range = fn limit ->
+        opts = bounds ++ [order: direction, limit: limit]
+        range_keys(db, type(schema), [names, lo, hi], opts)
+      end
+
+      # One extra key tells whether the first page is the whole range.
+      with {:ok, first, revision} <- range.(size + 1) do
+        pending = Transaction.pending(schema)
+        values = &index_values(&1, fields, types)
+        inside = &inside?(values.(&1), lo, hi, bounds)
+        inside_row = fn {row, _} -> inside.(row) end
+        {min, max} = {bounds[:include_min] != false, bounds[:include_max] != false}
+        query = {:range, names, lo, hi, min, max, direction == :desc}
+        consumed = consume_range(schema, query, revision)
+        if first == [], do: consumed.(0, nil, true)
+
+        rows =
+          first
+          |> range_pages(size, range)
+          |> Stream.transform(0, fn {page, last?}, count ->
+            count = count + length(page)
+            consumed.(count, List.last(page), last?)
+            ids = Enum.reject(page, &Map.has_key?(pending, &1))
+            records = range_records(db, schema, ids, revision, opts[:loader])
+            {Enum.filter(records, inside_row), count}
+          end)
+
+        case staged_range(schema, pending, inside, values, direction) do
+          [] -> {:ok, rows}
+          staged -> {:ok, merge_ordered(rows, staged, values, direction)}
+        end
+      end
+    end
+
+    defp index_values(row, fields, types),
+      do: Enum.zip_with(fields, types, &dump_value(&2, Map.fetch!(row, &1)))
+
+    defp range_records(db, schema, ids, revision, loader) do
+      {:ok, records} = read(db, schema, ids, loader)
+      # A custom loader can return older records: check them one by one.
+      if !loader, do: EntiaDB.Transaction.cover(schema, ids, revision)
+      Enum.reject(records, &is_nil/1)
+    end
+
+    defp range_keys(db, type, bounds, opts) do
+      [names, lower, upper] = Enum.map(bounds, &scalar/1)
+
+      with {:ok, found, revision} <-
+             EntiaDB.range_revision(db, type, names, lower, upper, opts),
+           do: {:ok, Enum.map(found, &elem(&1, 2)), revision}
+    end
+
+    # `{keys, last?}` pages. Taking the head of a long range must not read all
+    # of it: the other keys are read only when the stream gets past page one.
+    defp range_pages(first, size, _range) when length(first) <= size,
+      do: if(first == [], do: [], else: [{first, true}])
+
+    defp range_pages(first, size, range) do
+      head = Enum.take(first, size)
+
+      rest =
+        Stream.resource(
+          fn -> remaining_keys(head, size, range) end,
+          fn
+            :done ->
+              {:halt, :done}
+
+            # Even without more keys, this page marks the end as read.
+            keys ->
+              {page, rest} = Enum.split(keys, size)
+              {[{page, rest == []}], if(rest == [], do: :done, else: rest)}
+          end,
+          fn _ -> :ok end
+        )
+
+      Stream.concat([{head, false}], rest)
+    end
+
+    defp remaining_keys(head, size, range) do
+      {:ok, keys, _} = range.(nil)
+      {prefix, rest} = Enum.split(keys, size)
+
+      cond do
+        prefix == head ->
+          rest
+
+        EntiaDB.Transaction.validating?() ->
+          EntiaDB.Transaction.rollback(%Error{
+            code: :revision_conflict,
+            phase: :execute,
+            message: "a range changed while it was being read"
+          })
+
+        true ->
+          keys -- head
+      end
+    end
+
+    # The commit checks the entries up to the last page read, or the whole
+    # range once the stream has reached its end.
+    defp consume_range(schema, query, revision) do
+      EntiaDB.Transaction.loaded(revision)
+      ref = make_ref()
+
+      fn count, last, last? ->
+        limit = if last?, do: nil, else: count
+        check = {:members, type(schema), query, count, last, limit, revision}
+        EntiaDB.Transaction.advance(ref, fn -> check end)
+      end
+    end
+
+    defp staged_range(schema, pending, inside, values, direction) do
+      entries =
+        for {id, row} <- pending, row != :deleted, inside.(row) do
+          {revision, _} = EntiaDB.Transaction.first(schema, id) || {nil, nil}
+          {{values.(row), id}, {row, revision}}
+        end
+
+      Enum.sort_by(entries, &elem(&1, 0), direction)
+    end
+
+    # Missing values are not indexed.
+    defp inside?(index, lo, hi, bounds) do
+      nil not in index and
+        (index > lo or (index == lo and Keyword.get(bounds, :include_min, true))) and
+        (index < hi or (index == hi and Keyword.get(bounds, :include_max, true)))
+    end
+
+    defp scalar([single]), do: single
+    defp scalar(list), do: list
+
+    defp merge_ordered(rows, staged, values, direction) do
+      rows
+      |> Stream.concat([:end])
+      |> Stream.transform(staged, fn
+        :end, rest ->
+          {Enum.map(rest, &elem(&1, 1)), []}
+
+        {row, _} = current, rest ->
+          position = {values.(row), key(row)}
+          {first, tail} = Enum.split_while(rest, &precedes?(elem(&1, 0), position, direction))
+          {Enum.map(first, &elem(&1, 1)) ++ [current], tail}
+      end)
+    end
+
+    defp precedes?(a, b, :desc), do: a > b
+    defp precedes?(a, b, _asc), do: a < b
+
+    @doc "Read an exact index through the current transaction, including relationship moves."
+    @spec indexed(EntiaDB.db(), module(), keyword(), function() | nil) ::
+            {:ok, [{struct(), EntiaDB.revision() | nil}]} | {:error, Error.t()}
+    def indexed(db, schema, filters, instrument \\ nil) do
+      {fields, values} = Enum.unzip(filters)
+
+      load = fn ->
+        case filters do
+          [{key, value}] -> find_rows(db, schema, key, value)
+          _ -> find_rows(db, schema, fields, values)
+        end
+      end
+
+      matches = fn row ->
+        Enum.all?(filters, fn {key, value} -> equal?(Map.fetch!(row, key), value) end)
+      end
+
+      select(db, schema, {in_query(schema, fields, [values]), nil}, load, matches, instrument)
+    end
+
+    @doc "Read multiple keys of one index, overlaying staged relationship changes."
+    @spec indexed_many(EntiaDB.db(), module(), atom(), [term()], function() | nil) ::
+            {:ok, [{struct(), EntiaDB.revision() | nil}]} | {:error, Error.t()}
+    def indexed_many(db, schema, field, values, instrument \\ nil) do
+      values = Enum.uniq(values)
+      keys = MapSet.new(values)
+
+      select(
+        db,
+        schema,
+        {in_query(schema, [field], Enum.map(values, &[&1])), nil},
+        fn -> find_many_rows(db, schema, field, values) end,
+        &MapSet.member?(keys, Map.fetch!(&1, field)),
+        instrument
+      )
+    end
+
+    defp in_query(schema, fields, tuples) do
+      types = Enum.map(fields, &schema.__schema__(:type, &1))
+      values = Enum.map(tuples, &Enum.zip_with(types, &1, fn t, v -> dump_value(t, v) end))
+      {:in, Enum.map(fields, &source(schema, &1)), values}
+    end
+
+    @doc "Bound a type scan, including pending inserts and skipping pending deletes."
+    @spec scan(EntiaDB.db(), module(), pos_integer()) ::
+            {:ok, [{struct(), EntiaDB.revision() | nil}]} | {:error, Error.t()}
+    def scan(db, schema, limit) when is_integer(limit) and limit > 0 do
+      size = limit + map_size(EntiaDB.Transaction.pending(schema))
+
+      load = fn ->
+        with {:ok, rows, revision} <- EntiaDB.scan(db, type(schema), size),
+             do: {:ok, Enum.map(rows, &row(schema, &1)), revision}
+      end
+
+      with {:ok, rows} <- select(db, schema, {:all, size}, load, fn _ -> true end, nil),
+           do: {:ok, Enum.take(rows, limit)}
+    end
+
+    @doc "Read every typed row, applying the current transaction's writes."
+    @spec records(EntiaDB.db(), module(), function() | nil) ::
+            {:ok, [{struct(), EntiaDB.revision() | nil}]} | {:error, Error.t()}
+    def records(db, schema, instrument \\ nil) do
+      select(
+        db,
+        schema,
+        {:all, nil},
+        fn -> all_rows(db, schema) end,
+        fn _ -> true end,
+        instrument
+      )
+    end
+
+    defp equal?(%DateTime{} = a, %DateTime{} = b), do: DateTime.compare(a, b) == :eq
+    defp equal?(a, b) when is_atom(a) and is_binary(b), do: Atom.to_string(a) == b
+    defp equal?(a, b), do: a == b
+
+    # `query` is the native check of this read and its limit. One check covers
+    # every row the read returned, so they need no check of their own.
+    defp select(db, schema, query, load, matches, instrument) do
+      alias EntiaDB.Transaction
+      same_database!(db)
+
+      read = fn ->
+        with {:ok, _, revision} = result <- load_rows(load, instrument) do
+          Transaction.loaded(revision)
+          result
+        end
+      end
+
+      ref = {__MODULE__, schema, query}
+      results = if query == {:all, nil}, do: read.(), else: Transaction.memo(ref, read)
+
+      with {:ok, rows, revision} <- results do
+        since =
+          Transaction.track(ref, revision, fn -> members_op(schema, query, rows, revision) end)
+
+        pending = Transaction.pending(schema)
+        rows = for {row, version} <- rows, id = key(row), do: {id, version, row}
+        rows = Enum.reject(rows, fn {id, _, _} -> Map.has_key?(pending, id) end)
+
+        committed =
+          for {version, first} <- Transaction.remember_all(schema, rows, since),
+              first && matches.(first),
+              do: {first, version}
+
+        staged =
+          for {id, record} <- pending,
+              record != :deleted,
+              matches.(record),
+              do: {record, elem(Transaction.first(schema, id) || {nil, nil}, 0)}
+
+        {:ok, committed ++ staged}
+      end
+    end
+
+    defp members_op(schema, {native, limit}, rows, revision) do
+      last = if limit && rows != [], do: rows |> List.last() |> elem(0) |> key()
+      {:members, type(schema), native, length(rows), last, limit, revision}
+    end
+
+    # An instrument sees `{:ok, rows}`. If it answers without calling the
+    # load, its rows belong to no known revision and are read again.
+    defp load_rows(load, nil), do: load.()
+
+    defp load_rows(load, instrument) do
+      ref = make_ref()
+
+      result =
+        instrument.(fn ->
+          with {:ok, rows, revision} <- load.() do
+            Process.put(ref, revision)
+            {:ok, rows}
+          end
+        end)
+
+      case {result, Process.delete(ref)} do
+        {{:ok, _}, nil} -> load.()
+        {{:ok, rows}, revision} -> {:ok, rows, revision}
+        {error, _} -> error
       end
     end
 
@@ -258,19 +634,28 @@ if Code.ensure_loaded?(Ecto.Schema) do
     @spec find_many(EntiaDB.db(), module(), atom(), [term()]) ::
             {:ok, [{struct(), pos_integer()}]} | {:error, Error.t()}
     def find_many(db, schema, field, values) do
+      with {:ok, rows, _} <- find_many_rows(db, schema, field, values), do: {:ok, rows}
+    end
+
+    defp find_many_rows(db, schema, field, values) do
       field_type = schema.__schema__(:type, field)
       values = Enum.map(values, &dump_value(field_type, &1))
 
-      with {:ok, rows, _} <- EntiaDB.find_many(db, type(schema), source(schema, field), values) do
-        {:ok, Enum.map(rows, &row(schema, &1))}
+      with {:ok, rows, revision} <-
+             EntiaDB.find_many(db, type(schema), source(schema, field), values) do
+        {:ok, Enum.map(rows, &row(schema, &1)), revision}
       end
     end
 
     @doc "Every struct of a schema, with versions."
     @spec all(EntiaDB.db(), module()) :: {:ok, [{struct(), pos_integer()}]} | {:error, Error.t()}
     def all(db, schema) do
-      with {:ok, rows, _} <- EntiaDB.scan(db, type(schema)),
-           do: {:ok, Enum.map(rows, &row(schema, &1))}
+      with {:ok, rows, _} <- all_rows(db, schema), do: {:ok, rows}
+    end
+
+    defp all_rows(db, schema) do
+      with {:ok, rows, revision} <- EntiaDB.scan(db, type(schema)),
+           do: {:ok, Enum.map(rows, &row(schema, &1)), revision}
     end
 
     defp row(_schema, nil), do: nil
@@ -289,6 +674,161 @@ if Code.ensure_loaded?(Ecto.Schema) do
     @doc "`EntiaDB.write/2` operation that stores a struct whole."
     @spec put_op(struct(), keyword()) :: tuple()
     def put_op(struct, opts \\ []), do: {:put, identity(struct), dump(struct, opts)}
+
+    @doc """
+    Apply an actor's field changes to a previously read record in this transaction.
+    A changeset callback may restrict editable fields. Trusted relationships can
+    be assigned directly when no callback is supplied.
+    """
+    @spec stage(struct(), map(), keyword()) :: {:ok, struct()} | {:error, Ecto.Changeset.t()}
+    def stage(%schema{} = row, fields, opts) do
+      # An ability can touch another field on this actor in a nested command.
+      # Apply this transition to the latest pending row, preserving that work.
+      row =
+        case Map.get(EntiaDB.Transaction.pending(schema), key(row), row) do
+          :deleted -> EntiaDB.Transaction.rollback(:not_found)
+          current -> current
+        end
+
+      changeset =
+        case opts[:changeset] do
+          nil -> Ecto.Changeset.change(row, fields)
+          fun -> apply(schema, fun, [row, fields])
+        end
+
+      with {:ok, updated} <- Ecto.Changeset.apply_action(changeset, :update) do
+        if key(updated) != key(row), do: raise(ArgumentError, "record identity changed")
+        action = if Map.has_key?(fields, :updated_at), do: :put, else: :update
+        {:ok, stage_record(updated, action, opts)}
+      end
+    end
+
+    @doc """
+    Stage a typed record in the current transaction. Inserts generate a missing
+    UUID and fill empty timestamps. Updates refresh the modification timestamp.
+    A put leaves all three fields alone. The pending copy has the same JSON
+    shape as a subsequent read, while opaque columns retain their native types.
+
+    An insert never replaces a record. A key already read or staged aborts with
+    `:already_exists`. A key unknown to the transaction is checked at commit,
+    which fails with `:revision_conflict`.
+    """
+    @spec stage_record(struct(), :put | :insert | :update, keyword()) :: struct()
+    def stage_record(%schema{} = row, action, opts \\ []) do
+      alias EntiaDB.Transaction
+      row = stamp(row, action)
+      id = key(row) || raise ArgumentError, "#{inspect(schema)} requires a primary key"
+      row = if fun = opts[:derive], do: apply(schema, fun, [row]), else: row
+      row = Ecto.put_meta(row, state: :loaded)
+      ref = {schema, id}
+      if action == :insert, do: :ok = Transaction.absent(ref)
+      {_, original} = Transaction.first(schema, id) || {nil, nil}
+      normalize = opts[:normalize] || fn value -> nulls(jsonable(value)) end
+
+      pending =
+        row
+        |> json_changes(original)
+        |> Enum.reduce(row, fn field, acc -> Map.update!(acc, field, normalize) end)
+
+      :ok = Transaction.store(ref, pending)
+      row
+    end
+
+    # JSON columns whose value differs from the first read.
+    defp json_changes(%schema{} = row, original) do
+      raw = etf_fields(schema)
+
+      for field <- schema.__schema__(:fields),
+          field not in raw,
+          schema.__schema__(:type, field) in [:map, {:array, :map}],
+          is_nil(original) or Map.fetch!(original, field) !== Map.fetch!(row, field),
+          do: field
+    end
+
+    defp etf_fields(schema) do
+      if function_exported?(schema, :__entia_etf_fields__, 0),
+        do: schema.__entia_etf_fields__(),
+        else: []
+    end
+
+    defp stamp(row, :put), do: row
+
+    defp stamp(%schema{} = row, :insert) do
+      [field] = schema.__schema__(:primary_key)
+
+      row =
+        if is_nil(key(row)) and schema.__schema__(:type, field) in [:binary_id, Ecto.UUID],
+          do: Map.put(row, field, Ecto.UUID.generate()),
+          else: row
+
+      now = DateTime.utc_now()
+
+      Enum.reduce([:inserted_at, :updated_at], row, fn field, acc ->
+        if is_nil(Map.get(acc, field)), do: stamp(acc, field, now), else: acc
+      end)
+    end
+
+    defp stamp(row, :update), do: stamp(row, :updated_at, DateTime.utc_now())
+
+    defp stamp(%schema{} = row, field, now) do
+      case schema.__schema__(:type, field) do
+        :utc_datetime ->
+          Map.put(row, field, DateTime.truncate(now, :second))
+
+        :naive_datetime ->
+          Map.put(row, field, now |> DateTime.to_naive() |> NaiveDateTime.truncate(:second))
+
+        :naive_datetime_usec ->
+          Map.put(row, field, DateTime.to_naive(now))
+
+        :utc_datetime_usec ->
+          Map.put(row, field, now)
+
+        _ ->
+          row
+      end
+    end
+
+    @doc """
+    Encode one replacement against the original revision, patching only changed
+    fields. A field set to `nil` is removed from the object. Fields unknown to
+    the schema, for example written by an EAL rule, are left alone.
+    """
+    @spec change_op(struct(), struct() | nil) :: tuple()
+    def change_op(row, nil), do: put_op(row)
+
+    def change_op(%schema{} = row, %schema{} = original) do
+      if identity(row) != identity(original), do: raise(ArgumentError, "primary key changed")
+
+      raw = etf_fields(schema)
+
+      changed =
+        for key <- schema.__schema__(:fields),
+            {old, new} = {Map.fetch!(original, key), Map.fetch!(row, key)},
+            old !== new,
+            do: {key, new}
+
+      {removed, kept} = Enum.split_with(changed, fn {_, value} -> is_nil(value) end)
+
+      fields =
+        Map.new(kept, fn {key, value} ->
+          {source(schema, key), stored(schema, key, value, raw)}
+        end)
+
+      case removed do
+        [] ->
+          {:patch, identity(row), fields}
+
+        _ ->
+          {:patch, identity(row), fields, remove: Enum.map(removed, &source(schema, elem(&1, 0)))}
+      end
+    end
+
+    defp stored(schema, key, value, raw) do
+      if key in raw,
+        do: EntiaDB.etf(value),
+        else: dump_value(schema.__schema__(:type, key), value)
+    end
 
     @doc "`EntiaDB.write/2` operation that deletes a struct or `{schema, id}`."
     @spec delete_op(struct() | {module(), term()}) :: tuple()
