@@ -170,6 +170,31 @@ defmodule EntiaDB.CacheTest do
     assert :undefined == :ets.info(view.table)
   end
 
+  test "notify reports changes after their rows are readable, and reloads", %{db: db} do
+    {:ok, _} = DB.write(db, Enum.map(1..10, &put/1))
+    opts = [notify: true, max_pending: 1, where: {:sector, 1}]
+    {:ok, view} = DB.cache(db, {:type, :fleet}, opts)
+    pid = view.cache
+    refute_received {:cache_reloaded, _, _}
+
+    {:ok, rev} = DB.write(db, [{:patch, fleet(1), %{"health" => 7}}, {:delete, fleet(9)}])
+    assert_receive {:cache_changed, ^pid, ^rev, ids}
+    assert Enum.sort(ids) == Enum.filter([fleet(1), fleet(9)], &(&1 in ids))
+    for id <- ids, {:ok, row} <- [Cache.get(view, id)], do: assert(row["health"] == 7)
+
+    :sys.suspend(pid)
+
+    for n <- 11..14,
+        do: {:ok, _} = DB.write(db, [Tuple.insert_at({:put, fleet(n)}, 2, %{"sector" => 1})])
+
+    :sys.resume(pid)
+    assert {:ok, rev} = Cache.sync(view)
+    # The reply follows the messages of every earlier commit.
+    assert_received {:cache_reloaded, ^pid, ^rev}
+    assert {:ok, _} = Cache.get(view, fleet(14))
+    assert {:error, %{code: :invalid_param}} = DB.cache(db, {:type, :fleet}, notify: self())
+  end
+
   test "no mixed revisions across multiple rows and the owner releases the view", %{db: db} do
     ids = Enum.map(1..30, &fleet/1)
     write = fn n -> DB.write(db, Enum.map(ids, &{:put, &1, %{"n" => n}})) end

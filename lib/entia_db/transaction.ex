@@ -570,6 +570,7 @@ defmodule EntiaDB.Transaction do
     case EntiaDB.write(if(leases == [], do: tx.db, else: leases), checks(tx) ++ ops) do
       {:ok, rev} ->
         metadata = %{
+          revision: rev,
           count: length(ops),
           types: Map.keys(tx.writes),
           actors: Enum.map(leases, & &1.object),

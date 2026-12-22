@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Memory.** The storage page cache is limited to 8 MiB. Objects already live
+  in memory, so the previous 1 GiB default kept a second copy of the file: 73 MiB
+  less for a 104 MiB database. `DB.memory/1` estimates where the rest goes, by
+  object type.
+- **Typed records.** Loading a record is about twice as fast. Schemas that
+  define `__entia_maps__/0` as `:etf` store their maps in binary form instead
+  of JSON, with the same values on read. Old rows still load.
+- **Cache notices.** `notify: true` on a cache tells its owner which rows
+  changed once they are readable, so a derived projection needs no second
+  subscription. `DB.mark/2` asks a subscription to confirm that every earlier
+  commit has been delivered.
 - **Bounded EAL recursion.** A long operator chain or nested `FOR EACH` could
   exhaust the native stack and stop the Erlang VM. Expressions now accept 256
   nested operators and `FOR EACH` counts toward the depth limit of 32. Long

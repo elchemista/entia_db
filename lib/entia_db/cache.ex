@@ -9,11 +9,25 @@ defmodule EntiaDB.Cache do
     * `:compressed` enables ETS compression (default `true`).
     * `:batch_size` is the maximum number of candidates per page (default 256).
     * `:async` returns the view at once, even if partial (default `false`).
+    * `:notify` tells the opening process about every change once it is
+      readable (default `false`). See "Following a view".
     * `:max_pending` is the window of pending deltas (default 1024).
 
   During the first load, `get/2` sees the rows already available, so `:error`
   can mean a row not loaded yet. Use `sync/2` to wait for the full view. After an
   overflow the previous generation stays readable until the new one is published.
+
+  ## Following a view
+
+  With `notify: true` the process that opened the view receives:
+
+    * `{:cache_changed, pid, revision, identities}` after a commit is applied.
+    * `{:cache_reloaded, pid, revision}` after an overflow. Any row may differ.
+
+  `pid` is the `cache` field of the returned reference. Messages carry only
+  identities: read the rows with `get_many/2`. A process that builds its own
+  projection needs no second subscription, and after `sync/2` returns the
+  messages of every earlier commit are already in its mailbox.
 
   The reference can be shared with other processes. The view ends with the
   process that opened it, with `EntiaDB.unsubscribe/1` or when the database
@@ -22,7 +36,7 @@ defmodule EntiaDB.Cache do
   use GenServer, restart: :temporary
   alias EntiaDB.{Error, Native, Subscription}
 
-  @defaults [compressed: true, batch_size: 256, async: false, name: nil]
+  @defaults [compressed: true, batch_size: 256, async: false, name: nil, notify: false]
 
   @doc "Finds a shared view by name, even while it is loading."
   @spec fetch(EntiaDB.db(), term()) :: {:ok, Subscription.t()} | :error
@@ -227,14 +241,14 @@ defmodule EntiaDB.Cache do
 
       true ->
         with {:ok, config} <- Keyword.validate(config, @defaults),
-             true <- is_boolean(config[:async]) and is_boolean(config[:compressed]),
+             true <- Enum.all?([:async, :compressed, :notify], &is_boolean(config[&1])),
              n when is_integer(n) and n in 1..0xFFFF_FFFF <- config[:batch_size] do
           {:ok, config}
         else
           _ ->
             invalid(
               :invalid_param,
-              "expected boolean async and compressed, and positive batch_size"
+              "expected boolean async, compressed and notify, and positive batch_size"
             )
         end
     end
@@ -269,6 +283,7 @@ defmodule EntiaDB.Cache do
         opts: opts,
         table: table,
         batch_size: config[:batch_size],
+        notify: if(config[:notify], do: owner),
         sub: sub,
         visible: sub.id,
         rev: nil,
@@ -335,8 +350,10 @@ defmodule EntiaDB.Cache do
 
     if done do
       previous = s.visible
+      reloaded? = s.reloads > 0
       s = %{s | visible: id, rev: rev}
       publish(s, :ready)
+      if reloaded?, do: notify(s, {:cache_reloaded, self(), rev})
       if previous != id, do: discard(s.table, previous)
       Enum.each(s.waiters, &GenServer.reply(&1, {:ok, rev}))
       {:noreply, %{s | waiters: []}}
@@ -375,7 +392,12 @@ defmodule EntiaDB.Cache do
 
     if consistent do
       s = if loading, do: s, else: %{s | rev: rev}
-      unless loading, do: publish(s, :ready)
+
+      unless loading do
+        publish(s, :ready)
+        notify(s, {:cache_changed, self(), rev, Enum.map(changes, &elem(&1, 1))})
+      end
+
       EntiaDB.demand(s.sub)
       {:noreply, s}
     else
@@ -387,6 +409,9 @@ defmodule EntiaDB.Cache do
   def handle_info({:resync_required, id}, %{sub: %{id: id}} = s), do: reload(s)
   def handle_info({:DOWN, _, :process, _, _}, s), do: {:stop, :normal, s}
   def handle_info(_, s), do: {:noreply, s}
+
+  defp notify(%{notify: nil}, _), do: :ok
+  defp notify(%{notify: owner}, message), do: send(owner, message)
 
   defp discard(table, gen), do: :ets.select_delete(table, [{{{gen, :_}, :_}, [], [true]}])
 

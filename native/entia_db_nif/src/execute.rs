@@ -85,6 +85,9 @@ pub(super) fn execute_db<'a>(
         if op == atoms::backup() {
             return backup(env, db, params);
         }
+        if op == atoms::memory() {
+            return memory(env, db);
+        }
         if op == atoms::metrics() {
             return metrics(env, db);
         }
@@ -126,6 +129,25 @@ pub(super) fn backup<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, params: Ter
     // Il lock del database protegge solo flush e apertura della vista redb.
     let revision = backup.write_backup(path.as_ref(), gzip)?;
     Ok((atoms::ok(), revision).encode(env))
+}
+
+pub(super) fn memory<'a>(env: Env<'a>, db: &ResourceArc<DbResource>) -> Res<Term<'a>> {
+    let guard = db.read_db();
+    let types = guard.as_ref().ok_or_else(closed)?.memory();
+    drop(guard);
+    let mut m = Term::map_new(env);
+    for (ty, usage) in types {
+        let mut row = Term::map_new(env);
+        for (key, value) in [
+            (atoms::objects(), usage.objects),
+            (atoms::fields(), usage.fields),
+            (atoms::memberships(), usage.memberships),
+        ] {
+            row = row.map_put(key, value).unwrap();
+        }
+        m = m.map_put(ty, row).unwrap();
+    }
+    Ok((atoms::ok(), m).encode(env))
 }
 
 pub(super) fn metrics<'a>(env: Env<'a>, db: &ResourceArc<DbResource>) -> Res<Term<'a>> {

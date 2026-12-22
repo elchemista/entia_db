@@ -134,6 +134,25 @@ impl crate::exec::Classify for Views {
 }
 
 impl Views {
+    /// Byte stimati degli indici, per tipo.
+    pub(super) fn index_memory(&self, mut members: impl FnMut(&BTreeSet<Identity>) -> usize) -> Vec<(String, usize)> {
+        let mut totals = Vec::new();
+        for (ty, indexes) in &self.indexes {
+            let mut bytes = 0;
+            for index in indexes.values() {
+                bytes += memory::tree(
+                    index.rows.len(),
+                    std::mem::size_of::<Vec<Value>>() + std::mem::size_of::<BTreeSet<Identity>>(),
+                );
+                for (key, rows) in &index.rows {
+                    bytes += memory::BLOCK + key.len() * std::mem::size_of::<Value>() + members(rows);
+                }
+            }
+            totals.push((ty.clone(), bytes));
+        }
+        totals
+    }
+
     pub fn index_count(&self) -> usize {
         self.indexes.values().map(BTreeMap::len).sum()
     }

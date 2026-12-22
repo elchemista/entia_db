@@ -26,6 +26,28 @@ defmodule EntiaDB.MonitoringTest do
     %{db: db, path: path}
   end
 
+  test "memory attributes objects, fields and memberships to their type", %{tmp_dir: dir} do
+    {:ok, db} = EntiaDB.open(Path.join(dir, "memory.redb"))
+    assert EntiaDB.memory(db) == {:ok, %{}}
+    {:ok, _, _} = EntiaDB.execute(db, "DEFINE GROUP town BY city FOR person")
+    text = String.duplicate("x", 1_000)
+
+    put = fn type, n, fields ->
+      for(i <- 1..n, do: {:put, EntiaDB.object(type, i), fields.(i)})
+      |> then(&EntiaDB.write(db, &1))
+    end
+
+    {:ok, _} = put.(:person, 100, &%{"city" => "c#{&1}", "bio" => text <> "#{&1}"})
+    {:ok, _} = put.(:tree, 100, &%{"height" => &1})
+    assert {:ok, %{"person" => person, "tree" => tree}} = EntiaDB.memory(db)
+    assert %{objects: 100, fields: fields, memberships: memberships} = person
+    assert fields in 100_000..150_000
+    # One group per person: the nodes of its set weigh more than those of a list.
+    assert tree.objects == 100 and tree.fields < 30_000
+    assert memberships > tree.memberships * 5
+    :ok = EntiaDB.close(db)
+  end
+
   test "la batteria si scarica a ore intere e la sostituzione azzera il vecchio timer",
        %{db: db, path: path} do
     {:ok, :ok, _} = DB.group(db, :low_battery, type: :sensor, where: {:lt, :charge, 20})
