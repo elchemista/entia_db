@@ -10,7 +10,7 @@ defmodule EntiaDB.Service.Registry do
 
   def start_link(_opts), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
 
-  @doc "Registra il servizio e restituisce la nuova versione."
+  @doc "Registers the service and returns its new version."
   def put(db, instance, service, persist),
     do: GenServer.call(__MODULE__, {:put, db, instance, service, persist}, :infinity)
 
@@ -24,7 +24,7 @@ defmodule EntiaDB.Service.Registry do
     end
   end
 
-  @doc "Rimuove i servizi di un'istanza chiusa."
+  @doc "Removes the services of a closed instance."
   def drop(instance), do: GenServer.call(__MODULE__, {:drop, instance})
 
   @impl true

@@ -190,7 +190,7 @@ impl Validator {
                     ));
                 }
                 if let Some(src) = &sch.require {
-                    crate::parser::parse_action(&format!("REQUIRE {src}"))?;
+                    crate::parser::parse_stored_action(&format!("REQUIRE {src}"))?;
                 }
                 for e in [&sch.key, &sch.priority].into_iter().flatten() {
                     self.expr(e)?;

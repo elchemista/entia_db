@@ -5,6 +5,8 @@ use crate::ast::CatalogStmt;
 use catalog::Job;
 
 pub(super) const MAX_ATTEMPTS: u32 = 3;
+/// Attesa prima di riprovare un lavoro il cui bersaglio ha una lease attiva.
+pub(super) const LEASED_RETRY_MS: i64 = 250;
 
 pub struct JobInfo {
     pub id: (u64, u32),
@@ -69,7 +71,7 @@ impl Database {
     }
 
     fn execute_job(&mut self, slot: Slot, job: &Job) -> Result<Outcome> {
-        let CatalogStmt::DefineRule(def) = parser::parse_catalog(&job.source)? else {
+        let CatalogStmt::DefineRule(def) = parser::parse_stored_catalog(&job.source)? else {
             return Err(Error::storage("invalid job source"));
         };
         let rule = self.compile_rule(&def, &job.source)?;
@@ -98,6 +100,14 @@ impl Database {
         let out = match self.execute_job(slot.clone(), &job) {
             Ok(out) => out,
             Err(e) if e.phase == Phase::Storage => return Err(e),
+            // Come per le pianificazioni: attendere una lease non è un errore.
+            Err(e) if e.code == "lease_busy" => {
+                self.ready_jobs.remove(&(job.due, id));
+                job.due = actors::now() + LEASED_RETRY_MS;
+                self.ready_jobs.insert((job.due, id));
+                self.jobs.insert(id, job);
+                return Ok((Reply::Pending(self.action_delay()), vec![]));
+            }
             Err(e) => {
                 job.attempts += 1;
                 job.due = actors::now() + 100 * (1i64 << job.attempts);

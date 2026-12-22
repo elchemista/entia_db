@@ -736,6 +736,12 @@ impl Database {
         self.persistence.gate.check()
     }
 
+    /// Un panic ha interrotto una scrittura: lo stato in RAM può essere a
+    /// metà. Rifiuta ogni altra operazione finché il database non si riapre.
+    pub fn poison(&self) {
+        self.persistence.gate.uncertain.store(true, Ordering::Release);
+    }
+
     /// Apre un lotto e trattiene le revisioni fino alla pubblicazione.
     pub fn begin_group(&mut self) {
         if self.persistence.grouping() {

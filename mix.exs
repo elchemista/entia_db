@@ -11,7 +11,7 @@ defmodule EntiaDB.MixProject do
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       aliases: aliases(),
-      description: "Database reattivo a oggetti per Elixir con motore Rust",
+      description: "Reactive object database for Elixir with a Rust engine",
       docs: [main: "EntiaDB"]
     ]
   end
@@ -24,7 +24,7 @@ defmodule EntiaDB.MixProject do
     [extra_applications: [:logger, :crypto], mod: {EntiaDB.Application, []}]
   end
 
-  # `mix check` esegue format, lint e test di Rust ed Elixir.
+  # `mix check` runs format, lint and tests for Rust and Elixir.
   defp aliases do
     [
       check: [

@@ -1,9 +1,9 @@
 defmodule EntiaDB.Service do
   @moduledoc """
-  Servizi e dizionari per gli attori.
+  Services and dictionaries for actors.
 
-  Una sola definizione produce sia il dizionario che l'attore riceve nel
-  proprio contesto sia il piano preparato che il database esegue.
+  One definition produces both the dictionary that the actor receives in its
+  context and the prepared plan that the database runs.
 
       {:ok, 1} =
         EntiaDB.define_service(db, :navigation, [
@@ -30,29 +30,29 @@ defmodule EntiaDB.Service do
       {:ok, ^request} = EntiaDB.Service.resolve(db, :navigation, {"navigation.move", %{id: 13}})
       {:ok, nil, revision} = EntiaDB.Service.execute(db, :navigation, request, vehicle: ref, from: 12)
 
-  ## Definizione di un'azione
+  ## Defining an action
 
-    * `:id` — identificatore dell'azione, unico nel servizio.
-    * `:action` — testo EAL o AST strutturato, preparato alla definizione.
-    * `:phrases` — frasi riconosciute. Le parole sono parole chiave, confrontate
-      senza distinguere maiuscole e minuscole; `{nome}` è uno slot.
-      Ogni frase contiene tutti gli slot dichiarati, una volta ciascuno.
-    * `:slots` — per ogni slot, `{parametro, tipo}` oppure solo il tipo se il
-      parametro ha lo stesso nome. Tipi: `:integer`, `:float`, `:string`.
-    * `:context` — parametri forniti dal servizio a ogni esecuzione, per
-      esempio il veicolo selezionato. L'attore non li vede.
-    * `:examples` — almeno un comando d'esempio. Ogni esempio deve risolversi
-      in questa azione, altrimenti la definizione viene rifiutata.
+    * `:id` identifies the action, unique within the service.
+    * `:action` is EAL text or a structured AST, prepared at definition time.
+    * `:phrases` are the recognized phrases. Words are keywords, compared
+      without case. `{name}` is a slot. Each phrase contains every declared
+      slot exactly once.
+    * `:slots` maps each slot to `{parameter, type}`, or to the type alone when
+      the parameter has the same name. Types: `:integer`, `:float`, `:string`.
+    * `:context` lists parameters supplied by the service on every run, for
+      example the selected vehicle. The actor does not see them.
+    * `:examples` holds at least one example command. Each must resolve to this
+      action, otherwise the definition is rejected.
 
-  Slot e contesto devono coprire esattamente i parametri dell'azione.
-  Un comando viene rifiutato se nessuna frase corrisponde, se corrisponde a
-  più azioni, se un valore non ha il tipo dichiarato o se resta testo in
-  eccesso. I valori di tipo stringa possono essere scritti fra doppi apici.
+  Slots and context must cover exactly the parameters of the action. A command
+  is rejected if no phrase matches, if several actions match, if a value does
+  not have the declared type or if text is left over. String values can be
+  written in double quotes.
 
-  I servizi sono locali all'istanza salvo `persist: true`. Una definizione
-  persistente conserva la versione e le successive ridefinizioni su disco.
-  Ridefinire un servizio ne incrementa la versione: le richieste risolte con
-  la versione precedente vengono rifiutate con `:stale_request`.
+  Services are local to the instance unless `persist: true`. A persistent
+  definition keeps its version and later redefinitions on disk. Redefining a
+  service increments its version, and requests resolved with an earlier one are
+  rejected with `:stale_request`.
   """
 
   alias EntiaDB.{Error, Native}
@@ -72,7 +72,7 @@ defmodule EntiaDB.Service do
   @int_min -9_223_372_036_854_775_808
   @int_max 9_223_372_036_854_775_807
 
-  # ---- Definizione ----------------------------------------------------
+  # ---- Definition -----------------------------------------------------
 
   @doc false
   def define(db, name, actions, opts \\ [])
@@ -421,21 +421,21 @@ defmodule EntiaDB.Service do
     }
   end
 
-  # ---- Dizionario ------------------------------------------------------
+  # ---- Dictionary ------------------------------------------------------
 
   @doc false
   def dictionary(db, name) do
     with {:ok, service} <- lookup(db, name), do: {:ok, service.dictionary}
   end
 
-  # ---- Risoluzione -----------------------------------------------------
+  # ---- Resolution ------------------------------------------------------
 
   @doc """
-  Risolve un comando testuale, per esempio `"SEND VEHICLE TO HUB 13"`, oppure una
-  richiesta strutturata `{action_id, slot}` con gli slot del dizionario,
-  per esempio `{"navigation.move", %{id: 13}}`.
+  Resolves a text command such as `"SEND VEHICLE TO HUB 13"`, or a structured
+  request `{action_id, slots}` with the slots of the dictionary, for example
+  `{"navigation.move", %{id: 13}}`.
 
-  Le due forme equivalenti producono la stessa `EntiaDB.Service.Request`.
+  Equivalent forms produce the same `EntiaDB.Service.Request`.
   """
   @spec resolve(EntiaDB.db(), atom() | String.t(), String.t() | {String.t(), map() | keyword()}) ::
           {:ok, Request.t()} | {:error, Error.t()}
@@ -450,11 +450,10 @@ defmodule EntiaDB.Service do
   end
 
   @doc """
-  Esegue una richiesta risolta con il piano preparato dell'azione.
+  Runs a resolved request with the prepared plan of the action.
 
-  `context` fornisce esattamente i parametri dichiarati in `:context`,
-  per esempio il veicolo selezionato. Restituisce lo stesso risultato di
-  `EntiaDB.execute/3`.
+  `context` supplies exactly the parameters declared in `:context`, for example
+  the selected vehicle. Returns the same result as `EntiaDB.execute/3`.
   """
   @spec execute(EntiaDB.db(), atom() | String.t(), Request.t(), map() | keyword()) ::
           {:ok, EntiaDB.result(), EntiaDB.revision()} | {:error, Error.t()}

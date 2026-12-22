@@ -1,31 +1,30 @@
 defmodule EntiaDB.Cache do
   @moduledoc """
-  Vista ETS locale alimentata da una sottoscrizione. Le scritture passano
-  sempre dal database. Le letture dirette possono seguire un commit con ritardo.
+  Local ETS view fed by a subscription. Writes always go through the database.
+  Direct reads can follow a commit with a delay.
 
-  `EntiaDB.cache/3` e `EntiaDB.subscribe/3` con `cache: :ets` accettano:
+  `EntiaDB.cache/3` and `EntiaDB.subscribe/3` with `cache: :ets` accept:
 
-    * `:name` — nome facoltativo, univoco nella singola istanza. Vedi `fetch/2`.
-    * `:compressed` — attiva la compressione ETS (predefinito `true`).
-    * `:batch_size` — massimo di candidati per pagina (predefinito 256).
-    * `:async` — restituisce subito la vista, anche parziale (predefinito `false`).
-    * `:max_pending` — finestra dei delta in attesa (predefinito 1024).
+    * `:name` is an optional name, unique within one instance. See `fetch/2`.
+    * `:compressed` enables ETS compression (default `true`).
+    * `:batch_size` is the maximum number of candidates per page (default 256).
+    * `:async` returns the view at once, even if partial (default `false`).
+    * `:max_pending` is the window of pending deltas (default 1024).
 
-  Durante il primo caricamento `get/2` vede le righe già disponibili. Un
-  risultato `:error` può quindi indicare una riga ancora da caricare. Usare
-  `sync/2` per attendere la vista completa. Dopo un overflow la generazione
-  precedente resta leggibile fino alla pubblicazione della nuova.
+  During the first load, `get/2` sees the rows already available, so `:error`
+  can mean a row not loaded yet. Use `sync/2` to wait for the full view. After an
+  overflow the previous generation stays readable until the new one is published.
 
-  Il riferimento si può condividere con altri processi. La vista termina
-  con il processo che l'ha aperta, con `EntiaDB.unsubscribe/1` o alla
-  chiusura del database.
+  The reference can be shared with other processes. The view ends with the
+  process that opened it, with `EntiaDB.unsubscribe/1` or when the database
+  closes.
   """
   use GenServer, restart: :temporary
   alias EntiaDB.{Error, Native, Subscription}
 
   @defaults [compressed: true, batch_size: 256, async: false, name: nil]
 
-  @doc "Recupera una vista condivisa per nome, anche se sta ancora caricando."
+  @doc "Finds a shared view by name, even while it is loading."
   @spec fetch(EntiaDB.db(), term()) :: {:ok, Subscription.t()} | :error
   def fetch(db, name) do
     case Registry.lookup(EntiaDB.Processes, {:cache, db, {:named, name}}) do
@@ -61,7 +60,7 @@ defmodule EntiaDB.Cache do
     end
   end
 
-  @doc "Legge una riga direttamente da ETS."
+  @doc "Reads a row directly from ETS."
   @spec get(Subscription.t(), tuple()) :: {:ok, map()} | :error
   def get(%Subscription{table: table}, id) do
     gen = :ets.lookup_element(table, :view, 2)
@@ -94,8 +93,8 @@ defmodule EntiaDB.Cache do
   defp result(row), do: {:ok, row}
 
   @doc """
-  Legge più identità alla stessa revisione, in ordine, con `nil` per le
-  assenti. Delega al proprietario solo se un commit coincide con la lettura.
+  Reads several identities at one revision, in order, with `nil` for missing
+  ones. Asks the owner only if a commit coincides with the read.
   """
   @spec get_many(Subscription.t(), [tuple()]) ::
           {:ok, [map() | nil], non_neg_integer()} | {:error, :loading | :closed}
@@ -112,10 +111,10 @@ defmodule EntiaDB.Cache do
   end
 
   @doc """
-  Enumera pigramente le coppie `{identità, campi}` della generazione visibile.
-  Ogni lettura ETS restituisce al massimo `batch_size` righe. Durante
-  l'enumerazione i dati possono cambiare. Per una vista a un'unica revisione
-  usare `get_many/2` o `EntiaDB.snapshot/3`.
+  Lazily enumerates the `{identity, fields}` pairs of the visible generation.
+  Each ETS read returns at most `batch_size` rows. The data can change during the
+  enumeration. For a view at a single revision, use `get_many/2` or
+  `EntiaDB.snapshot/3`.
   """
   @spec stream(Subscription.t(), pos_integer()) :: Enumerable.t()
   def stream(%Subscription{table: table}, batch_size \\ 256)
@@ -155,14 +154,14 @@ defmodule EntiaDB.Cache do
     ArgumentError -> {:halt, :done}
   end
 
-  @doc "Ultima revisione pubblicata, oppure `nil` durante il primo caricamento o dopo la chiusura."
+  @doc "Last published revision, or `nil` during the first load or after closing."
   def revision(%Subscription{table: table}) do
     :ets.lookup_element(table, :view, 4)
   rescue
     ArgumentError -> nil
   end
 
-  @doc "Stato della vista e avanzamento del caricamento corrente."
+  @doc "State of the view and progress of the current load."
   def status(%Subscription{table: table}) do
     [{:view, _, phase, rev, pages, reloads}] = :ets.lookup(table, :view)
 
@@ -178,8 +177,8 @@ defmodule EntiaDB.Cache do
   end
 
   @doc """
-  Attende il caricamento e i commit precedenti alla richiesta, anche se
-  riguardano altre viste. Restituisce la revisione raggiunta dalla cache.
+  Waits for the load and for commits made before the request, even if they
+  concern other views. Returns the revision reached by the cache.
   """
   @spec sync(Subscription.t(), timeout()) ::
           {:ok, non_neg_integer()} | {:error, :timeout | :closed}

@@ -1,8 +1,8 @@
 defmodule EntiaDB.Watch do
   @moduledoc """
-  Callback dopo il commit di un oggetto, eseguita nel processo che possiede
-  la vista. Nel GenServer registrare la watch prima di caricare lo stato iniziale
-  e inoltrare i messaggi a `handle/3`. Non serve un altro processo.
+  Callback after an object commits, run in the process that owns the view. In a
+  GenServer, register the watch before loading the initial state and forward
+  messages to `handle/3`. No other process is needed.
 
       watch = EntiaDB.watch(db, key, [:version], fn
         :reload, state -> reload(state)
@@ -14,11 +14,11 @@ defmodule EntiaDB.Watch do
         {:noreply, EntiaDB.Watch.handle(message, state, :watch)}
       end
 
-  La funzione riceve i campi selezionati dopo il commit. Su cancellazione,
-  perdita di delta o riapertura riceve `:reload`. Una callback senza argomenti
-  può aggiornare ETS direttamente, senza cambiare lo stato del GenServer.
-  L'esecuzione è asincrona. Il proprietario deve poter ricostruire la vista
-  dallo stato corrente senza ripetere effetti di gioco.
+  The function receives the selected fields after the commit. It receives
+  `:reload` on deletion, lost deltas or a reopen. A callback without arguments
+  can update ETS directly, leaving the GenServer state alone. It runs
+  asynchronously, so the owner must be able to rebuild the view from the current
+  state without repeating side effects.
   """
   alias EntiaDB.Subscription
 
@@ -27,7 +27,7 @@ defmodule EntiaDB.Watch do
   @type callback :: (-> term()) | (map() | :reload, map() -> map())
   @opaque t :: %__MODULE__{}
 
-  @doc "Riconosce i messaggi privati della sottoscrizione, compresi quelli scaduti."
+  @doc "Recognizes the private messages of the subscription, stale ones included."
   defguard message?(msg)
            when is_tuple(msg) and tuple_size(msg) > 0 and
                   elem(msg, 0) in [:snapshot, :delta, :resync_required, :entia_down, :entia_retry]
@@ -39,7 +39,7 @@ defmodule EntiaDB.Watch do
     connect(%__MODULE__{source: source, object: object, fields: fields, callback: callback})
   end
 
-  @doc "Elabora una consegna nel proprietario della vista e restituisce lo stato aggiornato."
+  @doc "Processes a delivery in the owner of the view and returns the updated state."
   @spec handle(term(), map(), atom()) :: map()
   def handle(message, state, key \\ :watch) do
     case Map.fetch!(state, key) do
@@ -116,7 +116,7 @@ defmodule EntiaDB.Watch do
     end
   end
 
-  @doc "Chiude la watch. L'uscita del processo la chiude automaticamente."
+  @doc "Closes the watch. It closes by itself when the process exits."
   @spec close(t() | nil) :: :ok
   def close(nil), do: :ok
 

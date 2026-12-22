@@ -146,11 +146,16 @@ impl Views {
         Some(index.rows.get([Scalar(value.clone())].as_slice()))
     }
 
+    pub fn index_rows(&self, ty: &str, fields: &[String]) -> Option<&BTreeMap<Vec<Scalar>, BTreeSet<Identity>>> {
+        Some(&self.indexes.get(ty)?.get(fields)?.rows)
+    }
+
     pub fn lookup(&self, ty: &str, fields: &[String], key: &[Scalar]) -> Option<Vec<Identity>> {
         let index = self.indexes.get(ty)?.get(fields)?;
         Some(index.rows.get(key).into_iter().flatten().cloned().collect())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn range(
         &self,
         ty: &str,
@@ -158,6 +163,8 @@ impl Views {
         lo: Vec<Scalar>,
         hi: Vec<Scalar>,
         inclusive: (bool, bool),
+        limit: usize,
+        descending: bool,
     ) -> Result<Vec<Identity>> {
         use std::ops::Bound::{Excluded, Included};
         let index = self
@@ -178,11 +185,12 @@ impl Views {
         }
         let start = if inclusive.0 { Included(lo) } else { Excluded(lo) };
         let end = if inclusive.1 { Included(hi) } else { Excluded(hi) };
-        Ok(index
-            .rows
-            .range((start, end))
-            .flat_map(|(_, ids)| ids.iter().cloned())
-            .collect())
+        let ids = index.rows.range((start, end)).flat_map(|(_, ids)| ids.iter());
+        Ok(if descending {
+            ids.rev().take(limit).cloned().collect()
+        } else {
+            ids.take(limit).cloned().collect()
+        })
     }
 
     pub fn unique(&self, ty: &str, field: &str) -> bool {
@@ -493,12 +501,13 @@ impl Views {
                     } else {
                         &mut self.totals.get_mut(&group).unwrap()[index]
                     };
-                    if let Some((count, integers, floats, sum, extreme)) = previous {
+                    if let Some((count, integers, floats, sum, lost, extreme)) = previous {
                         let stats = def.states.entry(bucket).or_default();
                         stats.count = count;
                         stats.integers = integers;
                         stats.floats = floats;
                         stats.sum = sum;
+                        stats.lost = lost;
                         if let Some((key, n)) = extreme {
                             if n == 0 {
                                 stats.extrema.remove(&key);
@@ -758,19 +767,32 @@ impl Database {
         Ok((changes, edits, next.hierarchy))
     }
 
-    /// Installa o ridefinisce i gruppi spaziali. Gli oggetti esistenti
-    /// entrano nella loro cella nello stesso commit.
-    pub(super) fn define_spatial(&mut self, decls: Vec<crate::ast::SpatialDecl>) -> Result<Outcome> {
-        let mut edits = Edits::new();
-        let mut rows: BTreeMap<Identity, Record> = BTreeMap::new();
+    /// Valida i gruppi spaziali, anche contro le famiglie `keyed` dichiarate
+    /// nello stesso testo.
+    pub(super) fn check_spatial(&self, decls: &[crate::ast::SpatialDecl], keyed: &BTreeSet<String>) -> Result<()> {
         for d in decls {
             check_name_len(&d.name, "group")?;
             for name in d.types.iter().chain([&d.x, &d.y]) {
                 check_name_len(name, "name")?;
             }
-            if self.views.keyed.contains_key(&d.name) || d.types.is_empty() || !(d.cell.is_finite() && d.cell > 0.0) {
+            if self.views.keyed.contains_key(&d.name)
+                || keyed.contains(&d.name)
+                || d.types.is_empty()
+                || !(d.cell.is_finite() && d.cell > 0.0)
+            {
                 return Err(fail("invalid_param", format!("invalid spatial group `{}`", d.name)));
             }
+        }
+        Ok(())
+    }
+
+    /// Installa o ridefinisce i gruppi spaziali. Gli oggetti esistenti
+    /// entrano nella loro cella nello stesso commit.
+    pub(super) fn define_spatial(&mut self, decls: Vec<crate::ast::SpatialDecl>) -> Result<Outcome> {
+        let mut edits = Edits::new();
+        let mut rows: BTreeMap<Identity, Record> = BTreeMap::new();
+        self.check_spatial(&decls, &BTreeSet::new())?;
+        for d in decls {
             let def = (d.types.clone(), d.x.clone(), d.y.clone(), d.cell);
             let old = self.views.spatial.get(&d.name).cloned();
             if old.as_ref() == Some(&def) {
@@ -910,7 +932,7 @@ impl Database {
 /// chiave di `BY`.
 type Bucket = (Option<Key>, Option<Key>);
 
-type PriorStats = (i64, i128, i64, f64, Option<(Scalar, usize)>);
+type PriorStats = (i64, i128, i64, f64, f64, Option<(Scalar, usize)>);
 enum AggregateUndo {
     Row(Identity, Option<Option<Record>>),
     Contribution {
@@ -931,12 +953,20 @@ struct Aggregate {
     states: BTreeMap<Bucket, Stats>,
 }
 
+/// Le somme float si tengono divise per 2^64. La scala è una potenza di due,
+/// quindi non cambia gli arrotondamenti (salvo valori sotto 1e-288), e una
+/// somma temporaneamente oltre il massimo torna esatta quando rientra.
+const SCALE: f64 = 1.0 / 18_446_744_073_709_551_616.0;
+
 #[derive(Default)]
 struct Stats {
     count: i64,
     integers: i128,
     floats: i64,
     sum: f64,
+    /// Parte persa dagli arrotondamenti (Neumaier): togliere un valore
+    /// grande non deve cancellare i piccoli rimasti.
+    lost: f64,
     extrema: BTreeMap<Scalar, usize>,
 }
 
@@ -1054,7 +1084,7 @@ impl Aggregate {
                     let count = s.extrema.get(&key).copied().unwrap_or_default();
                     (key, count)
                 });
-                (s.count, s.integers, s.floats, s.sum, extreme)
+                (s.count, s.integers, s.floats, s.sum, s.lost, extreme)
             });
             undo.push(AggregateUndo::Contribution {
                 group: group.clone(),
@@ -1082,9 +1112,16 @@ impl Aggregate {
                 Value::Int(i) => s.integers += i as i128 * sign as i128,
                 Value::Float(x) => {
                     s.floats += sign;
-                    s.sum += x * sign as f64;
+                    let x = x * sign as f64 * SCALE;
+                    let total = s.sum + x;
+                    s.lost += if s.sum.abs() >= x.abs() {
+                        (s.sum - total) + x
+                    } else {
+                        (x - total) + s.sum
+                    };
+                    s.sum = total;
                     if s.floats == 0 {
-                        s.sum = 0.0;
+                        (s.sum, s.lost) = (0.0, 0.0);
                     }
                 }
                 _ => {}
@@ -1099,12 +1136,12 @@ impl Aggregate {
 
     fn row(&self, bucket: &Bucket, version: u64) -> Option<Record> {
         let s = self.states.get(bucket)?;
-        let sum = s.integers as f64 + s.sum;
+        let sum = s.integers as f64 * SCALE + (s.sum + s.lost);
         let value = match self.op.as_str() {
             "count" => Value::Int(s.count),
             "sum" if s.floats == 0 && i64::try_from(s.integers).is_ok() => Value::Int(s.integers as i64),
-            "sum" => Value::Float(sum),
-            "avg" if s.count > 0 => Value::Float(sum / s.count as f64),
+            "sum" => Value::Float(sum / SCALE),
+            "avg" if s.count > 0 => Value::Float(sum / s.count as f64 / SCALE),
             "min" => s
                 .extrema
                 .first_key_value()

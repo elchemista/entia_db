@@ -35,6 +35,7 @@ pub use cache::{CacheCursor, CachePage};
 pub use persistence::GroupFlush;
 pub use persistence::PendingFlush;
 mod after_commit;
+pub mod members;
 mod metrics;
 mod migration;
 pub use metrics::Metrics;
@@ -150,8 +151,7 @@ impl Basis {
 #[derive(Debug)]
 pub struct PendingCommit {
     params: Params,
-    schedules: Vec<(crate::ast::ScheduleDecl, Params)>,
-    cancels: Vec<String>,
+    planned: Vec<crate::exec::Planned>,
     epoch: u64,
     reads: Vec<(Identity, Option<u64>)>,
     /// Membri dei gruppi letti (`FOR EACH`, riduzioni): un ingresso o
@@ -241,12 +241,16 @@ impl Tokens<'_> {
 pub enum WriteOp {
     /// L'oggetto deve avere questa versione (`None`: non deve esistere).
     Expect(Identity, Option<u64>),
+    /// Una lettura per indice, intervallo o tipo deve dare lo stesso risultato.
+    Members(Box<members::MemberCheck>),
     /// Inserisce con chiave pari alla revisione assegnata dal leader.
     Append(String, crate::value::Fields),
     /// Crea l'oggetto o ne sostituisce tutti i campi. Gruppi e relazioni restano.
     Put(Identity, crate::value::Fields),
     /// Aggiorna alcuni campi di un oggetto esistente.
     Patch(Identity, crate::value::Fields),
+    /// Come `Patch`, rimuovendo anche i campi elencati.
+    Revise(Identity, crate::value::Fields, Vec<String>),
     /// Cancella l'oggetto se esiste.
     Delete(Identity),
     /// Accoda un messaggio per un oggetto o un'istanza di attore, consegnato
@@ -268,8 +272,7 @@ pub enum WriteOp {
 struct Effects {
     reads: Vec<(Identity, Option<u64>)>,
     group_reads: Vec<(Group, Vec<Identity>)>,
-    schedules: Vec<(crate::ast::ScheduleDecl, Params)>,
-    cancels: Vec<String>,
+    planned: Vec<crate::exec::Planned>,
     writes: BTreeMap<Identity, Option<Record>>,
     jobs: Vec<catalog::Job>,
     deleted: BTreeSet<Identity>,
@@ -288,8 +291,7 @@ impl Effects {
             jobs,
             deleted,
             mail,
-            schedules,
-            cancels,
+            planned,
             events,
             output,
             fired,
@@ -302,8 +304,7 @@ impl Effects {
             jobs,
             deleted,
             mail,
-            schedules,
-            cancels,
+            planned,
             events,
             output,
             fired,
@@ -362,6 +363,8 @@ pub struct Database {
     /// calcolate alla prima `claim` che arriva durante l'fsync.
     inflight_owners: Option<std::collections::HashSet<Identity>>,
     metrics: Metrics,
+    /// Byte dell'ultimo frame WAL incompleto, scartati all'apertura.
+    wal_discarded: u64,
     /// Cresce a ogni modifica del catalogo (regole, indici, viste, schemi,
     /// politiche): una proposta calcolata con un catalogo diverso si riesegue.
     catalog_epoch: u64,
@@ -425,6 +428,7 @@ impl Database {
             overlay: BatchOverlay::default(),
             inflight_owners: None,
             metrics: Metrics::default(),
+            wal_discarded: loaded.wal_discarded,
             catalog_epoch: 0,
         };
         for (identity, record) in loaded.objects {
@@ -457,7 +461,7 @@ impl Database {
             if let (Slot::Rule(_), Definition::Rule(src)) = (&slot, &definition) {
                 db.load_rule(src)?;
             } else if matches!(slot, Slot::Action(_) | Slot::Handler(..) | Slot::Reaction(..)) {
-                db.install_program(db.compile_program(&slot, &definition)?);
+                db.install_program(db.compile_program(&slot, &definition, parser::parse_stored_action)?);
             } else {
                 db.install(slot, definition);
             }
@@ -658,8 +662,7 @@ impl Database {
         let Effects {
             reads,
             group_reads,
-            schedules,
-            cancels,
+            planned,
             writes,
             jobs,
             mut deleted,
@@ -710,6 +713,7 @@ impl Database {
                 reads: reads.clone(),
                 groups: group_reads.clone(),
             };
+            self.schedule_edits(planned, &mut edits)?;
             self.build_edits(&changes, &mut deleted, mail, &mut edits, grants)?;
             self.schedule_jobs(jobs, &mut edits)?;
             self.validate_persistence(&changes, &edits)?;
@@ -752,8 +756,7 @@ impl Database {
             && mail.is_empty()
             && edits.is_empty()
             && jobs.is_empty()
-            && schedules.is_empty()
-            && cancels.is_empty()
+            && planned.is_empty()
         {
             let output = self.resolve_output(output, &[], self.working_revision(), false)?;
             return Ok(Proposal::Done(Outcome {
@@ -765,8 +768,7 @@ impl Database {
         }
         Ok(Proposal::Commit(PendingCommit {
             params,
-            schedules,
-            cancels,
+            planned,
             epoch: self.working_epoch(),
             jobs,
             reads,
@@ -817,6 +819,7 @@ impl Database {
                     edits.insert(slot, Some(def));
                     self.persistence.wake = true;
                 }
+                WriteOp::Members(check) => self.check_members(check)?,
                 WriteOp::CancelSchedule(key) => {
                     edits.insert(Slot::Scheduled(key.clone()), None);
                 }
@@ -966,8 +969,7 @@ impl Database {
     ) -> Result<Outcome> {
         let PendingCommit {
             params,
-            schedules,
-            cancels,
+            planned,
             mut changes,
             jobs,
             mut deleted,
@@ -980,20 +982,8 @@ impl Database {
         self.authorize(grants)?;
         self.check_references(&params)?;
         // Pianificazioni nel catalogo, nello stesso commit delle modifiche.
-        for (decl, params) in schedules {
-            let (slot, def) = self.schedule_edit(decl, params)?;
-            edits.insert(slot, Some(def));
+        if self.schedule_edits(planned, &mut edits)? {
             self.persistence.wake = true;
-        }
-        for key in cancels {
-            let slot = Slot::Scheduled(key.clone());
-            let exists = self
-                .overlay()
-                .and_then(|o| o.catalog.get(&slot))
-                .map_or_else(|| self.schedules.contains_key(&key), Option::is_some);
-            if exists {
-                edits.insert(Slot::Scheduled(key), None);
-            }
         }
         self.schedule_jobs(jobs, &mut edits)?;
         if !changes.is_empty() {

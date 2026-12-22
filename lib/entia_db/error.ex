@@ -1,12 +1,12 @@
 defmodule EntiaDB.Error do
   @moduledoc """
-  Errore restituito da EntiaDB.
+  Error returned by EntiaDB.
 
-  `code` appartiene a un insieme chiuso di atomi (per esempio
-  `:syntax_error`, `:revision_conflict`, `:not_found`). `phase` indica dove
-  è nato l'errore: `:parse`, `:validate`, `:execute`, `:storage`,
-  `:subscribe` o `:reference`. `position` è `{riga, colonna}` per il testo,
-  `path` identifica il nodo di un AST strutturato.
+  `code` belongs to a closed set of atoms, for example `:syntax_error`,
+  `:revision_conflict` or `:not_found`. `phase` tells where the error arose:
+  `:parse`, `:validate`, `:execute`, `:storage`, `:subscribe` or `:reference`.
+  `position` is `{line, column}` for text, `path` identifies the node of a
+  structured AST.
   """
 
   defexception [:code, :phase, :message, :position, :path]

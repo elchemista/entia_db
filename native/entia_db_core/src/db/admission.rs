@@ -43,10 +43,14 @@ fn op_bytes(op: &WriteOp) -> u64 {
         + match op {
             WriteOp::Append(ty, f) => ty.len() as u64 + fields_bytes(f),
             WriteOp::Put(i, f) | WriteOp::Patch(i, f) => id(i) + fields_bytes(f),
+            WriteOp::Revise(i, f, removed) => {
+                id(i) + fields_bytes(f) + removed.iter().map(|n| n.len() as u64 + 24).sum::<u64>()
+            }
             WriteOp::Expect(i, _) | WriteOp::Delete(i) | WriteOp::Ack(i, _) => id(i),
             WriteOp::Emit(name, f) => name.len() as u64 + fields_bytes(f),
             WriteOp::Send(i, name, f, _) => id(i) + name.len() as u64 + fields_bytes(f),
             WriteOp::Schedule(s, p) => sched(s, p),
+            WriteOp::Members(check) => check.approx_bytes(),
             WriteOp::CancelSchedule(k) => k.len() as u64,
         }
 }
@@ -85,10 +89,12 @@ impl PendingCommit {
         for job in &self.jobs {
             bytes += 128 + (job.source.len() + job.name.len()) as u64 + params(&job.bindings);
         }
-        for (s, p) in &self.schedules {
-            bytes += sched(s, p);
+        for plan in &self.planned {
+            bytes += match plan {
+                crate::exec::Planned::Set(s, p) => sched(s, p),
+                crate::exec::Planned::Cancel(key) => 24 + key.len() as u64,
+            };
         }
-        bytes += self.cancels.iter().map(|s| 24 + s.len() as u64).sum::<u64>();
         bytes += self.deleted.iter().map(id).sum::<u64>();
         bytes
             + match &self.output {

@@ -1,17 +1,17 @@
 defmodule EntiaDB.Subscription do
   @moduledoc """
-  Sottoscrizione attiva. `id` compare in tutti i messaggi consegnati:
+  Active subscription. `id` appears in every message delivered:
 
     * `{:snapshot, id, revision, [{identity, payload}]}`
-    * `{:delta, id, revision, [change]}`, dove `change` è
+    * `{:delta, id, revision, [change]}`, where `change` is
       `{:enter, identity, payload}`, `{:change, identity, payload, removed}`,
-      `{:exit, identity}` oppure `{:event, name, fields}`
-    * `{:resync_required, id}`: il cursore ha perso continuità, serve
-      una nuova sottoscrizione senza `since`.
+      `{:exit, identity}` or `{:event, name, fields}`
+    * `{:resync_required, id}`: the cursor lost continuity and a new
+      subscription without `since` is needed.
 
-  Il `payload` dipende dalla modalità `delivery`: mappa dei campi richiesti
-  (`:materialized`), soli campi cambiati (`:delta`) oppure un
-  `EntiaDB.Ref` (`:reference`).
+  The `payload` depends on the `delivery` mode: a map of the requested fields
+  (`:materialized`), only the changed fields (`:delta`) or an `EntiaDB.Ref`
+  (`:reference`).
   """
 
   defstruct [:id, :resource, :cache, :table]

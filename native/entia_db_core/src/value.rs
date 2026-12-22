@@ -220,6 +220,9 @@ pub mod limits {
     pub const MAX_TEXT_BYTES: usize = 64 * 1024;
     pub const MAX_STATEMENTS: usize = 256;
     pub const MAX_DEPTH: usize = 32;
+    /// Operatori binari annidati in un'espressione. `a + b + c` annida a
+    /// sinistra: senza limite la ricorsione esaurisce lo stack della VM.
+    pub const MAX_OPERATORS: usize = 256;
     pub const MAX_FIELDS_PER_OBJECT: usize = 1024;
     pub const MAX_EVENTS: usize = 256;
     pub const MAX_TOUCHED_OBJECTS: usize = 4096;

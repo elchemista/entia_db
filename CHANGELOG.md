@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- **Bounded EAL recursion.** A long operator chain or nested `FOR EACH` could
+  exhaust the native stack and stop the Erlang VM. Expressions now accept 256
+  nested operators and `FOR EACH` counts toward the depth limit of 32. Long
+  `AND` and `OR` chains are balanced.
+- **WAL recovery.** A final frame whose pages reached the disk out of order no
+  longer prevents opening. It is discarded with a warning and counted in
+  `wal_discarded_bytes`. Damage before another frame is still an error.
+- **EAL fixes.** `MIN` and `MAX` skip `NULL`. `EMIT` in `FOR EACH` respects the
+  limit of 256 events. Float `SUM` and `AVG` aggregates keep small values when
+  a large one leaves and recover after exceeding the largest float. Errors at the end of the text point there.
+- **Schedules.** Scheduled actions and `AFTER COMMIT` jobs wait for an active
+  lease instead of failing after three attempts. `SCHEDULE` and `CANCEL
+  SCHEDULE` on one key follow statement order. `SIMULATE` checks schedules.
+- **Failure isolation.** A native panic during a commit returns
+  `:storage_uncertain` to every waiting caller instead of blocking them.
+- **Declarations.** A rejected `DEFINE AGGREGATE` or `DEFINE SPATIAL` no longer
+  leaves the groups declared before it applied without notifying subscribers.
+- **Transactions.** `EntiaDB.Transaction` groups record changes, claims and
+  mail in one optimistic commit. It is serializable: a record that
+  enters or leaves an earlier index read, range or scan is a conflict. One
+  fixed-size check per query replaces a check per record.
+- **Ranges.** `range/6` accepts `limit:` and `order: :desc`. Typed range
+  streams read the first page of keys and the rest only when needed. `{:patch, id, fields, remove: names}` removes
+  fields in a write.
+
 - **Write-ahead log.** `DB.open(path, wal: true)` syncs each durable batch
   to a checksummed log. OTP checkpoints it to redb. Reopening recovers
   outstanding batches even when switching back to direct redb writes.

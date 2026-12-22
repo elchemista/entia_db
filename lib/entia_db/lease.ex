@@ -1,13 +1,12 @@
 defmodule EntiaDB.Lease do
   @moduledoc """
-  Autorità temporanea su un oggetto o su un'istanza di attore
-  (`{:actor, nome, chiave}`). Passare la lease, o una lista di lease, come
-  primo argomento a `EntiaDB.execute/3` o `EntiaDB.write/3` per effettuare
-  scritture protette. Scade anche se il proprietario rimane in vita. La
-  riapertura invalida tutte le lease.
+  Temporary authority over an object or an actor instance
+  (`{:actor, name, key}`). Pass the lease, or a list of leases, as the first
+  argument of `EntiaDB.execute/3` or `EntiaDB.write/3` for guarded writes. It
+  expires even if the owner is alive. Reopening invalidates every lease.
 
-  `epoch` cresce a ogni nuova lease del database, anche tra le riaperture:
-  un effetto esterno può usarla per scartare un proprietario superato.
+  `epoch` grows with every new lease of the database, across reopens too. An
+  external effect can use it to reject a superseded owner.
   """
   @enforce_keys [:db, :object, :token]
   @derive {Inspect, except: [:token]}
@@ -28,9 +27,9 @@ end
 
 defmodule EntiaDB.Message do
   @moduledoc """
-  Comando persistente. Il destinatario riceve {:entia_db, message}.
-  EntiaDB.ack(message, update: %{status: "moving"}) conferma la consegna
-  e la modifica dei campi nello stesso commit.
+  Persistent command. The recipient receives `{:entia_db, message}`.
+  `EntiaDB.ack(message, update: %{status: "moving"})` acknowledges the delivery
+  and changes the fields in the same commit.
   """
   @enforce_keys [:lease, :id, :name, :payload]
   defstruct [:lease, :id, :name, :payload]

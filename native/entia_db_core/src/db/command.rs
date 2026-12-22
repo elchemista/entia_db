@@ -156,6 +156,41 @@ fn fields(t: &Term) -> Result<Fields> {
     Ok(m)
 }
 
+/// `:all`, `{:in, campi, [valori]}` oppure
+/// `{:range, campi, min, max, include_min, include_max, decrescente}`.
+fn member_query(t: &Term) -> Result<super::members::Query> {
+    use super::members::Query;
+    if t.is_atom("all") {
+        return Ok(Query::All);
+    }
+    match t {
+        Term::Tuple(parts) => match parts.as_slice() {
+            [tag, fields, Term::List(values)] if tag.is_atom("in") => {
+                let fields = index_fields(fields)?;
+                let values = values
+                    .iter()
+                    .map(|v| index_values(v, fields.len()))
+                    .collect::<Result<_>>()?;
+                Ok(Query::In(fields, values))
+            }
+            [tag, fields, lower, upper, Term::Bool(min), Term::Bool(max), Term::Bool(descending)]
+                if tag.is_atom("range") =>
+            {
+                let fields = index_fields(fields)?;
+                Ok(Query::Range {
+                    lower: index_values(lower, fields.len())?,
+                    upper: index_values(upper, fields.len())?,
+                    inclusive: (*min, *max),
+                    descending: *descending,
+                    fields,
+                })
+            }
+            _ => Err(invalid("invalid member query")),
+        },
+        _ => Err(invalid("invalid member query")),
+    }
+}
+
 fn write_op(db: &Database, t: &Term) -> Result<super::WriteOp> {
     use super::WriteOp;
     let Term::Tuple(items) = t else {
@@ -172,8 +207,38 @@ fn write_op(db: &Database, t: &Term) -> Result<super::WriteOp> {
             let v = u64::try_from(integer(version)?).map_err(|_| invalid("negative version"))?;
             Ok(WriteOp::Expect(state(id)?, Some(v)))
         }
+        (Some("members"), [ty, query, count, last, limit, since]) => {
+            let size = |t: &Term| usize::try_from(integer(t)?).map_err(|_| invalid("negative count"));
+            let prefix = match limit {
+                Term::Nil => None,
+                limit => Some((
+                    size(limit)?,
+                    match last {
+                        Term::Nil => None,
+                        key => Some(crate::Key::from_value(&scalar(key)?)?),
+                    },
+                )),
+            };
+            Ok(WriteOp::Members(Box::new(super::members::MemberCheck {
+                ty: name(ty)?,
+                query: member_query(query)?,
+                count: size(count)?,
+                prefix,
+                since: u64::try_from(integer(since)?).map_err(|_| invalid("negative revision"))?,
+            })))
+        }
         (Some("put"), [id, map]) => Ok(WriteOp::Put(state(id)?, fields(map)?)),
         (Some("patch"), [id, map]) => Ok(WriteOp::Patch(state(id)?, fields(map)?)),
+        (Some("patch"), [id, map, Term::List(removed)]) => {
+            if removed.len() > crate::value::limits::MAX_FIELDS_PER_OBJECT {
+                return Err(fail("limit_exceeded", "too many fields"));
+            }
+            let (map, removed) = (fields(map)?, removed.iter().map(name).collect::<Result<Vec<_>>>()?);
+            if removed.iter().any(|n| map.contains_key(n)) {
+                return Err(invalid("a patch cannot set and remove the same field"));
+            }
+            Ok(WriteOp::Revise(state(id)?, map, removed))
+        }
         (Some("delete"), [id]) => Ok(WriteOp::Delete(state(id)?)),
         (Some("emit"), [n, map]) => Ok(WriteOp::Emit(name(n)?, fields(map)?)),
         (Some("send"), [id, n, map, delay]) => Ok(WriteOp::Send(
@@ -339,6 +404,11 @@ impl Database {
                     .ok_or_else(|| fail("not_found", "index does not exist"))?;
                 Ok(Reply::Records(ids.into_iter().map(|id| self.record_row(id)).collect()))
             }
+            (Some("check"), [Term::List(ops)]) => {
+                let ops = ops.iter().map(|op| write_op(self, op)).collect::<Result<Vec<_>>>()?;
+                self.check_reads(&ops)?;
+                Ok(Reply::Done)
+            }
             (Some("scan"), [ty] | [ty, _]) => {
                 let limit = match args.get(1) {
                     None => usize::MAX,
@@ -441,7 +511,14 @@ impl Database {
                     .ok_or_else(|| fail("not_found", "index does not exist"))?;
                 Ok(Reply::Identities(ids))
             }
-            (Some("range"), [ty, field, lo, hi, Term::Bool(left), Term::Bool(right)]) => {
+            (
+                Some("range"),
+                [ty, field, lo, hi, Term::Bool(left), Term::Bool(right), limit, Term::Bool(descending)],
+            ) => {
+                let limit = match limit {
+                    Term::Nil => usize::MAX,
+                    n => usize::try_from(integer(n)?).map_err(|_| invalid("negative limit"))?,
+                };
                 let fields = index_fields(field)?;
                 let ids = self.views.range(
                     &name(ty)?,
@@ -449,6 +526,8 @@ impl Database {
                     index_values(lo, fields.len())?,
                     index_values(hi, fields.len())?,
                     (*left, *right),
+                    limit,
+                    *descending,
                 )?;
                 Ok(Reply::Identities(ids))
             }
@@ -909,7 +988,7 @@ impl Database {
         }
         for (slot, definition) in &edits {
             if let Some(def @ (Definition::Action(_) | Definition::Reaction { .. })) = definition {
-                prepared = Some(self.compile_program(slot, def)?);
+                prepared = Some(self.compile_program(slot, def, crate::parser::parse_action)?);
             }
         }
         // Valida anche eventuali cambiamenti di proprietario o di oggetti figli.

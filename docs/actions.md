@@ -288,7 +288,9 @@ blocks and rule bodies and commit with the action. The registered action runs
 at the deadline with `$self` set to the object (see the README). `DEFINE SPATIAL GROUP <name> FOR <types> USING <x>,
 <y> CELL <size>` keeps objects in the group of their cell, `<name>("cx:cy")`.
 
-**P0 limits.** 64 KB of text, 256 statements, depth 32, names up to
+**P0 limits.** 64 KB of text, 256 statements, depth 32 (including nested
+`FOR EACH`), 256 nested binary operators per expression (long
+`AND` and `OR` chains are balanced and do not count), names up to
 255 bytes, strings up to 1 MB, 1,024 fields per object, 4,096 modified
 objects, and 256 events per action.
 
