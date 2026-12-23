@@ -42,9 +42,9 @@ defmodule EntiaDB.MonitoringTest do
     assert {:ok, %{"person" => person, "tree" => tree}} = EntiaDB.memory(db)
     assert %{objects: 100, fields: fields, memberships: memberships} = person
     assert fields in 100_000..150_000
-    # One group per person: the nodes of its set weigh more than those of a list.
+    # One group per person: many small sets weigh more than one list.
     assert tree.objects == 100 and tree.fields < 30_000
-    assert memberships > tree.memberships * 5
+    assert memberships > tree.memberships * 3
     :ok = EntiaDB.close(db)
   end
 

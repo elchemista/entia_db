@@ -79,7 +79,7 @@ impl Database {
             visit(id);
         } else if let Some(set) = self.candidate_set(&sub.spec) {
             let start = cursor.after.as_ref().map_or(Unbounded, Excluded);
-            let mut candidates = set.range((start, Included(last)));
+            let mut candidates = set.range(start, Included(last));
             let mut scanned = None;
             for id in candidates.by_ref().take(limit) {
                 visit(id);

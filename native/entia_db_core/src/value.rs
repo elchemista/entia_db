@@ -192,7 +192,7 @@ impl fmt::Display for Group {
     }
 }
 
-pub use crate::compact::{Fields, Groups, Name};
+pub use crate::compact::{Fields, Groups, Members, Name};
 
 /// Stato di un oggetto con le sue appartenenze e la versione.
 ///

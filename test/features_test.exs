@@ -305,6 +305,14 @@ defmodule EntiaDB.FeaturesTest do
       assert :erlang.binary_to_term(etf) == %{"body" => body, "n" => 1}
     end
 
+    test "etf/1 comprime i termini grandi e lascia leggibili i piccoli" do
+      large = Enum.map(1..500, &%{"id" => &1, "kind" => "planet"})
+      {:bytes, packed} = EntiaDB.etf(large)
+      assert byte_size(packed) < div(byte_size(:erlang.term_to_binary(large)), 4)
+      assert :erlang.binary_to_term(packed, [:safe]) == large
+      assert EntiaDB.etf(%{a: 1}) == EntiaDB.bytes(:erlang.term_to_binary(%{a: 1}))
+    end
+
     test "la cache ETS è compressa e segue i delta", %{db: db} do
       seed(db)
       {:ok, sub} = EntiaDB.subscribe(db, {:sector, 12}, fields: [:health], cache: :ets)

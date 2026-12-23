@@ -13,9 +13,9 @@
 //! non cambia.
 
 use std::borrow::Borrow;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
-use std::ops::Deref;
+use std::ops::{Bound, Deref};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -23,7 +23,7 @@ use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::value::{Group, Key, Value};
+use crate::value::{Group, Identity, Key, Value};
 
 // ---- Name -----------------------------------------------------------------
 
@@ -196,7 +196,7 @@ impl<'de> Deserialize<'de> for Name {
 // ---- Testo condiviso ------------------------------------------------------
 
 /// Lunghezza massima delle stringhe condivise attraverso l'interner.
-pub const SHARED_TEXT_MAX: usize = 32;
+pub const SHARED_TEXT_MAX: usize = 40;
 
 /// Testo di un valore o di una chiave di gruppo. Le stringhe brevi, tipiche di
 /// stati e categorie (`"idle"`, `"A"`), sono condivise fra tutti gli oggetti;
@@ -530,5 +530,184 @@ impl<'de> Deserialize<'de> for Groups {
             }
         }
         deserializer.deserialize_seq(GroupsVisitor)
+    }
+}
+
+// ---- Members --------------------------------------------------------------
+
+/// Oltre questa soglia spostare gli elementi di un vettore costa più che
+/// cercarli in un albero.
+const FEW: usize = 64;
+
+/// Membri di un gruppo o di una chiave di indice, in ordine e senza duplicati.
+///
+/// Quasi tutti gli insiemi hanno pochi elementi, spesso uno solo: un nodo di
+/// `BTreeSet` ne riserverebbe comunque undici. Fino a [`FEW`] elementi si usa
+/// un vettore con capacità esatta, poi un albero.
+#[derive(Clone)]
+pub enum Members {
+    Few(Vec<Identity>),
+    Many(BTreeSet<Identity>),
+}
+
+impl Default for Members {
+    fn default() -> Members {
+        Members::Few(Vec::new())
+    }
+}
+
+impl Members {
+    pub fn insert(&mut self, id: Identity) -> bool {
+        match self {
+            Members::Many(set) => set.insert(id),
+            Members::Few(ids) => {
+                let Err(at) = ids.binary_search(&id) else {
+                    return false;
+                };
+                if ids.len() < FEW {
+                    ids.reserve_exact(1);
+                    ids.insert(at, id);
+                } else {
+                    let mut set: BTreeSet<Identity> = std::mem::take(ids).into_iter().collect();
+                    set.insert(id);
+                    *self = Members::Many(set);
+                }
+                true
+            }
+        }
+    }
+
+    pub fn remove(&mut self, id: &Identity) -> bool {
+        match self {
+            Members::Few(ids) => match ids.binary_search(id) {
+                Ok(at) => {
+                    ids.remove(at);
+                    ids.shrink_to_fit();
+                    true
+                }
+                Err(_) => false,
+            },
+            Members::Many(set) => {
+                let found = set.remove(id);
+                // Metà soglia: chi oscilla intorno al limite non cambia forma ogni volta.
+                if set.len() < FEW / 2 {
+                    let mut ids: Vec<Identity> = std::mem::take(set).into_iter().collect();
+                    ids.shrink_to_fit();
+                    *self = Members::Few(ids);
+                }
+                found
+            }
+        }
+    }
+
+    pub fn contains(&self, id: &Identity) -> bool {
+        match self {
+            Members::Few(ids) => ids.binary_search(id).is_ok(),
+            Members::Many(set) => set.contains(id),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Members::Few(ids) => ids.len(),
+            Members::Many(set) => set.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn first(&self) -> Option<&Identity> {
+        self.iter().next()
+    }
+
+    pub fn last(&self) -> Option<&Identity> {
+        self.iter().next_back()
+    }
+
+    /// Membri nell'intervallo, in ordine. Un intervallo invertito è vuoto.
+    pub fn range(&self, from: Bound<&Identity>, to: Bound<&Identity>) -> MembersIter<'_> {
+        match self {
+            Members::Few(ids) => {
+                let below = |bound: Bound<&Identity>, open: usize, last: bool| match bound {
+                    Bound::Unbounded => open,
+                    Bound::Included(at) => ids.partition_point(|id| if last { id <= at } else { id < at }),
+                    Bound::Excluded(at) => ids.partition_point(|id| if last { id < at } else { id <= at }),
+                };
+                let (start, end) = (below(from, 0, false), below(to, ids.len(), true));
+                MembersIter::Few(ids[start.min(end)..end].iter())
+            }
+            Members::Many(set) => match (from, to) {
+                (Bound::Included(a) | Bound::Excluded(a), Bound::Included(b) | Bound::Excluded(b)) if a >= b => {
+                    let both = matches!((from, to), (Bound::Included(_), Bound::Included(_)));
+                    MembersIter::Few(
+                        if a == b && both {
+                            set.get(a).map_or(&[][..], std::slice::from_ref)
+                        } else {
+                            &[]
+                        }
+                        .iter(),
+                    )
+                }
+                _ => MembersIter::Range(set.range::<Identity, _>((from, to))),
+            },
+        }
+    }
+
+    pub fn iter(&self) -> MembersIter<'_> {
+        match self {
+            Members::Few(ids) => MembersIter::Few(ids.iter()),
+            Members::Many(set) => MembersIter::Many(set.iter()),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum MembersIter<'a> {
+    Few(std::slice::Iter<'a, Identity>),
+    Many(std::collections::btree_set::Iter<'a, Identity>),
+    Range(std::collections::btree_set::Range<'a, Identity>),
+}
+
+impl<'a> Iterator for MembersIter<'a> {
+    type Item = &'a Identity;
+    fn next(&mut self) -> Option<&'a Identity> {
+        match self {
+            MembersIter::Few(ids) => ids.next(),
+            MembersIter::Many(ids) => ids.next(),
+            MembersIter::Range(ids) => ids.next(),
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            MembersIter::Few(ids) => ids.size_hint(),
+            MembersIter::Many(ids) => ids.size_hint(),
+            MembersIter::Range(ids) => ids.size_hint(),
+        }
+    }
+}
+
+impl DoubleEndedIterator for MembersIter<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            MembersIter::Few(ids) => ids.next_back(),
+            MembersIter::Many(ids) => ids.next_back(),
+            MembersIter::Range(ids) => ids.next_back(),
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a Members {
+    type Item = &'a Identity;
+    type IntoIter = MembersIter<'a>;
+    fn into_iter(self) -> MembersIter<'a> {
+        self.iter()
+    }
+}
+
+impl fmt::Debug for Members {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
     }
 }

@@ -138,3 +138,45 @@ fn compressed_etf_inflates_to_the_plain_term() {
     let small: Fields = [("n", Value::Int(1))].into();
     assert_eq!(&entia_db_core::binary::encode(&small, None)[..2], &[131, 116]);
 }
+
+#[test]
+fn members_behave_like_a_btreeset() {
+    use entia_db_core::compact::Members;
+    use entia_db_core::Identity;
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    let id = |n: u64| Identity::new("t", Key::Int(n as i64));
+    let mut seed = 11;
+    let mut members = Members::default();
+    let mut model = BTreeSet::new();
+    // Prima cresce oltre la soglia dell'albero, poi torna quasi vuoto.
+    for step in 0..6_000u64 {
+        let key = id(lcg(&mut seed) % 200);
+        let grow = lcg(&mut seed) % 10 < if step < 3_000 { 7 } else { 2 };
+        if grow {
+            assert_eq!(members.insert(key.clone()), model.insert(key.clone()));
+        } else {
+            assert_eq!(members.remove(&key), model.remove(&key));
+        }
+        assert_eq!(members.contains(&key), model.contains(&key));
+        assert_eq!((members.len(), members.is_empty()), (model.len(), model.is_empty()));
+        assert_eq!((members.first(), members.last()), (model.first(), model.last()));
+        assert!(members.iter().eq(model.iter()) && members.iter().rev().eq(model.iter().rev()));
+        let (a, b) = (id(lcg(&mut seed) % 200), id(lcg(&mut seed) % 200));
+        for from in [Included(&a), Excluded(&a), Unbounded] {
+            for to in [Included(&b), Excluded(&b), Unbounded] {
+                let above = |x: &&Identity| match from {
+                    Included(a) => *x >= a,
+                    Excluded(a) => *x > a,
+                    Unbounded => true,
+                };
+                let under = |x: &&Identity| match to {
+                    Included(b) => *x <= b,
+                    Excluded(b) => *x < b,
+                    Unbounded => true,
+                };
+                let expected = model.iter().filter(above).filter(under);
+                assert!(members.range(from, to).eq(expected), "{from:?} {to:?}");
+            }
+        }
+    }
+}

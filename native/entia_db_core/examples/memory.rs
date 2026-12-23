@@ -2,7 +2,10 @@
 //!
 //!     cargo run --release -p entia_db_core --example memory
 //!
-//! Scenari: molti oggetti piccoli con gruppi, e un oggetto con un campo
+//!     cargo run --release -p entia_db_core --example memory -- copia.redb
+//!
+//! Con il percorso di un database (una copia: aprirlo lo può compattare) ne
+//! misura il contenuto per tipo. Senza, due scenari: molti oggetti piccoli con gruppi, e un oggetto con un campo
 //! grande aggiornato finché lo storico in RAM è pieno.
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -40,7 +43,27 @@ fn mib(bytes: usize) -> String {
     format!("{:.2} MiB", bytes as f64 / (1024.0 * 1024.0))
 }
 
+/// Memoria di un database esistente, dal tipo più pesante.
+fn inspect(path: &str) {
+    let before = live();
+    let started = std::time::Instant::now();
+    let db = Database::open(std::path::Path::new(path), Options::default()).unwrap();
+    println!("{} vivi, aperto in {:?}", mib(live() - before), started.elapsed());
+    let mut types: Vec<_> = db.memory().into_iter().collect();
+    types.sort_by_key(|(_, m)| std::cmp::Reverse(m.fields + m.memberships));
+    for (ty, m) in types.iter().take(16) {
+        let (fields, memberships) = (mib(m.fields as usize), mib(m.memberships as usize));
+        println!(
+            "{ty:32} {:8} oggetti  campi {fields:>12}  appartenenze {memberships:>12}",
+            m.objects
+        );
+    }
+}
+
 fn main() {
+    if let Some(path) = std::env::args().nth(1).filter(|a| a.parse::<usize>().is_err()) {
+        return inspect(&path);
+    }
     let objects: usize = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(100_000);
     let dir = std::env::temp_dir().join(format!("entia_memory_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

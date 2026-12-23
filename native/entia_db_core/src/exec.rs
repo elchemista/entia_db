@@ -11,7 +11,7 @@ use crate::ast::*;
 use crate::error::{Error, Phase, Result};
 use crate::snapshot::{project, ObjectSnapshot};
 use crate::subscription::Event;
-use crate::value::{check_value, limits, Fields, Group, Identity, Key, Record, Value};
+use crate::value::{check_value, limits, Fields, Group, Identity, Key, Members, Record, Value};
 
 /// Parametro legato a un'esecuzione.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -87,7 +87,7 @@ impl ReadState for HashMap<Identity, Record> {
 pub struct Committed<'a> {
     pub objects: &'a HashMap<Identity, Record>,
     pub(crate) overlay: Option<&'a crate::db::overlay::BatchOverlay>,
-    pub groups: &'a HashMap<Group, BTreeSet<Identity>>,
+    pub groups: &'a HashMap<Group, Members>,
     pub(crate) views: &'a dyn Classify,
 }
 
@@ -111,7 +111,7 @@ impl ReadState for Committed<'_> {
         if let Some(delta) = self.overlay.and_then(|o| o.groups.get(group)) {
             // Fusione ordinata: materializza solo il risultato della query.
             let base = self.groups.get(group);
-            let mut ids = Vec::with_capacity(base.map_or(0, BTreeSet::len) + delta.len());
+            let mut ids = Vec::with_capacity(base.map_or(0, Members::len) + delta.len());
             let mut edits = delta.iter().peekable();
             for id in base.into_iter().flatten() {
                 while edits.peek().is_some_and(|(key, _)| *key <= id) {

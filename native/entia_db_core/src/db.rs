@@ -22,7 +22,7 @@ use crate::snapshot::{project, ObjectSnapshot};
 use crate::store::{RedbStorage, Storage};
 use crate::subscription::*;
 use crate::term::Term;
-use crate::value::{check_name_len, check_value, Group, Identity, Record, Value};
+use crate::value::{check_name_len, check_value, Group, Identity, Members, Record, Value};
 
 mod actors;
 mod hierarchy;
@@ -338,7 +338,7 @@ pub struct Database {
     options: Options,
     storage: Box<dyn Storage>,
     objects: HashMap<Identity, Record>,
-    groups: HashMap<Group, BTreeSet<Identity>>,
+    groups: HashMap<Group, Members>,
     revision: u64,
     // Successione contigua di commit terminante a `revision`, ricaricabile dal catalogo.
     history: VecDeque<LogEntry>,
@@ -1684,19 +1684,23 @@ impl Database {
 
     /// Le identità sono già ordinate per (tipo, chiave) nella cella o nel
     /// mondo. Una lettura tipizzata visita solo il tratto di quel tipo.
-    fn collect_ids(ids: Option<&BTreeSet<Identity>>, ty: Option<&str>) -> Vec<Identity> {
+    fn collect_ids(ids: Option<&Members>, ty: Option<&str>) -> Vec<Identity> {
         let Some(ids) = ids else { return Vec::new() };
         match ty {
             Some(ty) => {
+                use std::ops::Bound::{Included, Unbounded};
                 let first = Identity::new(crate::compact::Name::temporary(ty), crate::Key::Int(i64::MIN));
-                ids.range(first..).take_while(|id| id.ty == ty).cloned().collect()
+                ids.range(Included(&first), Unbounded)
+                    .take_while(|id| id.ty == ty)
+                    .cloned()
+                    .collect()
             }
             None => ids.iter().cloned().collect(),
         }
     }
 
     // Insieme ordinato, condiviso con il cursore ETS senza copiare tutte le chiavi.
-    fn candidate_set(&self, spec: &WatchSpec) -> Option<&BTreeSet<Identity>> {
+    fn candidate_set(&self, spec: &WatchSpec) -> Option<&Members> {
         let typed = match spec.selector.base() {
             Selector::Type(ty) | Selector::Region { ty, .. } | Selector::Group { ty: Some(ty), .. } => Some(ty),
             _ => None,

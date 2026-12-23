@@ -6,6 +6,10 @@
   in memory, so the previous 1 GiB default kept a second copy of the file: 73 MiB
   less for a 104 MiB database. `DB.memory/1` estimates where the rest goes, by
   object type.
+- **Lighter sets.** Groups, indexes and type lists with up to 64 members are
+  exact vectors instead of trees, which reserved room for eleven. Equal strings
+  up to 40 bytes, so also UUIDs, exist once. A 233 MiB game database takes
+  305 MiB instead of 398. `DB.etf/1` compresses terms over 4 KiB.
 - **Typed records.** Loading a record is about twice as fast. Schemas that
   define `__entia_maps__/0` as `:etf` store their maps in binary form instead
   of JSON, with the same values on read. Old rows still load.
