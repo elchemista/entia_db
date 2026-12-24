@@ -3,6 +3,7 @@
 //! Le istruzioni vedono le scritture precedenti del blocco. Le modifiche
 //! restano nella transazione fino al commit: un errore le scarta tutte.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -57,6 +58,9 @@ pub type Params = BTreeMap<String, Param>;
 /// Stato confermato visibile all'esecutore.
 pub trait ReadState {
     fn object(&self, identity: &Identity) -> Option<&Record>;
+    fn defaults(&self, _ty: &str) -> Option<&Fields> {
+        None
+    }
     /// Membri confermati di un gruppo, per `FOR EACH` e le riduzioni.
     fn members(&self, _group: &Group) -> Vec<Identity> {
         Vec::new()
@@ -86,6 +90,7 @@ impl ReadState for HashMap<Identity, Record> {
 /// Stato confermato con l'indice dei gruppi.
 pub struct Committed<'a> {
     pub objects: &'a HashMap<Identity, Record>,
+    pub(crate) defaults: &'a HashMap<String, Fields>,
     pub(crate) overlay: Option<&'a crate::db::overlay::BatchOverlay>,
     pub groups: &'a HashMap<Group, Members>,
     pub(crate) views: &'a dyn Classify,
@@ -100,6 +105,10 @@ pub(crate) trait Classify {
 }
 
 impl ReadState for Committed<'_> {
+    fn defaults(&self, ty: &str) -> Option<&Fields> {
+        self.defaults.get(ty)
+    }
+
     fn object(&self, identity: &Identity) -> Option<&Record> {
         match self.overlay.and_then(|o| o.objects.get(identity)) {
             Some(row) => row.as_ref(),
@@ -286,8 +295,9 @@ impl<'a, S: ReadState> Tx<'a, S> {
     }
 
     /// Stato corrente di un oggetto nella transazione.
-    pub fn current(&self, identity: &Identity) -> Option<&Record> {
+    pub fn current(&self, identity: &Identity) -> Option<Cow<'_, Record>> {
         self.read(identity)
+            .map(|row| row.with_defaults(self.base.defaults(&identity.ty)))
     }
 
     pub fn run(&mut self, action: &Action) -> Result<()> {
@@ -386,8 +396,8 @@ impl<'a, S: ReadState> Tx<'a, S> {
         }
     }
 
-    fn read_existing(&self, identity: &Identity) -> Result<&Record> {
-        self.read(identity)
+    fn read_existing(&self, identity: &Identity) -> Result<Cow<'_, Record>> {
+        self.current(identity)
             .ok_or_else(|| exec_err("not_found", format!("object {identity} does not exist")))
     }
 
@@ -437,7 +447,7 @@ impl<'a, S: ReadState> Tx<'a, S> {
     }
 
     fn write(&mut self, identity: &Identity) -> Result<&mut Record> {
-        let current = self.read_existing(identity)?.clone();
+        let current = self.read_existing(identity)?.into_owned();
         self.touch_limit(identity)?;
         let slot = self.writes.entry(identity.clone()).or_insert(None);
         if slot.is_none() {
@@ -482,23 +492,26 @@ impl<'a, S: ReadState> Tx<'a, S> {
         Ok(true)
     }
 
-    fn put(&mut self, identity: &Identity, fields: &Fields) -> Result<()> {
-        check_field_count(fields)?;
-        match self.read(identity) {
-            Some(_) => {
-                let record = self.write(identity)?;
-                record.fields = Arc::new(fields.clone());
-            }
-            None => {
-                self.touch_limit(identity)?;
-                let record = Record {
-                    fields: Arc::new(fields.clone()),
-                    groups: Default::default(),
-                    version: 0,
-                };
-                self.writes.insert(identity.clone(), Some(record));
+    fn put(&mut self, identity: &Identity, mut fields: Fields) -> Result<()> {
+        let prior = self.read(identity);
+        // Un writer precedente alla migrazione ignora i campi aggiunti.
+        // Mantieni solo quelli lazy, non i normali campi omessi da PUT.
+        if let Some(defaults) = self.base.defaults(&identity.ty) {
+            for (name, default) in defaults {
+                if !fields.contains_key(name) {
+                    let value = prior.and_then(|r| r.fields.get(name)).unwrap_or(default);
+                    fields.insert(name, value.clone());
+                }
             }
         }
+        check_field_count(&fields)?;
+        let record = Record {
+            fields: Arc::new(fields),
+            groups: prior.map(|r| r.groups.clone()).unwrap_or_default(),
+            version: prior.map_or(0, |r| r.version),
+        };
+        self.touch_limit(identity)?;
+        self.writes.insert(identity.clone(), Some(record));
         Ok(())
     }
 
@@ -523,8 +536,8 @@ impl<'a, S: ReadState> Tx<'a, S> {
                 }
                 Ok(())
             }
-            WriteOp::Append(ty, fields) => self.put(&Self::append_id(ty, revision)?, fields),
-            WriteOp::Put(identity, fields) => self.put(identity, fields),
+            WriteOp::Append(ty, fields) => self.put(&Self::append_id(ty, revision)?, fields.clone()),
+            WriteOp::Put(identity, fields) => self.put(identity, fields.clone()),
             WriteOp::Patch(identity, fields) => {
                 let record = self.write(identity)?;
                 let map = Arc::make_mut(&mut record.fields);
@@ -625,14 +638,7 @@ impl<'a, S: ReadState> Tx<'a, S> {
                 for (name, e) in fields {
                     map.insert(name.clone(), self.eval(e)?);
                 }
-                self.touch_limit(&identity)?;
-                let record = Record {
-                    fields: Arc::new(map),
-                    groups: Default::default(),
-                    version: 0,
-                };
-                self.writes.insert(identity, Some(record));
-                Ok(())
+                self.put(&identity, map)
             }
             StmtKind::Get { target, fields, as_ref } => {
                 let identity = self.target(target)?;
@@ -1081,7 +1087,7 @@ impl<'a, S: ReadState> Tx<'a, S> {
         let group = self.group(group)?;
         let mut values = Vec::new();
         for id in self.members(&group, ty)? {
-            let Some(r) = self.read(&id) else { continue };
+            let Some(r) = self.current(&id) else { continue };
             match field {
                 None => values.push(Value::Int(1)),
                 Some(f) => {

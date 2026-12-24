@@ -1,3 +1,3 @@
 [
-  inputs: ["{mix,.formatter,.credo}.exs", "{config,lib,test,bench}/**/*.{ex,exs}"]
+  inputs: ["{mix,.formatter,.credo}.exs", "{config,lib,test,bench,scripts}/**/*.{ex,exs}"]
 ]

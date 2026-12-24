@@ -319,7 +319,13 @@ pub(super) fn encode_reply<'a>(env: Env<'a>, reply: core::db::Reply) -> Term<'a>
         Reply::Result(result) => encode_output(env, &result),
         Reply::Actions(names) => names.encode(env),
         Reply::Services(services) => services.encode(env),
-        Reply::Schema(version, schema) => (version, schema.into_iter().collect::<HashMap<_, _>>()).encode(env),
+        Reply::Migrations(rows) => rows.encode(env),
+        Reply::Schema(version, schema, defaults) => (
+            version,
+            schema.into_iter().collect::<HashMap<_, _>>(),
+            encode_pairs(env, defaults.iter()),
+        )
+            .encode(env),
         Reply::Jobs(jobs) => jobs
             .into_iter()
             .map(|j| (j.id, j.origin, j.name, j.attempts, j.error, j.failed))

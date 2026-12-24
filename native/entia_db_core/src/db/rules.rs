@@ -480,11 +480,11 @@ impl Database {
         for id in ids {
             let prev = match run.seen.get(&id) {
                 Some(p) => p.clone(),
-                None => self.working_object(&id).cloned(),
+                None => self.working_row(&id).map(|r| r.into_owned()),
             };
             // I gruppi dinamici si calcolano al commit: qui si anticipano per
             // poter reagire a `ENTER damaged`.
-            let mut cur = tx.current(&id).cloned();
+            let mut cur = tx.current(&id).map(|r| r.into_owned());
             if let Some(r) = cur.as_mut() {
                 self.views.classify(&id, prev.as_ref(), r);
             }

@@ -212,7 +212,7 @@ impl Hierarchy {
                     if pending.contains_key(member) || !self.affects(member.ty.as_str()) {
                         continue;
                     }
-                    let before = db.working_object(member).expect("group member");
+                    let before = db.working_row(member).expect("group member").into_owned();
                     let mut after = before.clone();
                     after.version = revision;
                     let index = changes.len();

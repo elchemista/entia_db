@@ -311,6 +311,34 @@ impl Views {
         Some(Group::new(name, key))
     }
 
+    // Una modifica del solo catalogo non può ricostruire una vista esistente.
+    pub(super) fn check_lazy_field(&self, ty: &str, field: &str) -> Result<()> {
+        self.check_timer_key(ty, field)?;
+        if self
+            .indexes
+            .get(ty)
+            .is_some_and(|indexes| indexes.keys().any(|keys| keys.iter().any(|key| key == field)))
+            || self.rules.get(ty).is_some_and(|rules| rules.contains_key(field))
+            || self.worlds.uses_coordinate(ty, field)
+            || self
+                .spatial
+                .values()
+                .any(|(types, x, y, _)| (x == field || y == field) && types.iter().any(|t| t == ty))
+            || self
+                .totals
+                .values()
+                .chain(self.family_totals.values())
+                .flatten()
+                .any(|a| a.field.as_deref() == Some(field) || a.by.as_deref() == Some(field))
+        {
+            return Err(fail(
+                "invalid_param",
+                format!("{ty}.{field} already used by an index or view"),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn check_timer_key(&self, ty: &str, field: &str) -> Result<()> {
         if self.worlds.uses_key(ty, field)
             || self
@@ -671,6 +699,16 @@ impl Database {
         Ok(())
     }
 
+    pub(super) fn next_catalog(&self) -> Views {
+        Views {
+            keyed: self.views.keyed.clone(),
+            within: self.views.within.clone(),
+            actors: self.views.actors.clone(),
+            worlds: self.views.worlds.clone(),
+            ..Default::default()
+        }
+    }
+
     /// Compila il nuovo albero a parte. Appartenenze dirette, ereditate e
     /// vincoli di proprietà devono entrare nella stessa revisione.
     pub(super) fn stage_groups(
@@ -680,13 +718,7 @@ impl Database {
         actors: &[crate::ast::ActorDecl],
     ) -> Result<(Vec<Change>, Edits, hierarchy::Hierarchy)> {
         self.validate_keyed(&groups)?;
-        let mut next = Views {
-            keyed: self.views.keyed.clone(),
-            within: self.views.within.clone(),
-            actors: self.views.actors.clone(),
-            worlds: self.views.worlds.clone(),
-            ..Default::default()
-        };
+        let mut next = self.next_catalog();
         let mut edits = Edits::new();
         let affected = next.worlds.stage(self, worlds, &mut edits)?;
         for d in groups {
@@ -743,7 +775,8 @@ impl Database {
                 continue;
             }
             for id in ids {
-                let current = &self.objects[id];
+                let current = self.row(id).unwrap();
+                let current = current.as_ref();
                 if let Some(clocks) = self.actors.clocks.get(id) {
                     for (field, timer) in clocks {
                         if matches!(timer, actors::FieldTimer::Remove(_)) {
@@ -820,7 +853,9 @@ impl Database {
             let old_types = old.map(|o| o.0).unwrap_or_default();
             for ty in old_types.iter().chain(&d.types) {
                 for id in self.views.types.get(ty).into_iter().flatten() {
-                    let r = rows.entry(id.clone()).or_insert_with(|| self.objects[id].clone());
+                    let r = rows
+                        .entry(id.clone())
+                        .or_insert_with(|| self.row(id).unwrap().into_owned());
                     r.groups.retain(|g| g.name != d.name.as_str());
                     if d.types.contains(ty) {
                         if let Some(g) = Views::spatial_group(&d.name, &d.x, &d.y, d.cell, r) {
@@ -857,7 +892,7 @@ impl Database {
             .map(|(id, mut after)| {
                 after.version = new_rev;
                 Change {
-                    before: self.objects.get(&id).cloned(),
+                    before: self.row(&id).map(|r| r.into_owned()),
                     identity: id,
                     after: Some(after),
                 }
@@ -886,7 +921,7 @@ impl Database {
                     ..Index::default()
                 };
                 for id in self.views.types.get(&ty).into_iter().flatten() {
-                    if let Some(k) = Views::index_key(&field, &self.objects[id]) {
+                    if let Some(k) = Views::index_key(&field, &self.row(id).unwrap()) {
                         index.rows.entry(k).or_default().insert(id.clone());
                     }
                 }
@@ -897,7 +932,11 @@ impl Database {
                 self.views.created.insert(group.clone(), self.revision);
                 for id in self.views.types.get(&ty).into_iter().flatten() {
                     let r = self.objects.get_mut(id).unwrap();
-                    if r.fields.get(&field).is_some_and(|v| matches(v, &op, &value)) {
+                    if r.fields
+                        .get(&field)
+                        .or_else(|| self.behavior.defaults.get(&ty)?.get(&field))
+                        .is_some_and(|v| matches(v, &op, &value))
+                    {
                         self.groups.entry(group.clone()).or_default().insert(id.clone());
                         r.groups.insert(group.clone());
                     }
@@ -927,7 +966,7 @@ impl Database {
             (Slot::Aggregate(name), Definition::Aggregate { group, op, field, by }) => {
                 let mut def = Aggregate::new(name, op, field, by, false);
                 for id in self.groups.get(&group).into_iter().flatten() {
-                    def.apply(&self.objects[id], true, None, None);
+                    def.apply(&self.row(id).unwrap(), true, None, None);
                 }
                 self.publish_aggregate(&def);
                 self.views.totals.entry(group).or_default().push(def);
@@ -936,7 +975,7 @@ impl Database {
                 let mut def = Aggregate::new(name, op, field, by, true);
                 for (group, ids) in self.groups.iter().filter(|(g, _)| g.name == family.as_str()) {
                     for id in ids {
-                        def.apply(&self.objects[id], true, Some(&group.key), None);
+                        def.apply(&self.row(id).unwrap(), true, Some(&group.key), None);
                     }
                 }
                 self.publish_aggregate(&def);

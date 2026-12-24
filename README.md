@@ -633,8 +633,14 @@ set in RAM. Size memory for your objects, indexes, subscriptions and any
 ETS copies. The default uses durable redb writes. WAL is opt-in. Replication,
 network access and authorization are application concerns.
 
+Before a catalog migration, run
+`mix entia.migrations.check --backup /path/to/game.redb` with the candidate
+migration files. This checks a private copy and compares every stored object.
+Read the [production rollout and rollback steps](docs/migrations.md#production-rollout)
+before applying changes. A migrated catalog requires a compatible engine.
+
 - **Persistence** · [World defaults and WAL](docs/guide.md#world-persistence-and-the-write-ahead-log) · [Group commit](docs/guide.md#group-commit) · [Backups and restore](docs/guide.md#backup-and-restore)
-- **Data modeling** · [Schemas and indexes](docs/guide.md#fields-schemas-and-indexes) · [Relationships](docs/guide.md#follow-a-relation-in-a-view) · [Rules](docs/rules.md)
+- **Data modeling** · [Catalog migrations and Fly.io](docs/migrations.md) · [Schemas and indexes](docs/guide.md#fields-schemas-and-indexes) · [Relationships](docs/guide.md#follow-a-relation-in-a-view) · [Rules](docs/rules.md)
 - **Operations** · [Diagnostics](docs/guide.md#performance-diagnostics) · [Backpressure](docs/guide.md#delivery-and-back-pressure) · [Errors and limits](docs/guide.md#errors-and-limits)
 - **Development** · [Elixir API](lib/entia_db.ex) · [Build and test](docs/guide.md#development) · [Changelog](CHANGELOG.md)
 

@@ -85,7 +85,7 @@ impl Related {
 }
 
 /// Lettura dello stato: oggetti per identità.
-pub type Lookup<'a> = &'a (dyn Fn(&Identity) -> Option<&'a Record> + Sync);
+pub type Lookup<'a> = &'a (dyn Fn(&Identity) -> Option<Cow<'a, Record>> + Sync);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct WatchSpec {
@@ -448,15 +448,23 @@ impl Subscription {
     }
 
     /// Il record con i campi degli oggetti collegati (`alias.campo`).
-    pub fn augment<'r>(&self, record: &'r Record, lookup: &dyn Fn(&Identity) -> Option<&'r Record>) -> Cow<'r, Record> {
+    pub fn augment<'r>(
+        &self,
+        record: Cow<'r, Record>,
+        lookup: &dyn Fn(&Identity) -> Option<Cow<'r, Record>>,
+    ) -> Cow<'r, Record> {
         if self.spec.related.is_empty() {
-            return Cow::Borrowed(record);
+            return record;
         }
         let mut fields = (*record.fields).clone();
         for rel in &self.spec.related {
-            let peer = rel.peer(record).as_ref().and_then(lookup);
+            let peer = rel.peer(&record).as_ref().and_then(lookup);
             for f in &rel.fields {
-                let v = peer.and_then(|p| p.fields.get(f)).cloned().unwrap_or(Value::Null);
+                let v = peer
+                    .as_deref()
+                    .and_then(|p| p.fields.get(f))
+                    .cloned()
+                    .unwrap_or(Value::Null);
                 fields.insert(format!("{}.{f}", rel.alias), v);
             }
         }
@@ -522,11 +530,11 @@ impl Subscription {
         now: Lookup<'a>,
     ) -> Vec<RowChange> {
         let before = |id: &Identity| match changed.get(id) {
-            Some(c) => c.before.as_ref(),
+            Some(c) => c.before.as_ref().map(Cow::Borrowed),
             None => now(id),
         };
         let after = |id: &Identity| match changed.get(id) {
-            Some(c) => c.after.as_ref(),
+            Some(c) => c.after.as_ref().map(Cow::Borrowed),
             None => now(id),
         };
         let mut out = Vec::new();

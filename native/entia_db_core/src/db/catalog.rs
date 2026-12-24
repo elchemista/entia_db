@@ -39,6 +39,8 @@ pub enum Slot {
     /// `SCHEDULE ACTION … KEY "chiave"`.
     Scheduled(String),
     World(String),
+    LazyFields(String, u64),
+    Migration(u64),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,6 +136,11 @@ pub enum Definition {
         state: Vec<String>,
         members: Option<String>,
         lifetime: Option<crate::ast::Lifetime>,
+    },
+    LazyFields(Fields),
+    Migration {
+        name: String,
+        checksum: String,
     },
 }
 
@@ -234,6 +241,8 @@ impl Definition {
                 | (Slot::Action(_) | Slot::Handler(..), Self::Action(_))
                 | (Slot::Reaction(..), Self::Reaction { .. })
                 | (Slot::Schema(_), Self::Schema(_))
+                | (Slot::LazyFields(..), Self::LazyFields(_))
+                | (Slot::Migration(_), Self::Migration { .. })
                 | (Slot::Rule(_), Self::Rule(_))
                 | (Slot::HistoryMode, Self::HistoryMode)
                 | (Slot::History(_), Self::History(_))

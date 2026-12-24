@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **[Catalog migrations](docs/migrations.md).** Generate, apply and inspect
+  versioned files with Mix or use `EntiaDB.Migrator` on an open database.
+  New fields can have constant lazy defaults. Pending files commit together
+  without rewriting objects. Rehearse a plan on a backup with
+  `mix entia.migrations.check --backup PATH`. Deploy a compatible engine
+  before migrating and keep it when rolling back application code.
+
 - **Memory.** The storage page cache is limited to 8 MiB. Objects already live
   in memory, so the previous 1 GiB default kept a second copy of the file: 73 MiB
   less for a 104 MiB database. `DB.memory/1` estimates where the rest goes, by

@@ -18,6 +18,9 @@ pub(super) struct Reaction {
 pub(super) struct Behavior {
     pub handlers: BTreeMap<(String, String), Arc<Plan>>,
     pub reactions: BTreeMap<String, BTreeMap<String, Reaction>>,
+    pub shapes: HashMap<crate::compact::Name, lazy::Shape>,
+    pub defaults: HashMap<String, Fields>,
+    pub introduced: HashMap<String, BTreeMap<String, u64>>,
     pub schemas: HashMap<String, BTreeMap<String, String>>,
     pub rules: BTreeMap<String, Arc<super::rules::CompiledRule>>,
 }
@@ -152,8 +155,8 @@ impl Database {
                         }
                         Slot::Temporal(id, field) if !tx.deleted.contains(id) => {
                             // Una scrittura esplicita sul campo sostituisce la scadenza.
-                            if self.working_object(id).and_then(|r| r.fields.get(field))
-                                == tx.current(id).and_then(|r| r.fields.get(field))
+                            if self.working_row(id).as_deref().and_then(|r| r.fields.get(field))
+                                == tx.current(id).as_deref().and_then(|r| r.fields.get(field))
                             {
                                 changed |= tx.expire(id, Some(field))?;
                             }
@@ -187,7 +190,7 @@ impl Database {
                 for (name, rule) in rules {
                     let Some(v) = r.fields.get(&rule.field) else { continue };
                     if !tx.deleted.contains(id)
-                        && self.working_object(id).and_then(|b| b.fields.get(&rule.field)) == Some(v)
+                        && self.working_row(id).as_deref().and_then(|b| b.fields.get(&rule.field)) == Some(v)
                     {
                         continue;
                     }
@@ -298,22 +301,27 @@ impl Behavior {
     pub fn check(&self, changes: &[Change]) -> Result<()> {
         for ch in changes {
             if let (Some(schema), Some(after)) = (self.schemas.get(ch.identity.ty.as_str()), &ch.after) {
-                check_schema(schema, after)?;
+                check_schema(schema, after, self.defaults.get(ch.identity.ty.as_str()))?;
             }
         }
         Ok(())
     }
 }
 
-pub(super) fn check_schema(schema: &BTreeMap<String, String>, row: &Record) -> Result<()> {
+pub(super) fn check_schema(schema: &BTreeMap<String, String>, row: &Record, defaults: Option<&Fields>) -> Result<()> {
     for (field, ty) in schema {
         let v = row
             .fields
             .get(field)
             .ok_or_else(|| fail("missing_field", format!("required field {field}")))?;
-        if v.type_name() != ty && !(ty == "number" && views::number(v).is_some()) {
+        let nullable = defaults.and_then(|m| m.get(field)) == Some(&Value::Null);
+        if !(matches_type(v, ty) || nullable && *v == Value::Null) {
             return Err(fail("type_error", format!("{field} must be {ty}")));
         }
     }
     Ok(())
+}
+
+pub(super) fn matches_type(v: &Value, ty: &str) -> bool {
+    v.type_name() == ty || (ty == "number" && views::number(v).is_some())
 }

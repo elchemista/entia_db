@@ -80,6 +80,17 @@ impl Worlds {
         self.definitions.get(name).map(Arc::as_ref)
     }
 
+    pub fn uses_coordinate(&self, ty: &str, field: &str) -> bool {
+        self.by_type.get(ty).is_some_and(|worlds| {
+            worlds.iter().any(|world| {
+                world
+                    .grid
+                    .as_ref()
+                    .is_some_and(|grid| grid.x == field || grid.y == field)
+            })
+        })
+    }
+
     pub fn uses_key(&self, ty: &str, field: &str) -> bool {
         self.by_type
             .get(ty)

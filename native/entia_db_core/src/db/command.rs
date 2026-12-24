@@ -18,7 +18,8 @@ pub enum Reply {
     Number(u64),
     Fields(Fields),
     Actions(Vec<String>),
-    Schema(u64, migration::Schema),
+    Schema(u64, migration::Schema, Fields),
+    Migrations(Vec<(u64, String, String)>),
     Services(Vec<(String, u64, String)>),
     Jobs(Vec<super::after_commit::JobInfo>),
 }
@@ -26,7 +27,7 @@ pub enum Reply {
 fn invalid(message: &str) -> Error {
     fail("invalid_param", message)
 }
-fn name(t: &Term) -> Result<String> {
+pub(super) fn name(t: &Term) -> Result<String> {
     let s = t.as_name().ok_or_else(|| invalid("expected a name"))?;
     check_name_len(s, "name")?;
     Ok(s.into())
@@ -87,7 +88,7 @@ fn integer(t: &Term) -> Result<i64> {
         Err(invalid("expected an integer"))
     }
 }
-fn positive(t: &Term) -> Result<i64> {
+pub(super) fn positive(t: &Term) -> Result<i64> {
     let n = integer(t)?;
     if n <= 0 {
         return Err(invalid("expected a positive duration"));
@@ -128,7 +129,7 @@ fn names(t: &Term) -> Result<BTreeMap<String, String>> {
     }
     Ok(m)
 }
-fn schema_fields(t: &Term) -> Result<migration::Schema> {
+pub(super) fn schema_fields(t: &Term) -> Result<migration::Schema> {
     let schema = names(t)?;
     if schema.values().any(|kind| {
         !matches!(
@@ -140,7 +141,7 @@ fn schema_fields(t: &Term) -> Result<migration::Schema> {
     }
     Ok(schema)
 }
-fn fields(t: &Term) -> Result<Fields> {
+pub(super) fn fields(t: &Term) -> Result<Fields> {
     let Term::Map(pairs) = t else {
         return Err(invalid("expected a map"));
     };
@@ -334,7 +335,7 @@ impl Database {
     }
 
     fn record_row(&self, id: Identity) -> Option<(Identity, u64, Arc<Fields>)> {
-        let record = self.objects.get(&id)?;
+        let record = self.row(&id)?;
         let fields = Arc::clone(&record.fields);
         Some((id, record.version, fields))
     }
@@ -453,8 +454,18 @@ impl Database {
                     .schemas
                     .get(&ty)
                     .ok_or_else(|| fail("not_found", "no schema"))?;
-                Ok(Reply::Schema(self.schema_versions[&ty], schema.clone()))
+                Ok(Reply::Schema(
+                    self.schema_versions[&ty],
+                    schema.clone(),
+                    self.behavior.defaults.get(&ty).cloned().unwrap_or_default(),
+                ))
             }
+            (Some("migrations"), []) => Ok(Reply::Migrations(
+                self.migrations
+                    .iter()
+                    .map(|(v, (name, sum))| (*v, name.clone(), sum.clone()))
+                    .collect(),
+            )),
             (Some("services"), []) => Ok(Reply::Services(
                 self.services
                     .iter()
@@ -491,17 +502,28 @@ impl Database {
                     return Err(fail("not_found", "revision outside the history ring"));
                 }
                 let mut record = self.objects.get(&id);
+                let mut source_revision = self.revision;
                 for entry in self.history.iter().rev().take_while(|e| e.revision > rev) {
                     if let Some(ch) = entry.changes.iter().find(|c| c.identity == id) {
                         record = ch.before.as_ref();
+                        source_revision = entry.revision - 1;
                     }
                 }
-                Ok(Reply::Fields(
-                    (*record
-                        .ok_or_else(|| fail("not_found", "object missing at revision"))?
-                        .fields)
-                        .clone(),
-                ))
+                let record = record.ok_or_else(|| fail("not_found", "object missing at revision"))?;
+                let mut fields = (*record.fields).clone();
+                if let Some(since) = self.behavior.introduced.get(id.ty.as_str()) {
+                    // Prima della dichiarazione lo stesso nome poteva comparire
+                    // in una vecchia riga come campo libero, poi rimosso.
+                    for (field, introduced) in since {
+                        if *introduced <= rev && !fields.contains_key(field) {
+                            let default = self.behavior.defaults[id.ty.as_str()].get(field).unwrap();
+                            fields.insert(field, default.clone());
+                        } else if rev < *introduced && *introduced <= source_revision {
+                            fields.remove(field);
+                        }
+                    }
+                }
+                Ok(Reply::Fields(fields))
             }
             (Some("lookup"), [ty, field, value]) => {
                 let fields = index_fields(field)?;
@@ -542,8 +564,10 @@ impl Database {
     }
 
     fn patch(&self, id: &Identity, values: Fields) -> Result<Vec<Change>> {
-        let before = self.existing(id)?;
-        let mut after = before.clone();
+        let before = self
+            .existing(id)?
+            .with_defaults(self.behavior.defaults.get(id.ty.as_str()));
+        let mut after = before.as_ref().clone();
         Arc::make_mut(&mut after.fields).extend(values);
         if after.fields.len() > crate::value::limits::MAX_FIELDS_PER_OBJECT {
             return Err(fail("limit_exceeded", "too many fields"));
@@ -553,7 +577,7 @@ impl Database {
         } else {
             vec![Change {
                 identity: id.clone(),
-                before: Some(before.clone()),
+                before: Some(before.into_owned()),
                 after: Some(after),
             }]
         })
@@ -594,6 +618,7 @@ impl Database {
         let mut prepared = None;
         let mut grants = Grants::default();
         match (tag.as_name(), args) {
+            (Some("catalog_migrate"), [Term::List(files)]) => return self.catalog_migrate(files),
             (Some("policies"), [pairs]) => {
                 let declarations = decode::pairs(pairs, "persistence")?
                     .into_iter()
@@ -685,7 +710,7 @@ impl Database {
                 let ty = name(ty)?;
                 let schema = schema_fields(spec)?;
                 for id in self.views.types.get(&ty).into_iter().flatten() {
-                    behavior::check_schema(&schema, &self.objects[id])?;
+                    behavior::check_schema(&schema, &self.row(id).unwrap(), self.behavior.defaults.get(&ty))?;
                     if let Some(clocks) = self.actors.clocks.get(id) {
                         for (field, timer) in clocks {
                             if schema
@@ -740,7 +765,7 @@ impl Database {
                         {
                             return Err(invalid("unique index on temporal field"));
                         }
-                        if let Some(k) = views::Views::index_key(&field, &self.objects[id]) {
+                        if let Some(k) = views::Views::index_key(&field, &self.row(id).unwrap()) {
                             if !seen.insert(k) {
                                 return Err(fail("unique_conflict", "existing duplicates"));
                             }

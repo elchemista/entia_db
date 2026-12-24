@@ -26,6 +26,13 @@ fn convert_value(value: &Value, kind: &str) -> Option<Value> {
 
 impl Database {
     pub(super) fn schema_edit(&self, ty: String, schema: Schema, edits: &mut Edits) -> Result<u64> {
+        if let Some(defaults) = self.behavior.defaults.get(&ty) {
+            for field in defaults.keys() {
+                if schema.get(field.as_str()) != self.behavior.schemas[&ty].get(field.as_str()) {
+                    return Err(fail("invalid_param", "cannot change or drop a lazy field"));
+                }
+            }
+        }
         let v = self
             .schema_versions
             .get(&ty)
@@ -70,8 +77,8 @@ impl Database {
                     }
                 }
             }
-            let before = &self.objects[id];
-            let mut after = before.clone();
+            let before = self.row(id).unwrap();
+            let mut after = before.as_ref().clone();
             let fields = Arc::make_mut(&mut after.fields);
             for f in drop.iter().chain(rename.keys()) {
                 fields.remove(f);
@@ -98,12 +105,12 @@ impl Database {
             if fields.len() > limits::MAX_FIELDS_PER_OBJECT {
                 return Err(fail("limit_exceeded", "too many fields"));
             }
-            behavior::check_schema(schema, &after)?;
+            behavior::check_schema(schema, &after, self.behavior.defaults.get(ty))?;
             if !before.same_content(&after) {
                 self.actors.guard(id, None)?;
                 changes.push(Change {
                     identity: id.clone(),
-                    before: Some(before.clone()),
+                    before: Some(before.into_owned()),
                     after: Some(after),
                 });
             }

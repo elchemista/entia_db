@@ -646,7 +646,7 @@ impl Database {
             if let Some(field) = field {
                 let row = writes
                     .entry(id.clone())
-                    .or_insert_with(|| self.objects.get(id).cloned());
+                    .or_insert_with(|| self.row(id).map(|r| r.into_owned()));
                 if let Some(r) = row {
                     Arc::make_mut(&mut r.fields).remove(field);
                 }
@@ -666,7 +666,7 @@ impl Database {
                 if let Some((peer, g)) = crate::relation::reverse(group, id) {
                     if let Some(r) = writes
                         .entry(peer.clone())
-                        .or_insert_with(|| self.objects.get(&peer).cloned())
+                        .or_insert_with(|| self.row(&peer).map(|r| r.into_owned()))
                     {
                         r.groups.remove(&g);
                     }
@@ -689,7 +689,7 @@ impl Database {
             if self.objects[id].fields.get(field) != Some(&v) {
                 let row = writes
                     .entry(id.clone())
-                    .or_insert_with(|| Some(self.objects[id].clone()));
+                    .or_insert_with(|| self.row(id).map(|r| r.into_owned()));
                 if let Some(r) = row {
                     Arc::make_mut(&mut r.fields).insert(field.clone(), v);
                 }
@@ -698,7 +698,7 @@ impl Database {
         let changes: Vec<_> = writes
             .into_iter()
             .map(|(identity, after)| Change {
-                before: self.objects.get(&identity).cloned(),
+                before: self.row(&identity).map(|r| r.into_owned()),
                 identity,
                 after,
             })

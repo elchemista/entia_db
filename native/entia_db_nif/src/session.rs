@@ -257,7 +257,7 @@ pub(super) fn deliver(
         let over_bytes = sub
             .byte_window
             .is_some_and(|max| sub.unacked > 0 && sub.unacked_bytes + bytes > max);
-        if over_count || over_bytes || bytes > available {
+        if over_count || over_bytes || bytes > available || matches!(n.message, core::Message::ResyncRequired) {
             subs.outbox_bytes += delivery::TERMINAL;
             resource.resyncs.fetch_add(1, Ordering::Relaxed);
             let (pid, monitor) = (sub.pid, sub.monitor);

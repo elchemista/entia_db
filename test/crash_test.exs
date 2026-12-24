@@ -44,10 +44,19 @@ defmodule EntiaDB.CrashTest do
   Process.sleep(:infinity)
   """
 
-  defp run_and_kill(dir, policy, atomic, after_ms, wal \\ false) do
+  @migration_child ~S"""
+  [path, dir, wal] = System.argv()
+  {:ok, _} = Application.ensure_all_started(:entia_db)
+  {:ok, db} = EntiaDB.open(path, wal: wal == "true")
+  {:ok, _} = EntiaDB.write(db, [{:patch, EntiaDB.object(:player, 2), %{hp: 21}}])
+  {:ok, 2, _} = EntiaDB.Migrator.run(db, dir)
+  IO.puts("ready")
+  Process.sleep(:infinity)
+  """
+
+  defp start_child(dir, source, args) do
     script = Path.join(dir, "child.exs")
-    File.write!(script, @child)
-    path = Path.join(dir, "crash.redb")
+    File.write!(script, source)
     elixir = System.find_executable("elixir")
 
     paths =
@@ -61,11 +70,17 @@ defmodule EntiaDB.CrashTest do
         :binary,
         :exit_status,
         {:line, 256},
-        args: paths ++ [script, path, policy, atomic, to_string(wal)]
+        args: paths ++ [script | args]
       ])
 
     {:os_pid, os_pid} = Port.info(port, :os_pid)
     :ready = wait_ready(port)
+    {port, os_pid}
+  end
+
+  defp run_and_kill(dir, policy, atomic, after_ms, wal \\ false) do
+    path = Path.join(dir, "crash.redb")
+    {port, os_pid} = start_child(dir, @child, [path, policy, atomic, to_string(wal)])
     deadline = System.monotonic_time(:millisecond) + after_ms
     acked = collect(port, deadline, [])
     {_, 0} = System.cmd("kill", ["-9", Integer.to_string(os_pid)])
@@ -123,6 +138,40 @@ defmodule EntiaDB.CrashTest do
   defp ids(db, type) do
     {:ok, rows, _} = DB.scan(db, type)
     MapSet.new(rows, fn {_, _, %{"i" => i}} -> i end)
+  end
+
+  for wal <- [false, true] do
+    @tag :migration_crash
+    test "a confirmed migration survives SIGKILL before close, wal=#{wal}", %{tmp_dir: dir} do
+      path = Path.join(dir, "upgrade.redb")
+      migrations = Path.join(dir, "migrations")
+      File.mkdir_p!(migrations)
+      backup = Path.join(__DIR__, "fixtures/b8e0438.redb.gz")
+      {:ok, db} = DB.restore(backup, path)
+      :ok = DB.close(db)
+
+      File.write!(
+        Path.join(migrations, "20261224090000_magic.exs"),
+        "add_fields :player, mana: {:integer, 100}"
+      )
+
+      File.write!(
+        Path.join(migrations, "20261224090100_ship.exs"),
+        "add_fields :ship, title: {:string, nil}"
+      )
+
+      {port, os_pid} =
+        start_child(dir, @migration_child, [path, migrations, to_string(unquote(wal))])
+
+      {_, 0} = System.cmd("kill", ["-9", Integer.to_string(os_pid)])
+      assert_receive {^port, {:exit_status, _}}, 5_000
+      recovered = reopen(path)
+      assert {:ok, 0, 6} = DB.Migrator.run(recovered, migrations)
+      assert {:ok, %{"name" => "Aurora", "title" => nil}} = DB.get(recovered, {:actor, :pilot, 7})
+      assert {:ok, [{1, 4, first}, {2, 5, second}], 6} = DB.scan(recovered, :player)
+      assert first == %{"hp" => 10, "mana" => 100, "team" => "red", "payload" => <<0, 255, 1>>}
+      assert second == %{"hp" => 21, "mana" => 100, "team" => "blue", "extra" => true}
+    end
   end
 
   # Punti diversi del ciclo: appena partiti, a regime, con lotti grandi.

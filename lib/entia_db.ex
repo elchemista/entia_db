@@ -782,6 +782,8 @@ defmodule EntiaDB do
       the object must not exist). Checks apply to the committed state and run
       before the writes.
     * `{:put, identity, fields}` creates the object or replaces its fields.
+      Omitted lazy fields keep their values on replacement and receive their
+      catalog defaults on creation. See `EntiaDB.Migrator`.
     * `{:append, type, fields}` creates a row whose integer key is the revision
       of the commit. One append per type and commit is allowed.
     * `{:patch, identity, fields}` updates some fields.
@@ -1207,13 +1209,22 @@ defmodule EntiaDB do
   @doc "Declares the required fields and the type of each. Other fields remain free."
   def define_object(db, type, fields), do: command(db, {:schema, type, Map.new(fields)})
 
-  @doc "Returns the version and required fields of a type's schema."
+  @doc """
+  Returns the version and required fields of a type's schema.
+  For types with lazy fields, `:defaults` holds the values supplied on omission.
+  A nil default marks a nullable field. See `EntiaDB.Migrator`.
+  """
   @spec schema(db(), atom() | String.t()) :: {:ok, map()} | {:error, Error.t()}
   def schema(db, type) do
-    with {:ok, {version, fields}} <- read(db, {:schema, type}) do
-      {:ok, %{version: version, fields: fields}}
+    with {:ok, {version, fields, defaults}} <- read(db, {:schema, type}) do
+      schema = %{version: version, fields: fields}
+      {:ok, if(defaults == %{}, do: schema, else: Map.put(schema, :defaults, defaults))}
     end
   end
+
+  @doc "Applied catalog migrations as ordered {version, name, checksum} tuples."
+  @spec migrations(db()) :: {:ok, [{pos_integer(), String.t(), String.t()}]} | {:error, Error.t()}
+  def migrations(db), do: read(db, {:migrations})
 
   @doc """
   Migrates the schema and every object of a type in one commit. The expected

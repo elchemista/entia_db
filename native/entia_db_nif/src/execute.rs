@@ -13,6 +13,14 @@ pub(super) fn execute<'a>(env: Env<'a>, target: Term<'a>, action: Term<'a>, para
             m = m.map_put(atoms::compressed(), info.compressed).unwrap();
             (atoms::ok(), m).encode(env)
         })
+    } else if action.decode::<Atom>().is_ok_and(|a| a == atoms::check_migrations()) {
+        to_core(params, 0).and_then(|plan| {
+            let core::Term::List(files) = plan else {
+                return Err(arg_error("expected migration files"));
+            };
+            let (count, objects) = core::Database::check_migrations(file_path(target)?, &files)?;
+            Ok((atoms::ok(), count, objects).encode(env))
+        })
     } else if let Ok(db) = target.decode::<ResourceArc<DbResource>>() {
         // Si misurano le azioni dell'applicazione, senza contare tick e letture di diagnostica.
         if action.decode::<Atom>().is_ok() {
@@ -259,7 +267,9 @@ pub(super) fn take_ready<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, params:
 
 pub(super) fn read_command<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, params: Term<'a>) -> Res<Term<'a>> {
     let cmd = to_core(params, 0)?;
-    advance_if_due(env, db)?;
+    if !matches!(&cmd, core::Term::Tuple(parts) if parts.first().is_some_and(|tag| tag.is_atom("migrations"))) {
+        advance_if_due(env, db)?;
+    }
     let guard = db.read_db();
     let database = guard.as_ref().ok_or_else(closed)?;
     let reply = database.read_command(&cmd)?;
@@ -341,7 +351,10 @@ pub(super) fn run_command<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, params
         return Ok((atoms::ok(), encode_reply(env, reply), rev).encode(env));
     }
     let mut state = Session::new(env, db);
-    advance(env, db, &mut state)?;
+    // A catalog plan does not sample clocks or run expirations on an offline file.
+    if !matches!(&cmd, core::Term::Tuple(parts) if parts.first().is_some_and(|tag| tag.is_atom("catalog_migrate"))) {
+        advance(env, db, &mut state)?;
+    }
     let (slot, subs) = state.parts();
     let database = slot.as_mut().ok_or_else(closed)?;
     let (reply, events) = database.command(&cmd)?;

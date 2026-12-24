@@ -30,6 +30,7 @@ use crate::value::{Identity, Record};
 mod backup;
 mod memory;
 mod wal;
+pub(crate) use backup::check_catalog_copy;
 pub use backup::{verify_backup, BackupInfo};
 pub use memory::MemoryStorage;
 

@@ -85,7 +85,11 @@ pub struct BackupInfo {
 pub fn verify_backup(source: impl AsRef<Path>) -> Result<BackupInfo> {
     let (db, compressed) = open_backup(source.as_ref())?;
     let read = db.begin_read().map_err(storage_err)?;
-    let (db_id, revision) = metadata(&read)?;
+    verify(&read, compressed)
+}
+
+fn verify(read: &ReadTransaction, compressed: bool) -> Result<BackupInfo> {
+    let (db_id, revision) = metadata(read)?;
     let mut objects = 0;
     let mut history_count = 0;
     for row in read
@@ -137,6 +141,67 @@ pub fn verify_backup(source: impl AsRef<Path>) -> Result<BackupInfo> {
         objects,
         history_count,
         compressed,
+    })
+}
+
+/// Una sola vista della sorgente, anche per gzip. Nessun accesso in scrittura
+/// al backup, nessuna dipendenza dal nome del file dopo l'apertura.
+pub(crate) fn check_catalog_copy(source: &Path, run: impl FnOnce(&Path) -> Result<u64>) -> Result<(u64, u64)> {
+    let (db, compressed) = open_backup(source)?;
+    let read = db.begin_read().map_err(storage_err)?;
+    let original = verify(&read, compressed)?;
+    let dir = tempfile::tempdir().map_err(storage_err)?;
+    let path = dir.path().join("check.redb");
+    copy_to(&read, &path, false, |copy, _| copy.close().map_err(storage_err))?;
+    let count = run(&path)?;
+    let (checked, _) = open_backup(&path)?;
+    let after = checked.begin_read().map_err(storage_err)?;
+    let info = verify(&after, false)?;
+    if original.db_id != info.db_id || original.objects != info.objects || original.revision > info.revision {
+        return Err(corrupt("unexpected migration metadata"));
+    }
+
+    // Stesso numero di record e stesso ordinamento redb. Si confrontano
+    // anche versione, gruppi e rappresentazione fisica dei valori.
+    let before_rows = read.open_table(OBJECTS).map_err(storage_err)?;
+    let after_rows = after.open_table(OBJECTS).map_err(storage_err)?;
+    let rows = before_rows.iter().map_err(storage_err)?;
+    for (before, current) in rows.zip(after_rows.iter().map_err(storage_err)?) {
+        let (key, value) = before.map_err(storage_err)?;
+        let (new_key, new_value) = current.map_err(storage_err)?;
+        if key.value() != new_key.value() || value.value() != new_value.value() {
+            return Err(corrupt("migration changed an existing object"));
+        }
+    }
+    let before_catalog = read.open_table(CATALOG).map_err(storage_err)?;
+    let after_catalog = after.open_table(CATALOG).map_err(storage_err)?;
+    for entry in before_catalog.iter().map_err(storage_err)? {
+        let (key, value) = entry.map_err(storage_err)?;
+        // Gli schemi possono crescere e la finestra di replay può avanzare.
+        let slot: Slot = decode(key.value(), "catalog key")?;
+        if matches!(slot, Slot::History(_)) {
+            continue;
+        }
+        let kept = after_catalog
+            .get(key.value())
+            .map_err(storage_err)?
+            .ok_or_else(|| corrupt("migration removed a catalog entry"))?;
+        if kept.value() != value.value() && !schema_extension(&slot, value.value(), kept.value())? {
+            return Err(corrupt("migration changed a protected catalog entry"));
+        }
+    }
+    Ok((count, info.objects))
+}
+
+fn schema_extension(slot: &Slot, before: &[u8], after: &[u8]) -> Result<bool> {
+    let original = decode(before, "catalog entry")?;
+    let updated = decode(after, "catalog entry")?;
+    Ok(match (slot, original, updated) {
+        (Slot::Schema(_), Definition::Schema(old), Definition::Schema(new)) => {
+            old.iter().all(|(field, kind)| new.get(field) == Some(kind))
+        }
+        (Slot::SchemaVersion(_), Definition::Version(old), Definition::Version(new)) => new > old,
+        _ => false,
     })
 }
 
@@ -228,4 +293,42 @@ fn copy_to<T>(
     #[cfg(unix)]
     File::open(dir).and_then(|d| d.sync_all()).map_err(storage_err)?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{db::WriteOp, Database as Engine, Key, Options, Value};
+
+    #[test]
+    fn rehearsal_detects_an_object_rewrite_even_when_the_count_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("old.redb");
+        let put = |n| {
+            let id = Identity::new("player", Key::Int(7));
+            WriteOp::Put(id, [("hp".to_string(), Value::Int(n))].into_iter().collect())
+        };
+        let mut db = Engine::open(dir.path().join("db.redb"), Options::default()).unwrap();
+        db.write(&[put(10)]).unwrap();
+        db.backup(&backup).unwrap();
+        let original = fs::read(&backup).unwrap();
+        let error = check_catalog_copy(&backup, |copy| {
+            let mut probe = Engine::open(copy, Options::default())?;
+            probe.write(&[put(11)])?;
+            Ok(1)
+        })
+        .unwrap_err();
+        assert!(error.message.contains("changed an existing object"));
+        assert_eq!(fs::read(&backup).unwrap(), original);
+    }
+
+    #[test]
+    fn existing_schema_fields_cannot_disappear_or_change_type_in_a_rehearsal() {
+        let slot = Slot::Schema("player".into());
+        let schema = |kind: &str| encode(&Definition::Schema([("hp".into(), kind.into())].into())).unwrap();
+        let old = schema("integer");
+        let missing = encode(&Definition::Schema(Default::default())).unwrap();
+        assert!(!schema_extension(&slot, &old, &missing).unwrap());
+        assert!(!schema_extension(&slot, &old, &schema("string")).unwrap());
+    }
 }

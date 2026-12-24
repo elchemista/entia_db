@@ -301,7 +301,8 @@ repeated keys. Like `fetch/2`, `find/4` and `scan/2`, it holds one shared
 read lock to capture the rows at one revision. Rust releases the lock
 before encoding the result. A `write/2` batch is atomic. Its `:expect` checks run before the writes, and
 `nil` means the object must not exist. `:put` replaces the fields and keeps
-memberships, `:patch` changes some fields
+memberships. Omitted [lazy fields](migrations.md) also retain their values.
+`:patch` changes some fields
 (`remove: [name]` as a fourth element drops others), and `:delete` ignores a missing
 object. A batch accepts up to 262,144 distinct writes. See
 [mixed transactions](#mixed-transactions) for crash recovery guarantees.
@@ -358,6 +359,9 @@ index checks the final state of the batch, so two objects can exchange values
 in one transaction. Numerically equal values such as `1` and `1.0` share a key.
 
 ### Schema migrations and composite indexes
+
+For versioned files, additive fields with lazy defaults, new actors and
+deployment with Fly.io, see [Catalog migrations](migrations.md).
 
 `DB.schema/2` returns the current schema version and field types. A type
 without a schema starts at version 0. `DB.define_object/3` creates or

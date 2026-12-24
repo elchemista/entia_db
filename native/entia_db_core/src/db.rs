@@ -35,6 +35,7 @@ pub use cache::{CacheCursor, CachePage};
 pub use persistence::GroupFlush;
 pub use persistence::PendingFlush;
 mod after_commit;
+mod lazy;
 pub mod members;
 pub mod memory;
 mod metrics;
@@ -351,6 +352,7 @@ pub struct Database {
     actions: BTreeMap<String, Arc<Plan>>,
     services: BTreeMap<String, (u64, String)>,
     schema_versions: BTreeMap<String, u64>,
+    migrations: BTreeMap<u64, (String, String)>,
     jobs: BTreeMap<(u64, u32), Box<catalog::Job>>,
     ready_jobs: BTreeSet<(i64, (u64, u32))>,
     /// Azioni pianificate per chiave e coda (scadenza, -priorità, chiave).
@@ -420,6 +422,7 @@ impl Database {
             actions: BTreeMap::new(),
             services: BTreeMap::new(),
             schema_versions: BTreeMap::new(),
+            migrations: BTreeMap::new(),
             jobs: BTreeMap::new(),
             ready_jobs: BTreeSet::new(),
             schedules: BTreeMap::new(),
@@ -432,16 +435,24 @@ impl Database {
             wal_discarded: loaded.wal_discarded,
             catalog_epoch: 0,
         };
+        let mut definitions = db.storage.catalog()?;
+        // Prima i default, poi le righe e infine gli indici e gli aggregati.
+        definitions.sort_by(|(a, _), (b, _)| {
+            (!matches!(a, Slot::LazyFields(..)), a).cmp(&(!matches!(b, Slot::LazyFields(..)), b))
+        });
+        let split = definitions.partition_point(|(s, _)| matches!(s, Slot::LazyFields(..)));
+        for (slot, definition) in definitions.drain(..split) {
+            definition.validate_slot(&slot)?;
+            db.install(slot, definition);
+        }
         for (identity, record) in loaded.objects {
             for g in &record.groups {
                 db.groups.entry(g.clone()).or_default().insert(identity.clone());
             }
+            db.behavior.index_fields(&identity, None, Some(&record));
             db.views.index(&identity, None, Some(&record));
             db.objects.insert(identity, record);
         }
-        let mut definitions = db.storage.catalog()?;
-        // Prima i gruppi, poi gli aggregati che possono dipendere dai gruppi.
-        definitions.sort_by(|a, b| a.0.cmp(&b.0));
         let mut replay = BTreeMap::new();
         let mut saved_mode = false;
         for (slot, definition) in definitions {
@@ -530,13 +541,24 @@ impl Database {
         (self.revision - self.history_count()).saturating_add(1)
     }
 
+    /// Record fisico, senza valori virtuali. Per la vista corrente usare row().
     pub fn object(&self, identity: &Identity) -> Option<&Record> {
         self.objects.get(identity)
     }
 
+    pub fn row(&self, id: &Identity) -> Option<std::borrow::Cow<'_, Record>> {
+        self.object(id)
+            .map(|r| r.with_defaults(self.behavior.defaults.get(id.ty.as_str())))
+    }
+
+    fn working_row(&self, id: &Identity) -> Option<std::borrow::Cow<'_, Record>> {
+        self.working_object(id)
+            .map(|r| r.with_defaults(self.behavior.defaults.get(id.ty.as_str())))
+    }
+
     /// Lettura puntuale senza prendere il mutex globale dei nomi.
-    pub fn lookup_object(&self, ty: &str, key: crate::Key) -> Option<&Record> {
-        self.object(&Identity::new(crate::compact::Name::temporary(ty), key))
+    pub fn lookup_object(&self, ty: &str, key: crate::Key) -> Option<std::borrow::Cow<'_, Record>> {
+        self.row(&Identity::new(crate::compact::Name::temporary(ty), key))
     }
 
     pub fn object_count(&self) -> usize {
@@ -675,11 +697,11 @@ impl Database {
 
         let mut changes = Vec::new();
         for (identity, after) in writes {
-            let before = self.working_object(&identity);
+            let before = self.working_row(&identity);
             // Un oggetto cancellato e ricreato è un oggetto nuovo: riceve una
             // versione nuova, così i riferimenti precedenti non valgono più.
             let recreated = deleted.contains(&identity);
-            let same = match (before, &after) {
+            let same = match (before.as_deref(), &after) {
                 (Some(b), Some(a)) => !recreated && b.same_content(a),
                 (None, None) => true,
                 _ => false,
@@ -687,7 +709,7 @@ impl Database {
             if !same {
                 changes.push(Change {
                     identity,
-                    before: before.cloned(),
+                    before: before.map(|r| r.into_owned()),
                     after,
                 });
             }
@@ -733,9 +755,7 @@ impl Database {
             };
             let subscriptions = self
                 .subs
-                .notifications(self.instance, &entry, &self.subs.route(&entry), &|id| {
-                    self.objects.get(id)
-                })
+                .notifications(self.instance, &entry, &self.subs.route(&entry), &|id| self.row(id))
                 .len();
             return Ok(Proposal::Done(Outcome {
                 output: Output::Simulation {
@@ -1136,6 +1156,7 @@ impl Database {
     pub(crate) fn committed(&self) -> crate::exec::Committed<'_> {
         crate::exec::Committed {
             objects: &self.objects,
+            defaults: &self.behavior.defaults,
             overlay: self.overlay(),
             groups: &self.groups,
             views: &self.views,
@@ -1184,6 +1205,20 @@ impl Database {
             Slot::ViewSince(g) => {
                 if let Definition::Version(v) = definition {
                     self.views.created.insert(g, v);
+                }
+            }
+            Slot::Migration(version) => {
+                if let Definition::Migration { name, checksum } = definition {
+                    self.migrations.insert(version, (name, checksum));
+                }
+            }
+            Slot::LazyFields(ty, rev) => {
+                if let Definition::LazyFields(fields) = definition {
+                    let since = self.behavior.introduced.entry(ty.clone()).or_default();
+                    for name in fields.keys() {
+                        since.insert(name.to_string(), rev);
+                    }
+                    self.behavior.defaults.entry(ty).or_default().extend(fields);
                 }
             }
             Slot::SchemaVersion(ty) => {
@@ -1446,6 +1481,8 @@ impl Database {
             }
         }
         for ch in &entry.changes[..object_count] {
+            self.behavior
+                .index_fields(&ch.identity, ch.before.as_ref(), ch.after.as_ref());
             self.views.index(&ch.identity, ch.before.as_ref(), ch.after.as_ref());
             if let Some(before) = &ch.before {
                 for g in &before.groups {
@@ -1486,7 +1523,7 @@ impl Database {
         self.subs.update(&targets);
         let notifications = self
             .subs
-            .notifications(self.instance, &entry, &targets, &|id| self.objects.get(id));
+            .notifications(self.instance, &entry, &targets, &|id| self.row(id));
         self.metrics
             .record(started.elapsed(), object_count, notifications.len());
         // Riusa le stesse versioni immutabili delle notifiche, senza serializzarle.
@@ -1596,8 +1633,8 @@ impl Database {
             PendingOutput::Map(m) => Output::Map(m),
             PendingOutput::Ref { identity, fields } => {
                 let record = match changes.iter().find(|c| c.identity == identity) {
-                    Some(ch) => ch.after.as_ref(),
-                    None => self.working_object(&identity),
+                    Some(ch) => ch.after.as_ref().map(std::borrow::Cow::Borrowed),
+                    None => self.working_row(&identity),
                 };
                 let record = record.ok_or_else(|| {
                     Error::new(
@@ -1619,7 +1656,7 @@ impl Database {
                         self.instance,
                         identity,
                         new_rev,
-                        record,
+                        &record,
                         fields.as_deref(),
                     )))
                 }
@@ -1728,8 +1765,10 @@ impl Database {
 
     fn snapshot_rows(&self, sub: &Subscription) -> Vec<(Identity, Payload)> {
         let row = |id: Identity| {
-            let record = self.objects.get(&id).or_else(|| self.views.rows.get(&id))?;
-            let record = sub.augment(record, &|id| self.objects.get(id));
+            let record = self
+                .row(&id)
+                .or_else(|| self.views.rows.get(&id).map(std::borrow::Cow::Borrowed))?;
+            let record = sub.augment(record, &|id| self.row(id));
             sub.visible(&id, &record).then(|| {
                 let payload = sub.payload(self.instance, self.revision, &id, &record);
                 (id, payload)
@@ -1774,7 +1813,9 @@ impl Database {
             check_name_len(f, "field name").map_err(|e| e.with_phase(Phase::Subscribe))?;
             check_value(v).map_err(|e| e.with_phase(Phase::Subscribe))?;
         }
-        let created = self.view_revision(&spec.selector)?;
+        let created = self
+            .view_revision(&spec.selector)?
+            .max(self.behavior.defaults_since(&spec));
         let id = NEXT_SUBSCRIPTION.fetch_add(1, Ordering::Relaxed);
         let sub = Subscription::new(id, spec, delivery);
         let mut messages = Vec::new();
@@ -1792,7 +1833,7 @@ impl Database {
                 }
                 let start = (cursor - oldest_cursor) as usize;
                 for entry in self.history.range(start..) {
-                    let changes = sub.changes_for(self.instance, entry, &|id| self.objects.get(id));
+                    let changes = sub.changes_for(self.instance, entry, &|id| self.row(id));
                     if !changes.is_empty() {
                         messages.push(Message::Delta {
                             revision: entry.revision,

@@ -63,8 +63,11 @@ impl Database {
             return Ok(page);
         };
         let mut visit = |id: &Identity| {
-            if let Some(record) = self.objects.get(id).or_else(|| self.views.rows.get(id)) {
-                let record = sub.augment(record, &|id| self.objects.get(id));
+            if let Some(record) = self
+                .row(id)
+                .or_else(|| self.views.rows.get(id).map(std::borrow::Cow::Borrowed))
+            {
+                let record = sub.augment(record, &|id| self.row(id));
                 let record = record.as_ref();
                 if sub.visible(id, record) {
                     let fields = match sub.spec.fields.as_deref() {

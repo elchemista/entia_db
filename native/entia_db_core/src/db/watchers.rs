@@ -124,6 +124,24 @@ impl Subscriptions {
         Some(&self.views[self.by_id.get(id)?].sub)
     }
 
+    pub(super) fn invalidate_defaults(&mut self, behavior: &behavior::Behavior, rev: u64) -> Vec<Notification> {
+        let ids: Vec<_> = self
+            .views
+            .values()
+            .filter(|v| behavior.defaults_since(&v.sub.spec) == rev)
+            .flat_map(|v| v.listeners.iter().copied())
+            .collect();
+        ids.into_iter()
+            .map(|subscription| {
+                self.remove(subscription);
+                Notification {
+                    subscription,
+                    message: Message::ResyncRequired,
+                }
+            })
+            .collect()
+    }
+
     pub fn diagnostics(&self) -> [(&'static str, u64); 4] {
         [
             ("related_objects", self.related_by_object.len() as u64),

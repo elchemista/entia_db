@@ -11,6 +11,7 @@ defmodule EntiaDB.MixProject do
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       aliases: aliases(),
+      dialyzer: [plt_add_apps: [:mix]],
       description: "Reactive object database for Elixir with a Rust engine",
       docs: [main: "EntiaDB"]
     ]

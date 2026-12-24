@@ -207,6 +207,19 @@ pub struct Record {
 }
 
 impl Record {
+    /// Vista logica. Una lettura non modifica né la riga né la sua versione.
+    pub(crate) fn with_defaults<'a>(&'a self, defaults: Option<&Fields>) -> std::borrow::Cow<'a, Self> {
+        let mut row = std::borrow::Cow::Borrowed(self);
+        if let Some(fields) = defaults {
+            for (name, value) in fields {
+                if !row.fields.contains_key(name) {
+                    Arc::make_mut(&mut row.to_mut().fields).insert(name, value.clone());
+                }
+            }
+        }
+        row
+    }
+
     pub fn same_content(&self, other: &Record) -> bool {
         self.groups == other.groups && (Arc::ptr_eq(&self.fields, &other.fields) || self.fields == other.fields)
     }
