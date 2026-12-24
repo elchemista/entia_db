@@ -36,7 +36,7 @@ mod atoms {
     rustler::atoms! {
         ok, error, nil, object, snapshot, delta, resync_required, enter, change, exit, event,
         registered, wake, queued, entia_db_commit, command, leased, granted, expecting, basis, actor, infinity, due, take_ready, pending, mail, binary, bytes, demand, aggregate, backup, restore,
-        metrics, verify_backup, check_migrations, namespace, persistent_history, compressed, cache, cache_page, cache_sync, retry, durable, buffered, memory, memberships,
+        metrics, verify_backup, check_migrations, validate_migrations, namespace, persistent_history, compressed, cache, cache_page, cache_sync, retry, durable, buffered, memory, memberships,
         delta_mode = "delta", reference, materialized,
         get, fetch, fields, info, read, id, identity, revision, version, projection, instance, db_id,
         log_start, history_capacity, history_count, objects, subscriptions, closed, result, changes, events, before, after,

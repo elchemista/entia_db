@@ -633,9 +633,9 @@ set in RAM. Size memory for your objects, indexes, subscriptions and any
 ETS copies. The default uses durable redb writes. WAL is opt-in. Replication,
 network access and authorization are application concerns.
 
-Before a catalog migration, run
-`mix entia.migrations.check --backup /path/to/game.redb` with the candidate
-migration files. This checks a private copy and compares every stored object.
+Run `mix entia.doctor` to validate migration files in memory. Before a catalog
+migration, run `mix entia.doctor --backup /path/to/game.redb` to also rehearse
+the plan on a private copy and compare every stored object.
 Read the [production rollout and rollback steps](docs/migrations.md#production-rollout)
 before applying changes. A migrated catalog requires a compatible engine.
 

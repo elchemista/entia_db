@@ -82,6 +82,14 @@ impl behavior::Behavior {
 }
 
 impl Database {
+    /// Convalida il piano con lo stesso motore del deploy, senza file o runtime.
+    pub fn validate_migrations(files: &[Term]) -> Result<()> {
+        let storage = crate::store::MemoryStorage::new(0, 0, vec![], vec![]);
+        let mut db = Self::with_storage(Box::new(storage), Options::default())?;
+        db.catalog_migrate(files)?;
+        Ok(())
+    }
+
     /// Prova l'intero piano su una copia privata e controlla i dati dopo
     /// la riapertura. Non avvia il runtime dei job o dei messaggi.
     pub fn check_migrations(backup: impl AsRef<Path>, files: &[Term]) -> Result<(u64, u64)> {

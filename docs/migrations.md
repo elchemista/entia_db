@@ -70,6 +70,35 @@ struct's default when loading a null. Align struct and catalog defaults.
 Use an explicit `:patch` to clear a nullable lazy field. Re-read a saved
 struct to see defaults supplied by the engine.
 
+## Validate migration files
+
+Run the doctor from the application that owns the migration files. The
+default directory is `priv/entia/migrations`.
+
+```sh
+mix entia.doctor
+mix entia.doctor priv/entia/migrations/20261224090000_add_magic.exs
+mix entia.doctor --dir path/to/migrations
+```
+
+Passing a file, also supported with `--file PATH`, checks that file together
+with previous versions in the same directory. It catches duplicate versions
+and clashes with earlier declarations while allowing later files to be
+unfinished. Check the entire directory in CI before deployment.
+
+The doctor parses declarations without evaluating Elixir code. It runs the
+engine's catalog checks in RAM, including field types, defaults, duplicate
+names and actor ownership. It opens no database file. An empty directory,
+missing file or invalid plan makes the task exit with a nonzero status.
+The release API for an in-memory check is `EntiaDB.Migrator.validate/1`.
+
+An in-memory check starts with an empty catalog. Add `--backup` to check
+the plan against existing data and applied checksums as well.
+
+```sh
+mix entia.doctor --backup /backups/game.redb.gz
+```
+
 ## Rehearse on a backup
 
 Take a standalone backup on the database owner. Use a fresh path and retain
@@ -91,7 +120,8 @@ database member from any surrounding ZIP archive first.
 mix entia.migrations.check --backup /backups/game.redb.gz --dir priv/entia/migrations
 ```
 
-The equivalent release API is
+This rehearsal is also the second step of `mix entia.doctor --backup PATH`.
+The equivalent release API for the rehearsal is
 `{:ok, pending, objects} = EntiaDB.Migrator.check(backup_path, :my_app)`.
 The check opens its input read-only. It verifies checksums and decoding,
 applies the plan to a temporary copy, reopens it and retries the plan.

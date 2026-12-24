@@ -5,8 +5,8 @@
 - **[Catalog migrations](docs/migrations.md).** Generate, apply and inspect
   versioned files with Mix or use `EntiaDB.Migrator` on an open database.
   New fields can have constant lazy defaults. Pending files commit together
-  without rewriting objects. Rehearse a plan on a backup with
-  `mix entia.migrations.check --backup PATH`. Deploy a compatible engine
+  without rewriting objects. Validate a plan in memory with `mix entia.doctor`
+  and add `--backup PATH` to rehearse it against saved data. Deploy a compatible engine
   before migrating and keep it when rolling back application code.
 
 - **Memory.** The storage page cache is limited to 8 MiB. Objects already live

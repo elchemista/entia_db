@@ -29,6 +29,22 @@ defmodule EntiaDB.Migrator do
   @type source :: Path.t() | atom() | t()
 
   @doc """
+  Validate declarations together against an empty, in-memory catalog.
+
+  Returns `{:ok, file_count}`. Use `check/2` to also detect conflicts with
+  existing objects, catalog entries and checksums from a backup.
+  """
+  @spec validate(source()) :: {:ok, non_neg_integer()} | {:error, Error.t()}
+  def validate(source) do
+    with {:ok, plan} <- load(source) do
+      case EntiaDB.Native.execute(nil, :validate_migrations, plan.files) do
+        {:ok, _} = result -> result
+        {:error, details} -> {:error, Error.from_native(details)}
+      end
+    end
+  end
+
+  @doc """
   Rehearse a plan on a temporary copy of a standalone EntiaDB backup.
 
   Returns `{:ok, pending_files, objects_checked}`. The original stays read-only.
@@ -84,8 +100,16 @@ defmodule EntiaDB.Migrator do
   @doc "Read and parse a complete, ordered migration plan without opening a database."
   @spec load(source()) :: {:ok, t()} | {:error, Error.t()}
   def load(%__MODULE__{} = plan), do: {:ok, plan}
+  def load(source), do: read_plan(source, nil)
 
-  def load(source) do
+  @doc """
+  Load one migration with all earlier versions from its directory for validation.
+  Includes peers at the selected version so duplicates are still rejected.
+  """
+  @spec load_through(Path.t()) :: {:ok, t()} | {:error, Error.t()}
+  def load_through(path), do: read_plan(Path.dirname(path), Path.basename(path))
+
+  defp read_plan(source, through) do
     dir =
       if is_atom(source), do: Application.app_dir(source, "priv/entia/migrations"), else: source
 
@@ -93,30 +117,47 @@ defmodule EntiaDB.Migrator do
       dir
       |> File.ls!()
       |> Enum.filter(&String.ends_with?(&1, ".exs"))
+      |> through_version(through)
       |> Enum.sort()
       |> Enum.map(&parse_file(dir, &1))
 
     versions = Enum.map(files, &elem(&1, 0))
-    if versions != Enum.uniq(versions), do: raise(ArgumentError, "duplicate migration version")
-    {:ok, %__MODULE__{files: files}}
+
+    case versions -- Enum.uniq(versions) do
+      [] -> {:ok, %__MODULE__{files: files}}
+      [version | _] -> raise ArgumentError, "duplicate migration version #{version}"
+    end
   rescue
     e in [ArgumentError, File.Error, SyntaxError, TokenMissingError, MismatchedDelimiterError] ->
       {:error, %Error{code: :invalid_param, phase: :validate, message: Exception.message(e)}}
   end
 
-  defp parse_file(dir, file) do
-    case Regex.run(~r/\A([0-9]{14})_([a-z][a-z0-9_]*)\.exs\z/, file) do
-      [_, version, name] ->
-        path = Path.join(dir, file)
-        text = File.read!(path)
-        checksum = Base.encode16(:crypto.hash(:sha256, text), case: :lower)
-        ops = declarations(Code.string_to_quoted!(text, file: path))
-        if ops == [] or version == "00000000000000", do: invalid!(path)
-        {String.to_integer(version), name, checksum, Enum.map(ops, &operation(&1, path))}
+  defp through_version(files, nil), do: files
 
-      _ ->
-        raise ArgumentError, "expected YYYYMMDDhhmmss_name.exs, got #{file}"
+  defp through_version(files, file) do
+    {version, _} = filename!(file)
+    unless file in files, do: raise(ArgumentError, "migration file not found: #{file}")
+
+    Enum.filter(files, fn candidate ->
+      Regex.match?(~r/\A[0-9]{14}_/, candidate) and String.slice(candidate, 0, 14) <= version
+    end)
+  end
+
+  defp filename!(file) do
+    case Regex.run(~r/\A([0-9]{14})_([a-z][a-z0-9_]*)\.exs\z/, file) do
+      [_, version, name] -> {version, name}
+      _ -> raise ArgumentError, "expected YYYYMMDDhhmmss_name.exs, got #{file}"
     end
+  end
+
+  defp parse_file(dir, file) do
+    {version, name} = filename!(file)
+    path = Path.join(dir, file)
+    text = File.read!(path)
+    checksum = Base.encode16(:crypto.hash(:sha256, text), case: :lower)
+    ops = declarations(Code.string_to_quoted!(text, file: path))
+    if ops == [] or version == "00000000000000", do: invalid!(path)
+    {String.to_integer(version), name, checksum, Enum.map(ops, &operation(&1, path))}
   end
 
   defp declarations({:__block__, _, ops}), do: ops

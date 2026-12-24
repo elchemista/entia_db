@@ -3,7 +3,8 @@ use super::*;
 
 #[rustler::nif(schedule = "DirtyIo", name = "execute_nif")]
 pub(super) fn execute<'a>(env: Env<'a>, target: Term<'a>, action: Term<'a>, params: Term<'a>) -> Term<'a> {
-    let result = if action.decode::<Atom>().is_ok_and(|a| a == atoms::verify_backup()) {
+    let op = action.decode::<Atom>().ok();
+    let result = if op == Some(atoms::verify_backup()) {
         file_path(target).and_then(core::store::verify_backup).map(|info| {
             let mut m = Term::map_new(env);
             m = m.map_put(atoms::db_id(), format!("{:032x}", info.db_id)).unwrap();
@@ -13,17 +14,21 @@ pub(super) fn execute<'a>(env: Env<'a>, target: Term<'a>, action: Term<'a>, para
             m = m.map_put(atoms::compressed(), info.compressed).unwrap();
             (atoms::ok(), m).encode(env)
         })
-    } else if action.decode::<Atom>().is_ok_and(|a| a == atoms::check_migrations()) {
+    } else if op == Some(atoms::validate_migrations()) || op == Some(atoms::check_migrations()) {
         to_core(params, 0).and_then(|plan| {
             let core::Term::List(files) = plan else {
                 return Err(arg_error("expected migration files"));
             };
+            if op == Some(atoms::validate_migrations()) {
+                core::Database::validate_migrations(&files)?;
+                return Ok((atoms::ok(), files.len()).encode(env));
+            }
             let (count, objects) = core::Database::check_migrations(file_path(target)?, &files)?;
             Ok((atoms::ok(), count, objects).encode(env))
         })
     } else if let Ok(db) = target.decode::<ResourceArc<DbResource>>() {
         // Si misurano le azioni dell'applicazione, senza contare tick e letture di diagnostica.
-        if action.decode::<Atom>().is_ok() {
+        if op.is_some() {
             return reply(env, execute_db(env, &db, action, params));
         }
         let start = std::time::Instant::now();
