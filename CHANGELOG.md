@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **[Queries in EAL](docs/actions.md#queries).** `GET player WHERE guild = 1 AND
+  gold >= 100 ORDER BY gold DESC LIMIT 10` returns a list. `COUNT`, `SUM`, `MIN`,
+  `MAX` and `AVG` accept `WHERE`. `UPSERT`, `UPDATE … WHERE … SET` and
+  `DELETE … WHERE` write. A query uses the best index and fails with
+  `index_required` when none applies, unless it says `SCAN`. Commits detect
+  objects that entered or left a result. A missing field or a value of another
+  type never matches, and conditions that select everything by mistake are
+  rejected.
 - **[Catalog migrations](docs/migrations.md).** Generate, apply and inspect
   versioned files with Mix or use `EntiaDB.Migrator` on an open database.
   New fields can have constant lazy defaults. Pending files commit together

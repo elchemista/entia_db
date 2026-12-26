@@ -108,6 +108,8 @@ pub enum Output {
     None,
     Value(Value),
     Map(Vec<(String, Value)>),
+    /// Oggetti trovati da una query: chiave e campi.
+    Rows(Vec<(crate::Key, Arc<crate::value::Fields>)>),
     Ref(Arc<ObjectSnapshot>),
     /// Risposta di `VALIDATE`: parametri richiesti e loro uso.
     Validation {
@@ -137,6 +139,7 @@ pub struct Basis {
     pub epoch: u64,
     pub reads: Vec<(Identity, Option<u64>)>,
     pub groups: Vec<(Group, Vec<Identity>)>,
+    pub queries: Vec<members::MemberCheck>,
 }
 
 impl Basis {
@@ -159,6 +162,8 @@ pub struct PendingCommit {
     /// Membri dei gruppi letti (`FOR EACH`, riduzioni): un ingresso o
     /// un'uscita concorrente rende la proposta superata.
     group_reads: Vec<(Group, Vec<Identity>)>,
+    /// Query eseguite: anche chi entra o esce dal risultato la rende superata.
+    queries: Vec<members::MemberCheck>,
     changes: Vec<Change>,
     deleted: BTreeSet<Identity>,
     mail: Vec<(Identity, String, crate::value::Fields, i64)>,
@@ -274,6 +279,7 @@ pub enum WriteOp {
 struct Effects {
     reads: Vec<(Identity, Option<u64>)>,
     group_reads: Vec<(Group, Vec<Identity>)>,
+    queries: Vec<members::MemberCheck>,
     planned: Vec<crate::exec::Planned>,
     writes: BTreeMap<Identity, Option<Record>>,
     jobs: Vec<catalog::Job>,
@@ -288,6 +294,7 @@ impl Effects {
     fn take(mut tx: Tx<'_, crate::exec::Committed<'_>>) -> Effects {
         let reads = tx.take_reads();
         let group_reads = tx.take_group_reads();
+        let queries = tx.take_queries();
         let Tx {
             writes,
             jobs,
@@ -302,6 +309,7 @@ impl Effects {
         Effects {
             reads,
             group_reads,
+            queries,
             writes,
             jobs,
             deleted,
@@ -685,6 +693,7 @@ impl Database {
         let Effects {
             reads,
             group_reads,
+            queries,
             planned,
             writes,
             jobs,
@@ -735,6 +744,7 @@ impl Database {
                 epoch: self.working_epoch(),
                 reads: reads.clone(),
                 groups: group_reads.clone(),
+                queries: queries.clone(),
             };
             self.schedule_edits(planned, &mut edits)?;
             self.build_edits(&changes, &mut deleted, mail, &mut edits, grants)?;
@@ -794,6 +804,7 @@ impl Database {
             jobs,
             reads,
             group_reads,
+            queries,
             changes,
             deleted,
             mail,
@@ -866,7 +877,8 @@ impl Database {
                 .reads
                 .iter()
                 .all(|(id, version)| self.working_object(id).map(|r| r.version) == *version)
-            && basis.groups.iter().all(|(group, seen)| self.same_group(group, seen));
+            && basis.groups.iter().all(|(group, seen)| self.same_group(group, seen))
+            && basis.queries.iter().all(|query| self.check_members(query).is_ok());
         if current {
             Ok(())
         } else {
@@ -962,6 +974,7 @@ impl Database {
                 .group_reads
                 .iter()
                 .all(|(group, seen)| self.same_group(group, seen))
+            && pending.queries.iter().all(|query| self.check_members(query).is_ok())
     }
 
     fn finish_with(&mut self, plan: &Plan, pending: PendingCommit, grants: &Grants, edits: Edits) -> Result<Outcome> {
@@ -1157,9 +1170,11 @@ impl Database {
         crate::exec::Committed {
             objects: &self.objects,
             defaults: &self.behavior.defaults,
+            schemas: &self.behavior.schemas,
             overlay: self.overlay(),
             groups: &self.groups,
             views: &self.views,
+            revision: self.working_revision(),
         }
     }
 
@@ -1631,6 +1646,7 @@ impl Database {
             PendingOutput::None => Output::None,
             PendingOutput::Value(v) => Output::Value(v),
             PendingOutput::Map(m) => Output::Map(m),
+            PendingOutput::Rows(rows) => Output::Rows(rows),
             PendingOutput::Ref { identity, fields } => {
                 let record = match changes.iter().find(|c| c.identity == identity) {
                     Some(ch) => ch.after.as_ref().map(std::borrow::Cow::Borrowed),

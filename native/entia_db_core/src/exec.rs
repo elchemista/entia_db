@@ -3,12 +3,15 @@
 //! Le istruzioni vedono le scritture precedenti del blocco. Le modifiche
 //! restano nella transazione fino al commit: un errore le scarta tutte.
 
+mod query;
+
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::ast::*;
+use crate::db::members::{MemberCheck, Query};
 use crate::error::{Error, Phase, Result};
 use crate::snapshot::{project, ObjectSnapshot};
 use crate::subscription::Event;
@@ -55,6 +58,8 @@ impl ReadState for OneObject<'_> {
 
 pub type Params = BTreeMap<String, Param>;
 
+pub type Entries<'a> = Box<dyn Iterator<Item = (&'a Identity, &'a Record)> + 'a>;
+
 /// Stato confermato visibile all'esecutore.
 pub trait ReadState {
     fn object(&self, identity: &Identity) -> Option<&Record>;
@@ -68,6 +73,22 @@ pub trait ReadState {
     /// Ricalcola i gruppi a chiave e dinamici di un record scritto dalla
     /// transazione, come farà il commit.
     fn regroup(&self, _id: &Identity, _record: &mut Record) {}
+    /// Campi dichiarati del tipo, con il tipo di valore.
+    fn schema(&self, _ty: &str) -> Option<&BTreeMap<String, String>> {
+        None
+    }
+    /// Campi degli indici del tipo.
+    fn indexes(&self, _ty: &str) -> Vec<&[String]> {
+        Vec::new()
+    }
+    /// Oggetti confermati trovati da una lettura, nel suo ordine.
+    fn entries<'q>(&'q self, _ty: &'q str, _query: &'q Query) -> Result<Entries<'q>> {
+        Ok(Box::new(std::iter::empty()))
+    }
+    /// Revisione dello stato confermato.
+    fn revision(&self) -> u64 {
+        0
+    }
     fn parent(&self, _ty: &str, _family: &str) -> Option<(&str, &str)> {
         None
     }
@@ -91,17 +112,11 @@ impl ReadState for HashMap<Identity, Record> {
 pub struct Committed<'a> {
     pub objects: &'a HashMap<Identity, Record>,
     pub(crate) defaults: &'a HashMap<String, Fields>,
+    pub(crate) schemas: &'a HashMap<String, BTreeMap<String, String>>,
     pub(crate) overlay: Option<&'a crate::db::overlay::BatchOverlay>,
     pub groups: &'a HashMap<Group, Members>,
-    pub(crate) views: &'a dyn Classify,
-}
-
-/// Calcolo dei gruppi a chiave e dinamici, fornito dal database.
-pub(crate) trait Classify {
-    fn classify(&self, id: &Identity, before: Option<&Record>, record: &mut Record);
-    fn parent(&self, ty: &str, family: &str) -> Option<(&str, &str)>;
-    fn child_groups(&self, ty: &str) -> &[String];
-    fn nested(&self, ty: &str, family: &str) -> Option<(&str, Option<&str>)>;
+    pub(crate) views: &'a crate::db::views::Views,
+    pub(crate) revision: u64,
 }
 
 impl ReadState for Committed<'_> {
@@ -142,6 +157,22 @@ impl ReadState for Committed<'_> {
             .unwrap_or_default()
     }
 
+    fn schema(&self, ty: &str) -> Option<&BTreeMap<String, String>> {
+        self.schemas.get(ty)
+    }
+
+    fn indexes(&self, ty: &str) -> Vec<&[String]> {
+        self.views.indexes(ty)
+    }
+
+    fn entries<'q>(&'q self, ty: &'q str, query: &'q Query) -> Result<Entries<'q>> {
+        self.matching(ty, query)
+    }
+
+    fn revision(&self) -> u64 {
+        self.revision
+    }
+
     fn regroup(&self, id: &Identity, record: &mut Record) {
         self.views.classify(id, self.object(id), record);
     }
@@ -162,6 +193,7 @@ pub enum PendingOutput {
     None,
     Value(Value),
     Map(Vec<(String, Value)>),
+    Rows(Vec<(Key, Arc<Fields>)>),
     Ref {
         identity: Identity,
         fields: Option<Vec<String>>,
@@ -187,6 +219,11 @@ pub struct Tx<'a, S: ReadState> {
     reads: RefCell<BTreeMap<Identity, Option<u64>>>,
     /// Membri confermati dei gruppi visitati, validati come le letture.
     group_reads: RefCell<BTreeMap<Group, Vec<Identity>>>,
+    /// Query eseguite, validate come i gruppi visitati.
+    queries: RefCell<Vec<MemberCheck>>,
+    /// Oggetto esaminato da una query e regole di confronto del suo filtro.
+    row: RefCell<Option<Arc<query::Row>>>,
+    lenient: std::cell::Cell<bool>,
     /// Membri visitati da `FOR EACH` e riduzioni in tutta l'azione.
     visits: std::cell::Cell<usize>,
     /// Budget dell'azione: lavoro svolto e byte prodotti dalle espressioni.
@@ -219,6 +256,9 @@ impl<'a, S: ReadState> Tx<'a, S> {
             bindings: None,
             reads: RefCell::new(BTreeMap::new()),
             group_reads: RefCell::new(BTreeMap::new()),
+            queries: RefCell::new(Vec::new()),
+            row: RefCell::new(None),
+            lenient: std::cell::Cell::new(false),
             visits: std::cell::Cell::new(0),
             work: std::cell::Cell::new(0),
             bytes: std::cell::Cell::new(0),
@@ -329,6 +369,10 @@ impl<'a, S: ReadState> Tx<'a, S> {
     /// Gruppi visitati con i membri confermati visti.
     pub fn take_group_reads(&mut self) -> Vec<(Group, Vec<Identity>)> {
         std::mem::take(self.group_reads.get_mut()).into_iter().collect()
+    }
+
+    pub(crate) fn take_queries(&mut self) -> Vec<MemberCheck> {
+        std::mem::take(self.queries.get_mut())
     }
 
     fn committed_members(&self, group: &Group) -> Vec<Identity> {
@@ -618,6 +662,18 @@ impl<'a, S: ReadState> Tx<'a, S> {
         Ok(())
     }
 
+    fn values(&self, fields: &Assigns) -> Result<Vec<(String, Value)>> {
+        fields.iter().map(|(n, e)| Ok((n.clone(), self.eval(e)?))).collect()
+    }
+
+    fn assign(&mut self, identity: &Identity, values: Vec<(String, Value)>) -> Result<()> {
+        let map = Arc::make_mut(&mut self.write(identity)?.fields);
+        for (name, value) in values {
+            map.insert(name, value);
+        }
+        check_field_count(map)
+    }
+
     fn stmt(&mut self, kind: &StmtKind) -> Result<()> {
         self.charge(1)?;
         match kind {
@@ -660,16 +716,51 @@ impl<'a, S: ReadState> Tx<'a, S> {
             }
             StmtKind::Update { target, fields } => {
                 let identity = self.target(target)?;
-                let values = fields
-                    .iter()
-                    .map(|(n, e)| Ok((n.clone(), self.eval(e)?)))
-                    .collect::<Result<Vec<_>>>()?;
-                let record = self.write(&identity)?;
-                let map = Arc::make_mut(&mut record.fields);
-                for (n, v) in values {
-                    map.insert(n, v);
+                let values = self.values(fields)?;
+                self.assign(&identity, values)
+            }
+            StmtKind::Upsert { target, fields } => {
+                let identity = self.target(target)?;
+                let values = self.values(fields)?;
+                if self.read(&identity).is_some() {
+                    self.assign(&identity, values)
+                } else {
+                    self.put(&identity, values.into_iter().collect())
                 }
-                check_field_count(map)
+            }
+            StmtKind::Find { select, fields } => {
+                let rows = self.select(select, limits::MAX_QUERY_ROWS)?;
+                self.output = PendingOutput::Rows(
+                    rows.iter()
+                        .map(|row| {
+                            let fields = match fields {
+                                None => Arc::clone(&row.fields),
+                                names => Arc::new(project(&row.fields, names.as_deref())),
+                            };
+                            (row.id.id.clone(), fields)
+                        })
+                        .collect(),
+                );
+                Ok(())
+            }
+            StmtKind::UpdateAll { select, fields } => {
+                // Tutti i valori si calcolano prima di scrivere: il risultato
+                // non dipende dall'ordine degli oggetti.
+                let rows = self.select(select, limits::MAX_QUERY_ROWS)?;
+                let updates = rows
+                    .into_iter()
+                    .map(|row| {
+                        let id = row.id.clone();
+                        Ok((id, self.with_row(Some(row), false, |tx| tx.values(fields))?))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                updates
+                    .into_iter()
+                    .try_for_each(|(id, values)| self.assign(&id, values))
+            }
+            StmtKind::DeleteAll(select) => {
+                let rows = self.select(select, limits::MAX_QUERY_ROWS)?;
+                rows.iter().try_for_each(|row| self.delete_object(row.id.clone()))
             }
             StmtKind::Delete(target) => {
                 let identity = self.target(target)?;
@@ -957,7 +1048,7 @@ impl<'a, S: ReadState> Tx<'a, S> {
                 Param::Record(fields) => Ok(Some(Arc::clone(fields))),
                 _ => Ok(None),
             },
-            Target::Literal { .. } => Ok(None),
+            Target::Literal { .. } | Target::Row => Ok(None),
         }
     }
 
@@ -975,6 +1066,7 @@ impl<'a, S: ReadState> Tx<'a, S> {
                     format!("`${name}` is a read-only record: read its fields with `${name}.field`"),
                 )),
             },
+            Target::Row => Ok(self.row()?.id.clone()),
             Target::Literal { ty, id } => {
                 let key = Key::from_value(&self.eval(id)?)?;
                 Ok(Identity::new(ty.clone(), key))
@@ -1003,6 +1095,13 @@ impl<'a, S: ReadState> Tx<'a, S> {
                         ))
                     }
                 },
+                Expr::Field(f) if f.target == Target::Row => match self.row()?.fields.get(&f.field) {
+                    Some(v) => v.clone(),
+                    None if self.lenient.get() => Value::Null,
+                    None => {
+                        return Err(exec_err("missing_field", format!("field `{}` is missing", f.field)));
+                    }
+                },
                 Expr::Field(f) => {
                     if let Some(fields) = self.record(&f.target)? {
                         return fields
@@ -1025,6 +1124,7 @@ impl<'a, S: ReadState> Tx<'a, S> {
                 },
                 Expr::Not(a) => match self.eval(a)? {
                     Value::Bool(b) => Value::Bool(!b),
+                    Value::Null if self.lenient.get() => Value::Null,
                     other => {
                         return Err(exec_err(
                             "type_error",
@@ -1032,7 +1132,8 @@ impl<'a, S: ReadState> Tx<'a, S> {
                         ))
                     }
                 },
-                Expr::Neg(a) => arith(BinOp::Sub, &Value::Int(0), &self.eval(a)?)?,
+                Expr::Neg(a) => self.arith(BinOp::Sub, &Value::Int(0), &self.eval(a)?)?,
+                Expr::Bin(op @ (BinOp::And | BinOp::Or), a, b) if self.lenient.get() => self.logic(*op, a, b)?,
                 Expr::Bin(op @ (BinOp::And | BinOp::Or), a, b) => {
                     let left = self.boolean(a)?;
                     match (op, left) {
@@ -1040,6 +1141,12 @@ impl<'a, S: ReadState> Tx<'a, S> {
                         (BinOp::Or, true) => Value::Bool(true),
                         _ => Value::Bool(self.boolean(b)?),
                     }
+                }
+                Expr::Bin(op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), a, b)
+                    if self.lenient.get() =>
+                {
+                    let (x, y) = (self.eval(a)?, self.eval(b)?);
+                    self.known(*op, (a, &x), (b, &y)).map_or(Value::Null, Value::Bool)
                 }
                 Expr::Bin(op, a, b) => {
                     let (a, b) = (self.eval(a)?, self.eval(b)?);
@@ -1060,7 +1167,7 @@ impl<'a, S: ReadState> Tx<'a, S> {
                                 _ => ord.is_ge(),
                             })
                         }
-                        _ => arith(*op, &a, &b)?,
+                        _ => self.arith(*op, &a, &b)?,
                     }
                 }
                 Expr::Is(t, ty) => {
@@ -1074,6 +1181,14 @@ impl<'a, S: ReadState> Tx<'a, S> {
                     Value::Bool(self.in_group(&identity, &group))
                 }
                 Expr::Reduce { op, ty, field, group } => self.reduce(op, ty.as_deref(), field.as_deref(), group)?,
+                Expr::Aggregate { op, field, select } => {
+                    let rows = self.select(select, usize::MAX)?;
+                    let values = match field {
+                        None => vec![Value::Int(1); rows.len()],
+                        Some(f) => rows.iter().filter_map(|r| r.fields.get(f).cloned()).collect(),
+                    };
+                    fold(op, values)?
+                }
             };
         check_value(&v).map_err(|e| e.with_phase(Phase::Execute))?;
         self.charge_bytes(&v)?;
@@ -1097,51 +1212,64 @@ impl<'a, S: ReadState> Tx<'a, S> {
                 }
             }
         }
-        let numbers = || values.iter().filter(|v| matches!(v, Value::Int(_) | Value::Float(_)));
-        Ok(match op {
-            "count" => Value::Int(values.len() as i64),
-            "sum" | "avg" => {
-                let mut total = Value::Int(0);
-                for v in numbers() {
-                    total = arith(BinOp::Add, &total, v)?;
-                }
-                let n = numbers().count();
-                match (op, n) {
-                    ("sum", _) => total,
-                    (_, 0) => Value::Null,
-                    _ => Value::Float(as_f64(&total) / n as f64),
-                }
-            }
-            "min" | "max" => {
-                let mut best: Option<Value> = None;
-                // Un NULL o un booleano non si ordina: se fosse il primo
-                // membro nasconderebbe tutti gli altri valori.
-                for v in values.into_iter().filter(|v| v.lang_cmp(v).is_some()) {
-                    let better = match &best {
-                        None => true,
-                        Some(b) => v
-                            .lang_cmp(b)
-                            .is_some_and(|o| if op == "min" { o.is_lt() } else { o.is_gt() }),
-                    };
-                    if better {
-                        best = Some(v);
-                    }
-                }
-                best.unwrap_or(Value::Null)
-            }
-            _ => return Err(exec_err("invalid_ast", format!("unknown reduction `{op}`"))),
-        })
+        fold(op, values)
+    }
+
+    /// In un filtro un operando assente rende assente il risultato.
+    fn arith(&self, op: BinOp, a: &Value, b: &Value) -> Result<Value> {
+        if self.lenient.get() && (*a == Value::Null || *b == Value::Null) {
+            return Ok(Value::Null);
+        }
+        arith(op, a, b)
     }
 
     fn boolean(&self, e: &Expr) -> Result<bool> {
         match self.eval(e)? {
             Value::Bool(b) => Ok(b),
+            Value::Null if self.lenient.get() => Ok(false),
             other => Err(exec_err(
                 "type_error",
                 format!("expected a boolean, got {}", other.type_name()),
             )),
         }
     }
+}
+
+fn fold(op: &str, values: Vec<Value>) -> Result<Value> {
+    let numbers = || values.iter().filter(|v| matches!(v, Value::Int(_) | Value::Float(_)));
+    Ok(match op {
+        "count" => Value::Int(values.len() as i64),
+        "sum" | "avg" => {
+            let mut total = Value::Int(0);
+            for v in numbers() {
+                total = arith(BinOp::Add, &total, v)?;
+            }
+            let n = numbers().count();
+            match (op, n) {
+                ("sum", _) => total,
+                (_, 0) => Value::Null,
+                _ => Value::Float(as_f64(&total) / n as f64),
+            }
+        }
+        "min" | "max" => {
+            let mut best: Option<Value> = None;
+            // Un NULL o un booleano non si ordina: se fosse il primo
+            // membro nasconderebbe tutti gli altri valori.
+            for v in values.into_iter().filter(|v| v.lang_cmp(v).is_some()) {
+                let better = match &best {
+                    None => true,
+                    Some(b) => v
+                        .lang_cmp(b)
+                        .is_some_and(|o| if op == "min" { o.is_lt() } else { o.is_gt() }),
+                };
+                if better {
+                    best = Some(v);
+                }
+            }
+            best.unwrap_or(Value::Null)
+        }
+        _ => return Err(exec_err("invalid_ast", format!("unknown reduction `{op}`"))),
+    })
 }
 
 fn check_field_count(map: &Fields) -> Result<()> {

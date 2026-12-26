@@ -236,6 +236,9 @@ compare their outcomes before running one for real.
 | --- | --- |
 | Read selected fields | `GET vehicle("V6") FIELDS battery, condition` |
 | Read an immutable snapshot | `GET REF $vehicle FIELDS battery` |
+| Find objects | `GET vehicle WHERE hub = 5 AND battery >= 100 ORDER BY battery DESC LIMIT 10` |
+| Create or update | `UPSERT vehicle("V6") WITH status = "idle"` |
+| Change or delete what a filter finds | `UPDATE vehicle WHERE hub = 5 SET status = "idle"` · `DELETE offer WHERE expired = true` |
 | Change several fields | `UPDATE $vehicle SET status = "idle", battery = 500` |
 | Remove a field | `REMOVE $vehicle.note` |
 | Check membership | `REQUIRE $vehicle IN group company("A")` |
@@ -246,6 +249,43 @@ compare their outcomes before running one for real.
 | Delete an object | `DELETE vehicle("V6")` |
 | Visit the members of a group | `FOR EACH vehicle $v IN group company("A") DO SET $v.checked TO true END` |
 | Compute over a group | `RETURN SUM vehicle.battery IN group company("A") AS charge, COUNT IN group company("A") AS fleet` |
+
+### Query objects with EAL
+
+`GET` followed by a type returns a list. Each row is a map of fields with the
+object key under `"id"`. An empty result is `[]`.
+
+```elixir
+{:ok, :ok, _} = DB.index(db, :player, [:guild, :gold])
+
+{:ok, [%{"id" => 2, "gold" => 300, "name" => "Ada"} | _], _} =
+  DB.execute(db, """
+  GET player WHERE guild = $guild AND gold >= 100
+    ORDER BY gold DESC LIMIT 10 FIELDS name, gold
+  """, guild: 1)
+
+{:ok, total, _} = DB.execute(db, "RETURN SUM player.gold WHERE guild = 1 AND gold > 0")
+```
+
+A query must be served by an index, by `IN group g(k)`, by a condition on `id`,
+or be a plain `LIMIT` in key or index order. Otherwise it fails with
+`index_required`. Add `SCAN` to visit every object of the type:
+`GET player SCAN WHERE name = "Ada"`. See
+[Queries](actions.md#queries) for the rules on indexes, missing fields and limits.
+
+A missing field, a `nil` parameter or a value of another type never matches, not
+even with `!=`. Use `WHERE owner = null` to find objects without an owner. A
+query that is certainly a mistake, such as `DELETE player SCAN WHERE 1 = 1`, is
+rejected before it runs.
+
+`UPDATE` and `DELETE` accept the same clauses. Bare names in `SET` are fields of
+the object being changed:
+
+```elixir
+{:ok, nil, _} = DB.execute(db, "UPDATE player WHERE guild = 1 SET gold = gold + 5")
+{:ok, nil, _} = DB.execute(db, "DELETE player WHERE guild = 9")
+{:ok, nil, _} = DB.execute(db, "UPSERT player(7) WITH gold = 100, guild = 1")
+```
 
 ### Identity, version, and optimistic writes
 

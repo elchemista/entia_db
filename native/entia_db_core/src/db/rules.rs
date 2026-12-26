@@ -107,6 +107,7 @@ fn write_target(kind: &StmtKind) -> Vec<&Target> {
     match kind {
         StmtKind::Create { target, .. }
         | StmtKind::Update { target, .. }
+        | StmtKind::Upsert { target, .. }
         | StmtKind::Delete(target)
         | StmtKind::Join { target, .. }
         | StmtKind::Leave { target, .. }
@@ -134,7 +135,7 @@ fn self_only(e: &Expr) -> bool {
         Expr::InGroup(t, g) => target_ok(t) && self_only(&g.key),
         Expr::Not(a) | Expr::Neg(a) => self_only(a),
         Expr::Bin(_, a, b) => self_only(a) && self_only(b),
-        Expr::Reduce { .. } => false,
+        Expr::Reduce { .. } | Expr::Aggregate { .. } => false,
     }
 }
 

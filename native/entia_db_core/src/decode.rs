@@ -12,15 +12,22 @@
 //!          | {:join, target, group} | {:leave, target, group}
 //!          | {:move, target, group, group} | {:emit, name} | {:emit, name, assigns}
 //!          | {:return, [item]} | {:return_ref, target} | {:return_ref, target, [name]}
+//!          | {:upsert, target, assigns} | {:get, query} | {:get, query, [fields: [name]]}
+//!          | {:update, query, assigns} | {:delete, query}
+//! query   := {:query, type, clauses}
+//! clauses := [where: expr, in: group, order: name | {name, :asc | :desc},
+//!             limit: expr, scan: boolean]
 //! target  := {:param, name} | {:object, type, expr}
 //! field   := {:field, target, name}
+//!            ({:field, name} in una query: campo dell'oggetto esaminato)
 //! group   := {:group, name, expr}
 //! item    := expr | {:as, expr, name}
 //! assigns := [{name, expr}] | %{name => expr}
 //! opts    := %{fields: [name], ref: boolean} | [fields: [name], ref: boolean]
 //! expr    := scalare | {:lit, scalare} | {:param, name} | field | {:id, target}
 //!          | {:not, expr} | {:neg, expr} | {op, expr, expr} | {:is, target, type}
-//!          | {:exists, target} | {:in, target, group}
+//!          | {:exists, target} | {:in, target, group} | {:count, query}
+//!          | {:sum | :min | :max | :avg, query, name}
 //! op      := :== | :!= | :< | :<= | :> | :>= | :+ | :- | :* | :/ | :and | :or
 //! ```
 
@@ -117,6 +124,10 @@ pub fn scalar(term: &Term) -> Option<Value> {
     })
 }
 
+fn is_query(term: &Term) -> bool {
+    matches!(term, Term::Tuple(items) if items.first().is_some_and(|t| t.is_atom("query")))
+}
+
 struct Decoder {
     depth: usize,
 }
@@ -193,6 +204,30 @@ impl Decoder {
                 fields: Vec::new(),
             },
             ("create", 3) => StmtKind::Create {
+                target: self.target(&items[1], &p(1))?,
+                fields: self.assigns(&items[2], &p(2))?,
+            },
+            ("get", 2 | 3) if is_query(&items[1]) => {
+                let mut fields = None;
+                if let Some(opts) = items.get(2) {
+                    for (k, v) in pairs(opts, &p(2))? {
+                        match k.as_name() {
+                            Some("fields") => fields = Some(name_list(v, &p(2))?),
+                            _ => return Err(invalid(&p(2), "unknown GET option for a query")),
+                        }
+                    }
+                }
+                StmtKind::Find {
+                    select: self.select(&items[1], &p(1))?,
+                    fields,
+                }
+            }
+            ("update", 3) if is_query(&items[1]) => StmtKind::UpdateAll {
+                select: self.select(&items[1], &p(1))?,
+                fields: self.assigns(&items[2], &p(2))?,
+            },
+            ("delete", 2) if is_query(&items[1]) => StmtKind::DeleteAll(self.select(&items[1], &p(1))?),
+            ("upsert", 3) => StmtKind::Upsert {
                 target: self.target(&items[1], &p(1))?,
                 fields: self.assigns(&items[2], &p(2))?,
             },
@@ -301,6 +336,37 @@ impl Decoder {
         })
     }
 
+    fn select(&mut self, term: &Term, path: &str) -> Result<Box<Select>> {
+        let [_, ty, clauses] = tuple(term, path)? else {
+            return Err(invalid(path, "expected {:query, type, clauses}"));
+        };
+        let mut select = Box::new(Select::all(name(ty, &format!("{path}[1]"))?));
+        let at = format!("{path}[2]");
+        let mut seen = std::collections::BTreeSet::new();
+        for (k, v) in pairs(clauses, &at)? {
+            if !seen.insert(k.as_name()) {
+                return Err(Error::new("duplicate_argument", Phase::Parse, "query clause given twice").at_path(&at));
+            }
+            match (k.as_name(), v) {
+                (Some("where"), v) => select.filter = Some(self.expr(v, &at)?),
+                (Some("in"), v) => select.group = Some(self.group(v, &at)?),
+                (Some("limit"), v) => select.limit = Some(self.expr(v, &at)?),
+                (Some("scan"), Term::Bool(scan)) => select.scan = *scan,
+                (Some("order"), Term::Tuple(order)) => {
+                    select.order = match order.as_slice() {
+                        [field, dir] if matches!(dir.as_name(), Some("asc" | "desc")) => {
+                            Some((name(field, &at)?, dir.as_name() == Some("desc")))
+                        }
+                        _ => return Err(invalid(&at, "expected {name, :asc | :desc}")),
+                    }
+                }
+                (Some("order"), field) => select.order = Some((name(field, &at)?, false)),
+                _ => return Err(invalid(&at, "unknown query clause")),
+            }
+        }
+        Ok(select)
+    }
+
     fn return_item(&mut self, term: &Term, path: &str) -> Result<ReturnItem> {
         if let Term::Tuple(items) = term {
             if let [tag, expr, n] = items.as_slice() {
@@ -389,6 +455,27 @@ impl Decoder {
         Ok(match (tag, items.len()) {
             ("lit", 2) => Expr::Lit(scalar(&items[1]).ok_or_else(|| invalid(&p(1), "expected a scalar literal"))?),
             ("param", 2) => Expr::Param(name(&items[1], &p(1))?),
+            ("field", 2) => {
+                let field = name(&items[1], &p(1))?;
+                if field == "id" {
+                    Expr::Id(Target::Row)
+                } else {
+                    Expr::Field(FieldRef {
+                        target: Target::Row,
+                        field,
+                    })
+                }
+            }
+            ("count", 2) if is_query(&items[1]) => Expr::Aggregate {
+                op: tag.to_string(),
+                field: None,
+                select: self.select(&items[1], &p(1))?,
+            },
+            ("sum" | "min" | "max" | "avg", 3) if is_query(&items[1]) => Expr::Aggregate {
+                op: tag.to_string(),
+                field: Some(name(&items[2], &p(2))?),
+                select: self.select(&items[1], &p(1))?,
+            },
             ("field", 3) => {
                 let target = self.target(&items[1], &p(1))?;
                 let field = name(&items[2], &p(2))?;

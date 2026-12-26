@@ -438,6 +438,33 @@ const KEYWORDS: &[&str] = &[
     "EXIT", "EVENTS", "EVENT", "RULE", "DO", "DROP", "DEFINE", "WHEN", "LINK", "UNLINK",
 ];
 
+const CLAUSES: &[&str] = &["WHERE", "ORDER", "LIMIT", "SCAN", "FIELDS", "SET", "DESC", "ASC"];
+
+/// Parole con cui può cominciare l'istruzione dopo una query, o chiudersi il
+/// blocco o l'espressione che la contiene.
+const STATEMENTS: &[&str] = &[
+    "END", "REQUIRE", "CREATE", "UPSERT", "GET", "UPDATE", "DELETE", "SET", "REMOVE", "INCREASE", "DECREASE", "LINK",
+    "UNLINK", "JOIN", "LEAVE", "MOVE", "SCHEDULE", "CANCEL", "FOR", "SEND", "EMIT", "RETURN", "AS",
+];
+
+/// Le due parole differiscono per una lettera o uno scambio?
+fn close(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let head = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[head..], &b[head..]);
+    let tail = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[..a.len() - tail], &b[..b.len() - tail]);
+    (a.len() <= 1 && b.len() <= 1) || (a.len() == 2 && b.len() == 2 && a[0] == b[1] && a[1] == b[0])
+}
+
+/// Clausole proprie dell'istruzione che contiene una query.
+#[derive(Clone, Copy, PartialEq)]
+enum Clauses {
+    Get,
+    Update,
+    Delete,
+}
+
 struct Parser {
     toks: Vec<Token>,
     i: usize,
@@ -449,6 +476,8 @@ struct Parser {
     nesting: Nesting,
     /// Operatori binari annidati nell'ultima espressione letta.
     height: usize,
+    /// Dentro una query: un nome da solo è un campo dell'oggetto esaminato.
+    row: bool,
     /// Testo sorgente, per conservare le condizioni `REQUIRE` di `SCHEDULE`.
     src: String,
 }
@@ -463,6 +492,7 @@ impl Parser {
             loops: 0,
             nesting,
             height: 0,
+            row: false,
             src: src.to_string(),
         })
     }
@@ -896,6 +926,14 @@ impl Parser {
                 };
                 StmtKind::Create { target, fields }
             }
+            "GET" if *self.peek() == Tok::Star => {
+                return Err(self.err("every field is returned by default: use `GET type WHERE …`"));
+            }
+            "GET" if self.at_type() && !self.at_kw("REF") => {
+                let mut fields = None;
+                let select = self.select(&mut fields, &mut None, Clauses::Get)?;
+                StmtKind::Find { select, fields }
+            }
             "GET" => {
                 let as_ref = self.eat_kw("REF");
                 let target = self.target()?;
@@ -906,6 +944,23 @@ impl Parser {
                 };
                 StmtKind::Get { target, fields, as_ref }
             }
+            "UPSERT" => {
+                let target = self.target()?;
+                self.expect_kw("WITH")?;
+                StmtKind::Upsert {
+                    target,
+                    fields: self.assigns()?,
+                }
+            }
+            "UPDATE" if self.at_type() => {
+                let mut set = None;
+                let select = self.select(&mut None, &mut set, Clauses::Update)?;
+                match set {
+                    Some(fields) => StmtKind::UpdateAll { select, fields },
+                    None => return Err(self.err("expected `SET`")),
+                }
+            }
+            "DELETE" if self.at_type() => StmtKind::DeleteAll(self.select(&mut None, &mut None, Clauses::Delete)?),
             "UPDATE" => {
                 let target = self.target()?;
                 self.expect_kw("SET")?;
@@ -1083,13 +1138,134 @@ impl Parser {
             }
             _ => {
                 self.back();
-                return Err(self.err("expected a statement"));
+                return Err(self.err(match kw.as_str() {
+                    "SELECT" | "FIND" => "expected a statement: read with `GET type WHERE … FIELDS …`",
+                    "INSERT" | "REPLACE" | "MERGE" | "PUT" => {
+                        "expected a statement: write with `CREATE type(id) WITH …` or `UPSERT type(id) WITH …`"
+                    }
+                    _ => "expected a statement",
+                }));
             }
         };
+        if matches!(kw.as_str(), "GET" | "UPDATE" | "DELETE" | "UPSERT") {
+            self.check_object_end()?;
+        }
         Ok(Stmt {
             kind,
             loc: Loc::Text(pos),
         })
+    }
+
+    /// Il token corrente è il nome di un tipo, non un oggetto `tipo(id)`?
+    fn at_type(&self) -> bool {
+        matches!(self.peek(), Tok::Ident(_)) && !self.at_object()
+    }
+
+    fn at_object(&self) -> bool {
+        match self.peek() {
+            Tok::Ident(_) if *self.peek_at(1) == Tok::LParen => true,
+            Tok::Ident(w) => {
+                w.eq_ignore_ascii_case("ACTOR")
+                    && matches!(self.peek_at(1), Tok::Ident(_))
+                    && *self.peek_at(2) == Tok::LParen
+            }
+            _ => false,
+        }
+    }
+
+    /// Esegue `parse` con i nomi soli letti come campi dell'oggetto esaminato.
+    fn in_row<T>(&mut self, parse: fn(&mut Self) -> Result<T>) -> Result<T> {
+        let outer = std::mem::replace(&mut self.row, true);
+        let out = parse(self);
+        self.row = outer;
+        out
+    }
+
+    /// Dopo una query può seguire solo la fine o un'altra istruzione. Per gli
+    /// errori comuni il messaggio dice come scrivere la frase.
+    fn check_query_end(&self, select: &Select) -> Result<()> {
+        let word = match self.peek() {
+            Tok::Comma if select.order.is_some() => return Err(self.err("ORDER BY takes one field")),
+            Tok::Comma => return Err(self.err("join conditions with `AND`")),
+            Tok::Dot => return Err(self.err(format!("write a field of `{}` without its type", select.ty))),
+            Tok::Ident(w) => w.to_ascii_uppercase(),
+            _ => return Ok(()),
+        };
+        let hint = match word.as_str() {
+            "FROM" => format!("use `GET type FIELDS {}`", select.ty),
+            "IS" => "use `= null` or `!= null`".into(),
+            "BETWEEN" => "use `a >= low AND a <= high`".into(),
+            "LIKE" | "ILIKE" => "text patterns are not supported".into(),
+            "GROUP" | "HAVING" => "use `DEFINE AGGREGATE` to group".into(),
+            "OFFSET" => "continue with `WHERE id > $last ORDER BY id LIMIT n`".into(),
+            "NOT" => "`NOT` goes before the whole condition".into(),
+            _ if STATEMENTS.contains(&word.as_str()) => return Ok(()),
+            _ => match CLAUSES.iter().find(|c| close(&word, c)) {
+                Some(clause) => format!("did you mean `{clause}`?"),
+                None => return Ok(()),
+            },
+        };
+        Err(self.err(hint))
+    }
+
+    /// Una clausola di query dopo un singolo oggetto sarebbe ignorata.
+    fn check_object_end(&self) -> Result<()> {
+        if ["WHERE", "SCAN", "ORDER", "LIMIT"].iter().any(|c| self.at_kw(c)) {
+            return Err(self.err("this statement names one object: use the type without `(id)` for a query"));
+        }
+        Ok(())
+    }
+
+    /// `tipo` e le clausole ammesse, in qualsiasi ordine.
+    fn select(
+        &mut self,
+        fields: &mut Option<Vec<String>>,
+        set: &mut Option<Assigns>,
+        allowed: Clauses,
+    ) -> Result<Box<Select>> {
+        let mut select = Box::new(Select::all(self.name("an object type")?));
+        loop {
+            let pos = self.pos();
+            let once = |given: bool, clause: &str| if given { Err(dup(clause, pos)) } else { Ok(()) };
+            if self.eat_kw("IN") {
+                if *self.peek() == Tok::LParen {
+                    return Err(self.err("a list is not supported: use `a = 1 OR a = 2` with SCAN, or DB.find_many"));
+                }
+                once(select.group.is_some(), "IN")?;
+                select.group = Some(self.group()?);
+            } else if self.eat_kw("SCAN") {
+                once(select.scan, "SCAN")?;
+                select.scan = true;
+            } else if self.eat_kw("WHERE") {
+                once(select.filter.is_some(), "WHERE")?;
+                select.filter = Some(self.in_row(Self::expr)?);
+            } else if self.eat_kw("ORDER") {
+                once(select.order.is_some(), "ORDER BY")?;
+                self.expect_kw("BY")?;
+                let field = self.name("a field name")?;
+                let descending = self.eat_kw("DESC");
+                if !descending {
+                    self.eat_kw("ASC");
+                }
+                select.order = Some((field, descending));
+            } else if self.eat_kw("LIMIT") {
+                once(select.limit.is_some(), "LIMIT")?;
+                select.limit = Some(self.expr()?);
+            } else if allowed == Clauses::Get && self.eat_kw("FIELDS") {
+                once(fields.is_some(), "FIELDS")?;
+                let names = self.name_list()?;
+                if names.iter().any(|n| CLAUSES.iter().any(|c| n.eq_ignore_ascii_case(c))) {
+                    return Err(self.err("a clause follows a comma: remove the last `,`"));
+                }
+                *fields = Some(names);
+            } else if allowed == Clauses::Update && set.is_none() && self.eat_kw("SET") {
+                // Un secondo `SET` è l'istruzione successiva del blocco.
+                *set = Some(self.in_row(Self::assigns)?);
+            } else {
+                self.check_query_end(&select)?;
+                return Ok(select);
+            }
+        }
     }
 
     fn return_item(&mut self) -> Result<ReturnItem> {
@@ -1420,7 +1596,8 @@ impl Parser {
             }
             Tok::Ident(w)
                 if ["SUM", "COUNT", "MIN", "MAX", "AVG"].contains(&w.to_ascii_uppercase().as_str())
-                    && !matches!(self.peek_at(1), Tok::LParen | Tok::Dot) =>
+                    && !matches!(self.peek_at(1), Tok::LParen | Tok::Dot)
+                    && (!self.row || matches!(self.peek_at(1), Tok::Ident(_))) =>
             {
                 self.next();
                 let op = w.to_ascii_lowercase();
@@ -1440,13 +1617,37 @@ impl Parser {
                 if op != "count" && field.is_none() {
                     return Err(self.err(format!("{} needs a field", op.to_ascii_uppercase())));
                 }
-                self.expect_kw("IN")?;
-                Ok(Expr::Reduce {
-                    op,
-                    ty,
-                    field,
-                    group: Box::new(self.group()?),
-                })
+                if ty.is_none() && (self.at_kw("WHERE") || self.at_kw("SCAN")) {
+                    let op = op.to_ascii_uppercase();
+                    return Err(self.err(format!("a query needs an object type: `{op} type.field WHERE …`")));
+                }
+                let group = if ty.is_some() && (self.at_kw("WHERE") || self.at_kw("SCAN")) {
+                    None
+                } else {
+                    self.expect_kw("IN")?;
+                    Some(self.group()?)
+                };
+                let scan = self.eat_kw("SCAN");
+                let filtered = self.eat_kw("WHERE");
+                match (ty, group) {
+                    (ty, Some(group)) if !scan && !filtered => Ok(Expr::Reduce {
+                        op,
+                        ty,
+                        field,
+                        group: Box::new(group),
+                    }),
+                    (Some(ty), group) => Ok(Expr::Aggregate {
+                        op,
+                        field,
+                        select: Box::new(Select {
+                            group,
+                            scan,
+                            filter: if filtered { Some(self.in_row(Self::expr)?) } else { None },
+                            ..Select::all(ty)
+                        }),
+                    }),
+                    (None, _) => Err(self.err("a filtered reduction needs an object type")),
+                }
             }
             Tok::Ident(w) if w.eq_ignore_ascii_case("EXISTS") => {
                 self.next();
@@ -1455,9 +1656,33 @@ impl Parser {
             Tok::Param(_) | Tok::Ident(_) => {
                 if let Tok::Ident(w) = self.peek() {
                     let upper = w.to_ascii_uppercase();
-                    if KEYWORDS.contains(&upper.as_str()) && *self.peek_at(1) != Tok::LParen {
+                    // `group = 1` in una query: il confronto rende univoco il nome.
+                    let compared = self.row
+                        && matches!(
+                            self.peek_at(1),
+                            Tok::Eq | Tok::Ne | Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge
+                        );
+                    if KEYWORDS.contains(&upper.as_str()) && *self.peek_at(1) != Tok::LParen && !compared {
                         return Err(self.err("expected an expression"));
                     }
+                }
+                if self.row && self.at_type() {
+                    let compared = matches!(
+                        self.peek_at(1),
+                        Tok::Eq | Tok::Ne | Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge
+                    );
+                    if !compared && CLAUSES.iter().any(|c| self.at_kw(c)) {
+                        return Err(self.err("expected an expression"));
+                    }
+                    let field = self.name("a field name")?;
+                    return Ok(if field == "id" {
+                        Expr::Id(Target::Row)
+                    } else {
+                        Expr::Field(FieldRef {
+                            target: Target::Row,
+                            field,
+                        })
+                    });
                 }
                 let target = self.target()?;
                 self.target_suffix(target)
@@ -1485,7 +1710,7 @@ impl Parser {
         }
         match target {
             Target::Param(name) => Ok(Expr::Param(name)),
-            Target::Literal { .. } => {
+            Target::Literal { .. } | Target::Row => {
                 Err(self.err("an object cannot be used as a value; use `.field`, `.id`, `IS` or `IN group`"))
             }
         }

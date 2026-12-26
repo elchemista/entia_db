@@ -41,6 +41,7 @@ pub fn validate(mut action: Action, instance: u64) -> Result<Plan> {
     let mut v = Validator {
         params: BTreeMap::new(),
         locals: Vec::new(),
+        row: false,
         count: 0,
     };
     let mut results = 0;
@@ -80,6 +81,8 @@ struct Validator {
     params: BTreeMap<String, ParamUse>,
     /// Variabili di `FOR EACH` visibili: non sono parametri dell'azione.
     locals: Vec<String>,
+    /// Dentro una query: `Target::Row` è legato all'oggetto esaminato.
+    row: bool,
     /// Istruzioni annidate contate contro il limite dell'azione.
     count: usize,
 }
@@ -129,7 +132,25 @@ impl Validator {
     fn stmt(&mut self, kind: &mut StmtKind) -> Result<()> {
         match kind {
             StmtKind::Require(e) => self.expr(e),
-            StmtKind::Create { target, fields } | StmtKind::Update { target, fields } => {
+            StmtKind::Find { select, fields } => {
+                self.select(select)?;
+                match fields {
+                    Some(f) => unique_names(f.iter(), "field"),
+                    None => Ok(()),
+                }
+            }
+            StmtKind::UpdateAll { select, fields } => {
+                self.select(select)?;
+                self.row = true;
+                let checked = self.assigns(fields, "field", false);
+                self.row = false;
+                checked?;
+                fields.iter().try_for_each(|(_, e)| crate::lint::assignment(e))
+            }
+            StmtKind::DeleteAll(select) => self.select(select),
+            StmtKind::Create { target, fields }
+            | StmtKind::Update { target, fields }
+            | StmtKind::Upsert { target, fields } => {
                 self.target(target)?;
                 self.assigns(fields, "field", false)
             }
@@ -279,8 +300,43 @@ impl Validator {
         Ok(())
     }
 
+    fn select(&mut self, select: &Select) -> Result<()> {
+        if self.row {
+            return Err(Error::new(
+                "invalid_ast",
+                Phase::Validate,
+                "a query cannot contain another query",
+            ));
+        }
+        check_name_len(&select.ty, "type name")?;
+        if let Some(group) = &select.group {
+            self.group(group)?;
+        }
+        if let Some((field, _)) = &select.order {
+            check_name_len(field, "field name")?;
+        }
+        if let Some(limit) = &select.limit {
+            self.expr(limit)?;
+            crate::lint::limit(limit)?;
+        }
+        if let Some(filter) = &select.filter {
+            self.row = true;
+            let checked = self.expr(filter);
+            self.row = false;
+            checked?;
+            crate::lint::filter(filter)?;
+        }
+        Ok(())
+    }
+
     fn target(&mut self, target: &Target) -> Result<()> {
         match target {
+            Target::Row if self.row => Ok(()),
+            Target::Row => Err(Error::new(
+                "invalid_ast",
+                Phase::Validate,
+                "a field without an object is valid only inside a query",
+            )),
             Target::Param(p) => self.param(p, ParamUse::Object),
             Target::Literal { ty, id } => {
                 // `ACTOR nome(chiave)` arriva con il prefisso interno degli attori.
@@ -321,6 +377,12 @@ impl Validator {
             Expr::InGroup(t, g) => {
                 self.target(t)?;
                 self.group(g)
+            }
+            Expr::Aggregate { field, select, .. } => {
+                if let Some(field) = field {
+                    check_name_len(field, "field name")?;
+                }
+                self.select(select)
             }
             Expr::Reduce { ty, field, group, .. } => {
                 for name in ty.iter().chain(field) {

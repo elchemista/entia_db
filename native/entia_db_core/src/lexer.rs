@@ -209,6 +209,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
             ('<', _) => (Tok::Lt, 1),
             ('>', Some('=')) => (Tok::Ge, 2),
             ('>', _) => (Tok::Gt, 1),
+            ('\'', _) => return Err(syntax("strings use double quotes, found `'`", pos)),
+            ('&' | '|', _) => return Err(syntax(format!("use `AND` or `OR`, found `{c}`"), pos)),
             _ => return Err(syntax(format!("unexpected character `{c}`"), pos)),
         };
         for _ in 0..width {

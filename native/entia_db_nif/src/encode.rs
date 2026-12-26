@@ -160,6 +160,17 @@ pub(super) fn encode_output<'a>(env: Env<'a>, out: &core::Output) -> Term<'a> {
         core::Output::None => atoms::nil().encode(env),
         core::Output::Value(v) => encode_value(env, v),
         core::Output::Map(m) => encode_pairs(env, m.iter().map(|(k, v)| (k, v))),
+        core::Output::Rows(rows) => {
+            let rows: Vec<Term> = rows
+                .iter()
+                .map(|(key, fields)| {
+                    let id = key.to_value();
+                    let fields = fields.iter().map(|(k, v)| (AsRef::<str>::as_ref(k), v));
+                    encode_pairs(env, std::iter::once(("id", &id)).chain(fields))
+                })
+                .collect();
+            rows.encode(env)
+        }
         core::Output::Ref(r) => encode_ref(env, r),
         core::Output::Validation { params } => {
             let mut map = Term::map_new(env);

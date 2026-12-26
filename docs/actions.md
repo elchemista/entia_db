@@ -212,6 +212,9 @@ accepts `{:atomic, statements}`, `{:atomic, :strongest, statements}` and
 | --- | --- |
 | Identity | `CREATE fleet("F6") WITH fuel = 500, status = "idle"` · `DELETE $ship` |
 | Read | `GET fleet("F6")` · `GET fleet("F6") FIELDS fuel, health` · `GET REF $ship FIELDS fuel` |
+| Query | `GET fleet WHERE status = "idle" AND fuel > $min ORDER BY fuel DESC LIMIT 10 FIELDS fuel` |
+| Bulk change | `UPDATE fleet WHERE status = "idle" SET fuel = fuel + 1` · `DELETE fleet WHERE fuel = 0` |
+| Create or update | `UPSERT fleet("F6") WITH fuel = 500` |
 | State | `UPDATE $ship SET fuel = 1, status = "idle"` · `SET $ship.status TO "moving"` · `REMOVE $ship.note` · `INCREASE $ship.fuel BY 10` · `DECREASE $ship.fuel BY $cost` |
 | Membership | `JOIN $ship TO group sector(12)` · `LEAVE $ship FROM group sector(12)` · `MOVE $ship FROM group sector($from) TO group sector($to)` |
 | Control | `REQUIRE expression` · `EMIT "name" WITH field = expression` |
@@ -239,6 +242,65 @@ objects read: if a member joins or leaves before the commit, the action runs
 again on the current state. One action visits at most 4,096 members in all.
 `ACTOR name(key)` is a recipient for `SEND`.
 
+### Queries
+
+```text
+GET    <type> [clauses] [FIELDS <field>, …]
+UPDATE <type> [clauses] SET <field> = <expression>, …
+DELETE <type> [clauses]
+COUNT  <type> [IN group g(k)] [SCAN] WHERE …       SUM | MIN | MAX | AVG <type>.<field> …
+clauses = IN group g(k) | SCAN | WHERE <condition> | ORDER BY <field> [ASC | DESC] | LIMIT <n>
+```
+
+Clauses can appear in any order, each at most once. `COUNT` and the other
+reductions are expressions and take only `IN`, `SCAN` and `WHERE`. A type
+followed by `(` is still a single object: `GET fleet("F6")`.
+
+**Fields.** Inside `WHERE` and `SET` a bare name is a field of the object being
+examined and `id` is its key. In `SET` a missing field is an error, as in any
+other statement.
+
+**Unknown comparisons.** `WHERE` uses the three-valued logic of SQL. A comparison
+is *unknown* when a field is missing or `null`, when a parameter is `null`, or
+when the two values have different types. `NOT` keeps it unknown, and an object
+is selected only if the condition is true. So `status != "idle"` leaves out
+objects without `status`, and a misspelled field or a missing pair of quotes
+selects nothing, even in `DELETE … WHERE NOT …`. To test for absence write the
+literal: `status = null` or `status != null`.
+
+**Checks before running.** The engine rejects queries that cannot mean what they
+say: a `WHERE` that reads no field, a constant condition (`1 = 1`, `OR true`), a
+value compared with itself, `> null`, a number compared with a quoted string,
+`SET a = true AND b = 5` instead of a comma, or an invalid `LIMIT`. For a type
+with a schema, a value that does not match the declared type of a field is a
+`type_error`. Syntax errors suggest the EAL form for common SQL habits.
+
+**Indexes.** The engine reads the top-level `AND` terms that compare a field
+with a value, then picks the index with the most equalities, then a range, then
+the requested order. The whole filter is checked on every candidate, so the
+index never changes the result. A composite index leaves out objects that lack
+one of its fields. It is used only when the query constrains or sorts by all of
+them: an index on `[guild, gold]` serves `guild = 1 AND gold > 5`, not
+`guild = 1`. `OR`, `NOT`, `!=` and `= null` do not use an index. Without an index, a
+group, a condition on `id`, or a `LIMIT` in key or index order, the query fails
+with `index_required` unless it says `SCAN`.
+
+**Order.** The default order is by key. `ORDER BY field` returns only the
+objects that have the field, as an index does. Equal values follow the key, in
+the same direction.
+
+**Limits.** A query returns or changes at most 4,096 objects, and `IN group`
+visits at most 4,096 members. A larger result is an error, never a truncated
+list. A `LIMIT` in index order stops reading as soon as it is satisfied. Every
+visited object counts toward the work budget below.
+
+**Transactions.** A query sees the earlier writes of its block. `UPDATE`
+computes all the new values before writing. At commit the engine checks that
+the part of the index or type that was read is unchanged. If an object entered,
+left or changed there, the action runs again on the current state. Queries
+cannot be nested. Joins and grouping belong to groups, relations and
+`DEFINE AGGREGATE`.
+
 EAL describes data and simple reactions. Behaviour, simulations and
 algorithms belong in the application (Elixir): iteration and reductions are
 for small, bounded operations.
@@ -261,6 +323,12 @@ WATCH EVENTS "fleet_departed"
 `WATCH` accepts only literals. `WHERE` compares a field with a value.
 `RETURN` chooses the delivered fields, while `id` is always part of the row.
 `ON` limits the event kinds.
+
+In the structured AST a query is `{:query, type, clauses}`, with the clauses
+`where:`, `in:`, `order: {name, :asc | :desc}`, `limit:` and `scan: true`, and
+`{:field, name}` is a field of the examined object. For example
+`{:get, {:query, "fleet", where: {:==, {:field, "status"}, "idle"}}, fields: ["fuel"]}`,
+`{:delete, query}`, `{:count, query}` or `{:sum, query, "fuel"}`.
 
 The structured AST uses tuples with string or atom names, inside the
 envelope `{:eal, 1, action}`. The full grammar is in

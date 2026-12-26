@@ -73,6 +73,7 @@ pub const CODES: &[&str] = &[
     "storage_uncertain",
     "overloaded",
     "unsupported_format",
+    "index_required",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

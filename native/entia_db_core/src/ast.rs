@@ -65,6 +65,35 @@ pub enum Target {
     Param(String),
     /// `fleet("F6")` o `fleet($id)`.
     Literal { ty: String, id: Box<Expr> },
+    /// L'oggetto esaminato da una query: `gold` dentro `WHERE` o `SET`.
+    Row,
+}
+
+/// `tipo [IN group g(k)] [SCAN] [WHERE filtro] [ORDER BY campo [DESC]]
+/// [LIMIT n]`: gli oggetti di un tipo scelti da una condizione.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Select {
+    pub ty: String,
+    pub group: Option<GroupRef>,
+    /// Ammette di visitare tutto il tipo se nessun indice serve la query.
+    pub scan: bool,
+    pub filter: Option<Expr>,
+    /// Campo (o `id`) e verso decrescente. Senza, l'ordine è per `id`.
+    pub order: Option<(String, bool)>,
+    pub limit: Option<Expr>,
+}
+
+impl Select {
+    pub fn all(ty: String) -> Select {
+        Select {
+            ty,
+            group: None,
+            scan: false,
+            filter: None,
+            order: None,
+            limit: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -99,11 +128,26 @@ pub enum StmtKind {
         fields: Option<Vec<String>>,
         as_ref: bool,
     },
+    /// `GET tipo … [FIELDS …]`: la lista degli oggetti trovati.
+    Find {
+        select: Box<Select>,
+        fields: Option<Vec<String>>,
+    },
     Update {
         target: Target,
         fields: Assigns,
     },
+    /// Aggiorna i campi indicati oppure crea l'oggetto.
+    Upsert {
+        target: Target,
+        fields: Assigns,
+    },
+    UpdateAll {
+        select: Box<Select>,
+        fields: Assigns,
+    },
     Delete(Target),
+    DeleteAll(Box<Select>),
     Set {
         field: FieldRef,
         value: Expr,
@@ -171,7 +215,7 @@ impl StmtKind {
     pub fn produces_result(&self) -> bool {
         matches!(
             self,
-            StmtKind::Get { .. } | StmtKind::Return(_) | StmtKind::ReturnRef { .. }
+            StmtKind::Get { .. } | StmtKind::Find { .. } | StmtKind::Return(_) | StmtKind::ReturnRef { .. }
         )
     }
 }
@@ -248,6 +292,13 @@ pub enum Expr {
         ty: Option<String>,
         field: Option<String>,
         group: Box<GroupRef>,
+    },
+    /// Come `Reduce`, sugli oggetti di una query: `COUNT tipo WHERE …`,
+    /// `SUM tipo.campo WHERE …`.
+    Aggregate {
+        op: String,
+        field: Option<String>,
+        select: Box<Select>,
     },
 }
 
