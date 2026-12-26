@@ -156,6 +156,13 @@ revision. An action can produce one result through `GET` or `RETURN`.
 | Repeated operation | Plan returned by `DB.prepare/2` | The open instance |
 | Shared named operation | Atom or `"EXECUTE name"` | Source stored in the database, plan rebuilt on open |
 
+### Check EAL without opening a database
+
+Use `DB.check_syntax/1` for text and `DB.validate/1` for syntax and static
+checks. Both return `:ok` or `{:error, %EntiaDB.Error{}}`. The second also
+accepts a structured action AST. To check a directory of EAL files in CI,
+run [`mix entia.doctor --eal queries/*.eal`](actions.md#checking-eal-offline).
+
 ### Validate, simulate, then commit
 
 Move 50 units of charge from a charging station to the vehicle. `VALIDATE` reports how the
@@ -223,6 +230,28 @@ case DB.execute(db, action, %{}, expect: plan.basis) do
 end
 ```
 
+### Try several steps in memory
+
+```elixir
+{:ok, sim, _} =
+  DB.execute(db, """
+  SIMULATE DO
+    UPDATE order SCAN WHERE total >= 20 SET total = total + 5
+    EMIT "ship_order" WITH id = 1
+    GET order SCAN
+  END
+  """)
+
+sim.steps    # result, changes, events, rules, mail and schedules of each step
+sim.changes  # each object before the first and after the last step
+sim.result   # result of the last step
+```
+
+Nothing is saved, only the touched objects take memory, and other processes keep
+reading and writing. To continue over several calls use a [fork](actions.md#work-on-a-fork).
+`DB.explain(db, "DO ... END")` returns the same steps in a more readable form. See
+[Try several steps](actions.md#try-several-steps).
+
 ### Try actions on a fork
 
 `DB.fork/1` returns an isolated copy of the current state, in RAM only, with
@@ -230,12 +259,24 @@ the same groups, indexes, rules, actions and actors. Actions on the fork never
 touch the database; `close/1` discards it. Use it to try several strategies and
 compare their outcomes before running one for real.
 
+A named fork can also be used from EAL, and saved to disk:
+
+```elixir
+{:ok, :ok, _} = DB.execute(db, "FORK trial PERSIST")
+{:ok, _, _} = DB.execute(db, "IN FORK trial DELETE order SCAN WHERE total < 25")
+{:ok, [%{name: "trial", mode: :persistent}]} = DB.forks(db)
+{:ok, :ok, _} = DB.execute(db, "DROP FORK trial")
+```
+
 ### EAL at a glance
 
 | Intent | Example |
 | --- | --- |
 | Read selected fields | `GET vehicle("V6") FIELDS battery, condition` |
 | Read an immutable snapshot | `GET REF $vehicle FIELDS battery` |
+| Find objects | `GET vehicle WHERE hub = 5 AND battery >= 100 ORDER BY battery DESC LIMIT 10` |
+| Create or update | `UPSERT vehicle("V6") WITH status = "idle"` |
+| Change or delete what a filter finds | `UPDATE vehicle WHERE hub = 5 SET status = "idle"` · `DELETE offer WHERE expired = true` |
 | Change several fields | `UPDATE $vehicle SET status = "idle", battery = 500` |
 | Remove a field | `REMOVE $vehicle.note` |
 | Check membership | `REQUIRE $vehicle IN group company("A")` |
@@ -246,6 +287,60 @@ compare their outcomes before running one for real.
 | Delete an object | `DELETE vehicle("V6")` |
 | Visit the members of a group | `FOR EACH vehicle $v IN group company("A") DO SET $v.checked TO true END` |
 | Compute over a group | `RETURN SUM vehicle.battery IN group company("A") AS charge, COUNT IN group company("A") AS fleet` |
+
+### Query objects with EAL
+
+`GET` followed by a type returns a list. Each row is a map of fields with the
+object key under `"id"`. An empty result is `[]`.
+
+```elixir
+{:ok, :ok, _} = DB.index(db, :player, [:guild, :gold])
+
+{:ok, [%{"id" => 2, "gold" => 300, "name" => "Ada"} | _], _} =
+  DB.execute(db, """
+  GET player WHERE guild = $guild AND gold >= 100
+    ORDER BY gold DESC LIMIT 10 FIELDS name, gold
+  """, guild: 1)
+
+{:ok, total, _} = DB.execute(db, "RETURN SUM player.gold WHERE guild = 1 AND gold > 0")
+```
+
+A query must be served by an index, by `IN group g(k)`, by a condition on `id`,
+or be a plain `LIMIT` in key or index order. Otherwise it fails with
+`index_required`. Add `SCAN` to visit every object of the type:
+`GET player SCAN WHERE name = "Ada"`. See
+[Queries](actions.md#queries) for the rules on indexes, missing fields and limits.
+
+A missing field, a `nil` parameter or a value of another type never matches, not
+even with `!=`. Use `WHERE owner = null` to find objects without an owner. A
+query that is certainly a mistake, such as `DELETE player SCAN WHERE 1 = 1`, is
+rejected before it runs.
+
+For long lists, read one page at a time. An ordered index lets the next page
+start at the saved position. Extra filters can increase the work per page.
+
+```elixir
+query = "GET player WHERE guild = $guild ORDER BY gold DESC"
+{:ok, %{rows: rows, next: next}} = DB.page(db, query, %{guild: 1}, size: 50)
+{:ok, %{rows: more}} = DB.page(db, query, %{guild: 1}, size: 50, after: next)
+
+# Or let a stream follow the pages.
+db |> DB.stream(query, %{guild: 1}) |> Stream.map(& &1["name"]) |> Enum.take(200)
+
+# Structs of an Ecto schema.
+{:ok, page} = DB.Ecto.page(db, Player, "WHERE guild = $guild ORDER BY gold DESC", %{guild: 1})
+```
+
+See [Pages](actions.md#queries) for the index they need.
+
+`UPDATE` and `DELETE` accept the same clauses. Bare names in `SET` are fields of
+the object being changed:
+
+```elixir
+{:ok, nil, _} = DB.execute(db, "UPDATE player WHERE guild = 1 SET gold = gold + 5")
+{:ok, nil, _} = DB.execute(db, "DELETE player WHERE guild = 9")
+{:ok, nil, _} = DB.execute(db, "UPSERT player(7) WITH gold = 100, guild = 1")
+```
 
 ### Identity, version, and optimistic writes
 

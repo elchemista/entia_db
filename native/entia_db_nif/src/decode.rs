@@ -141,7 +141,14 @@ pub(super) fn decode_opts<'a>(term: Term<'a>) -> Res<HashMap<String, Term<'a>>> 
     let mut out = HashMap::new();
     if term.is_map() {
         for (k, v) in MapIterator::new(term).ok_or_else(|| arg_error("invalid options"))? {
-            out.insert(param_name(k)?, v);
+            let key = param_name(k)?;
+            if out.insert(key.clone(), v).is_some() {
+                return Err(core::Error::new(
+                    "duplicate_argument",
+                    core::Phase::Validate,
+                    format!("option `{key}` given twice"),
+                ));
+            }
         }
     } else if term.is_list() || term.is_empty_list() {
         let items: Vec<Term> = term.decode().map_err(|_| arg_error("improper list"))?;
@@ -173,14 +180,26 @@ pub(super) fn file_path(term: Term) -> Res<String> {
         .ok_or_else(|| arg_error("expected a non-empty UTF-8 file path without NUL bytes"))
 }
 
+pub(super) fn eal_text(action: Term<'_>) -> Res<&str> {
+    action
+        .decode()
+        .map_err(|_| core::Error::new("type_error", core::Phase::Parse, "action text must be valid UTF-8"))
+}
+
 /// Analizza e valida un'azione. Non tocca lo stato del database, quindi non
 /// richiede il lock.
 pub(super) fn prepare_input(instance: u64, action: Term) -> Res<core::Plan> {
     let parsed = if action.is_binary() {
-        let text: String = action
-            .decode()
-            .map_err(|_| core::Error::new("type_error", core::Phase::Parse, "action text must be valid UTF-8"))?;
-        core::parser::parse_action(&text)?
+        core::parser::parse_action(eal_text(action)?)?
+    } else if let Some([_, text, size, after]) = get_tuple(action).ok().as_deref().filter(|parts| {
+        parts
+            .first()
+            .is_some_and(|tag| tag.decode::<Atom>().ok() == Some(atoms::page()))
+    }) {
+        let text = text
+            .decode::<String>()
+            .map_err(|_| arg_error("expected a UTF-8 GET query"))?;
+        core::parser::parse_page(&text, param_name(*size)?, param_name(*after)?)?
     } else {
         core::decode::action(&to_core(action, 0)?)?
     };

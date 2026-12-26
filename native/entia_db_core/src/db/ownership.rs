@@ -95,29 +95,6 @@ impl Database {
         self.views.owner(id, self.existing(id)?)
     }
 
-    /// Un trasferimento richiede sia il vecchio lease che quello nuovo.
-    pub(super) fn guard_change(&self, ch: &Change, grants: &Tokens<'_>) -> Result<()> {
-        if !self.overlay().is_some_and(|o| o.released.contains(&ch.identity)) {
-            self.actors.guard(&ch.identity, grants.token(&ch.identity))?;
-        }
-        if self.views.hierarchy.owners.is_empty() {
-            return Ok(());
-        }
-        // Un record precedente alla definizione può non avere ancora la chiave.
-        let old = ch
-            .before
-            .as_ref()
-            .and_then(|r| self.views.owner(&ch.identity, r).ok().flatten());
-        let new = match &ch.after {
-            Some(r) => self.views.owner(&ch.identity, r)?,
-            None => None,
-        };
-        for owner in old.iter().chain(new.iter().filter(|_| old != new)) {
-            self.actors.guard(owner, grants.token(owner))?;
-        }
-        Ok(())
-    }
-
     /// Rifiuta nomi ripetuti, famiglie senza gruppo a chiave e famiglie già
     /// possedute da un altro attore. `groups` sono i gruppi a chiave dichiarati
     /// nello stesso blocco.
@@ -270,7 +247,7 @@ impl Database {
             return Err(fail("lease_busy", "pending batch owns this identity"));
         }
         if actor_name(&id).is_some() {
-            self.check_recipient(&id, &Edits::new(), &BTreeMap::new())?;
+            self.view().check_recipient(&id, &Edits::new(), &BTreeMap::new())?;
         } else {
             self.existing(&id)?;
         }
@@ -350,6 +327,50 @@ impl Database {
         let lifetime = self.views.actors.get(family)?.lifetime.as_ref()?;
         Some((actor_identity(family, state.id.clone()), lifetime))
     }
+}
+
+impl Database {}
+
+impl Database {
+    /// Le parti di un'istanza di attore: i membri del gruppo `MEMBERS`.
+    pub fn actor_members(&self, actor: &Identity) -> Result<Vec<Identity>> {
+        let name = actor_name(actor).ok_or_else(|| fail("invalid_param", "expected an actor"))?;
+        let def = self
+            .views
+            .actors
+            .get(name)
+            .ok_or_else(|| fail("not_found", format!("actor `{name}` is not defined")))?;
+        let family = def
+            .members
+            .as_ref()
+            .ok_or_else(|| fail("invalid_param", format!("actor `{name}` declares no MEMBERS")))?;
+        Ok(self.members(&Group::new(family.as_str(), actor.id.clone())))
+    }
+}
+
+impl<'a> View<'a> {
+    /// Un trasferimento richiede sia il vecchio lease che quello nuovo.
+    pub(super) fn guard_change(&self, ch: &Change, grants: &Tokens<'_>) -> Result<()> {
+        if !self.overlay.is_some_and(|o| o.released.contains(&ch.identity)) {
+            self.actors.guard(&ch.identity, grants.token(&ch.identity))?;
+        }
+        if self.views.hierarchy.owners.is_empty() {
+            return Ok(());
+        }
+        // Un record precedente alla definizione può non avere ancora la chiave.
+        let old = ch
+            .before
+            .as_ref()
+            .and_then(|r| self.views.owner(&ch.identity, r).ok().flatten());
+        let new = match &ch.after {
+            Some(r) => self.views.owner(&ch.identity, r)?,
+            None => None,
+        };
+        for owner in old.iter().chain(new.iter().filter(|_| old != new)) {
+            self.actors.guard(owner, grants.token(owner))?;
+        }
+        Ok(())
+    }
 
     /// Anche una creazione e il primo invio nello stesso commit sono validi.
     pub(super) fn check_recipient(
@@ -374,7 +395,7 @@ impl Database {
                     .unwrap_or_else(|| self.working_object(&state).is_some() && self.actors.unexpired(&state)),
                 Lifetime::After(_) => match edits
                     .get(&slot)
-                    .or_else(|| self.overlay().and_then(|o| o.catalog.get(&slot)))
+                    .or_else(|| self.overlay.and_then(|o| o.catalog.get(&slot)))
                 {
                     Some(Some(Definition::Expires(at))) => *at > actors::now(),
                     Some(Some(Definition::UntilEvent(_))) => true,
@@ -388,9 +409,7 @@ impl Database {
         }
         Ok(())
     }
-}
 
-impl Database {
     /// Rimuove un messaggio confermato e, se ricorrente, accoda il prossimo.
     pub(super) fn ack_edits(&self, id: &Identity, seq: u64, grants: &Tokens<'_>, edits: &mut Edits) -> Result<()> {
         let token = grants
@@ -400,7 +419,7 @@ impl Database {
         let slot = Slot::Message(id.clone(), seq);
         let message = match edits
             .get(&slot)
-            .or_else(|| self.overlay().and_then(|o| o.catalog.get(&slot)))
+            .or_else(|| self.overlay.and_then(|o| o.catalog.get(&slot)))
         {
             Some(value) => value.as_ref(),
             None => self
@@ -444,22 +463,5 @@ impl Database {
         }
         edits.insert(slot, None);
         Ok(())
-    }
-}
-
-impl Database {
-    /// Le parti di un'istanza di attore: i membri del gruppo `MEMBERS`.
-    pub fn actor_members(&self, actor: &Identity) -> Result<Vec<Identity>> {
-        let name = actor_name(actor).ok_or_else(|| fail("invalid_param", "expected an actor"))?;
-        let def = self
-            .views
-            .actors
-            .get(name)
-            .ok_or_else(|| fail("not_found", format!("actor `{name}` is not defined")))?;
-        let family = def
-            .members
-            .as_ref()
-            .ok_or_else(|| fail("invalid_param", format!("actor `{name}` declares no MEMBERS")))?;
-        Ok(self.members(&Group::new(family.as_str(), actor.id.clone())))
     }
 }

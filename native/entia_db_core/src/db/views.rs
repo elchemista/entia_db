@@ -13,8 +13,8 @@ pub fn named(kind: &str, name: &str) -> Group {
 }
 
 // Anche gli indici rispettano l'uguaglianza numerica di EAL (1 == 1.0).
-#[derive(Debug, Clone)]
-pub(super) struct Scalar(pub Value);
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Scalar(pub Value);
 impl PartialEq for Scalar {
     fn eq(&self, b: &Self) -> bool {
         self.cmp(b) == Cmp::Equal
@@ -28,11 +28,20 @@ impl PartialOrd for Scalar {
 }
 impl Ord for Scalar {
     fn cmp(&self, b: &Self) -> Cmp {
-        match (&self.0, &b.0) {
-            (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
-            (Value::Bytes(a), Value::Bytes(b)) => a[..].cmp(&b[..]),
-            (a, b) => a.lang_cmp(b).unwrap_or_else(|| a.type_name().cmp(b.type_name())),
-        }
+        order(&self.0, &b.0)
+    }
+}
+
+/// Ordine totale degli indici: i tipi diversi seguono il nome del tipo. NaN
+/// non è un valore salvabile e fa da estremo superiore negli intervalli.
+pub(crate) fn order(a: &Value, b: &Value) -> Cmp {
+    let top = |v: &Value| matches!(v, Value::Float(f) if f.is_nan());
+    match (a, b) {
+        (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+        (Value::Bytes(a), Value::Bytes(b)) => a[..].cmp(&b[..]),
+        (a, b) => a
+            .lang_cmp(b)
+            .unwrap_or_else(|| top(a).cmp(&top(b)).then_with(|| a.type_name().cmp(b.type_name()))),
     }
 }
 
@@ -73,7 +82,7 @@ struct Index {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct ActorDef {
+pub(crate) struct ActorDef {
     pub family: Option<String>,
     pub state: Vec<String>,
     pub members: Option<String>,
@@ -88,7 +97,7 @@ struct Rule {
 }
 
 #[derive(Default)]
-pub(super) struct Views {
+pub(crate) struct Views {
     pub(super) hierarchy: hierarchy::Hierarchy,
     pub(super) worlds: world::Worlds,
     pub types: HashMap<String, Members>,
@@ -118,22 +127,17 @@ pub(super) struct Views {
     undo: Vec<AggregateUndo>,
 }
 
-impl crate::exec::Classify for Views {
-    fn classify(&self, id: &Identity, before: Option<&Record>, record: &mut Record) {
-        Views::classify(self, id, before, record);
-    }
-    fn parent(&self, ty: &str, family: &str) -> Option<(&str, &str)> {
+impl Views {
+    pub fn parent(&self, ty: &str, family: &str) -> Option<(&str, &str)> {
         self.hierarchy.parent(ty, family)
     }
-    fn child_groups(&self, ty: &str) -> &[String] {
+    pub fn child_groups(&self, ty: &str) -> &[String] {
         self.hierarchy.children(ty)
     }
-    fn nested(&self, ty: &str, family: &str) -> Option<(&str, Option<&str>)> {
+    pub fn nested(&self, ty: &str, family: &str) -> Option<(&str, Option<&str>)> {
         self.hierarchy.nested(ty, family)
     }
-}
 
-impl Views {
     /// Byte stimati degli indici, per tipo.
     pub(super) fn index_memory(&self, mut members: impl FnMut(&Members) -> usize) -> Vec<(String, usize)> {
         let mut totals = Vec::new();
@@ -158,6 +162,15 @@ impl Views {
     }
     pub fn index_key(fields: &[String], r: &Record) -> Option<Vec<Scalar>> {
         fields.iter().map(|f| r.fields.get(f).cloned().map(Scalar)).collect()
+    }
+
+    pub fn indexes(&self, ty: &str) -> Vec<&[String]> {
+        self.indexes
+            .get(ty)
+            .into_iter()
+            .flatten()
+            .map(|(fields, _)| fields.as_slice())
+            .collect()
     }
 
     pub fn index_set(&self, ty: &str, field: &str, value: &Value) -> Option<Option<&Members>> {
@@ -221,10 +234,6 @@ impl Views {
         self.indexes.get(ty)?.get(fields).map(|index| index.unique)
     }
 
-    pub fn check(&self, changes: &[Change]) -> Result<()> {
-        self.check_overlay(changes, None)
-    }
-
     pub fn overlay_keys(&self, changes: &[Change], keys: &mut super::overlay::UniqueKeys) {
         if self.indexes.is_empty() {
             return;
@@ -251,6 +260,17 @@ impl Views {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// Chiavi univoche di un oggetto che nel frattempo il database ha
+    /// cambiato: per il fork valgono ancora.
+    pub fn keep_keys(&self, id: &Identity, row: &Record, keys: &mut super::overlay::UniqueKeys) {
+        for (fields, index) in self.indexes.get(id.ty.as_str()).into_iter().flatten() {
+            if let (true, Some(value)) = (index.unique, Self::index_key(fields, row)) {
+                keys.entry((id.ty.to_string(), fields.clone(), value))
+                    .or_insert_with(|| id.clone());
             }
         }
     }
@@ -802,7 +822,7 @@ impl Database {
                 });
             }
         }
-        next.hierarchy.propagate(self, &mut changes, rev)?;
+        next.hierarchy.propagate(&self.view(), &mut changes, rev)?;
         for change in &changes {
             let before = change.before.as_ref().unwrap();
             let after = change.after.as_ref().unwrap();

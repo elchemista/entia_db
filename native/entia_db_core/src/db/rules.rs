@@ -32,6 +32,8 @@ enum Binding {
 #[derive(Debug)]
 pub(crate) struct CompiledRule {
     source: Option<String>,
+    /// Definizione completa, per `SHOW RULES`.
+    pub(super) text: String,
     pub name: String,
     pub trigger: Trigger,
     alias: Option<String>,
@@ -107,6 +109,7 @@ fn write_target(kind: &StmtKind) -> Vec<&Target> {
     match kind {
         StmtKind::Create { target, .. }
         | StmtKind::Update { target, .. }
+        | StmtKind::Upsert { target, .. }
         | StmtKind::Delete(target)
         | StmtKind::Join { target, .. }
         | StmtKind::Leave { target, .. }
@@ -134,7 +137,7 @@ fn self_only(e: &Expr) -> bool {
         Expr::InGroup(t, g) => target_ok(t) && self_only(&g.key),
         Expr::Not(a) | Expr::Neg(a) => self_only(a),
         Expr::Bin(_, a, b) => self_only(a) && self_only(b),
-        Expr::Reduce { .. } => false,
+        Expr::Reduce { .. } | Expr::Aggregate { .. } => false,
     }
 }
 
@@ -180,8 +183,9 @@ pub(super) struct RuleRun {
 }
 
 impl Database {
-    /// Verifica una regola e prepara il suo corpo.
-    pub(crate) fn compile_rule(&self, def: &RuleDef, source: &str) -> Result<CompiledRule> {
+    /// I binding del trigger e il corpo sono verificabili anche senza catalogo.
+    pub(crate) fn rule_plan(def: &RuleDef, instance: u64) -> Result<Plan> {
+        let prepare = |action| plan::validate(action, instance);
         check_name_len(&def.name, "rule name")?;
         if let Some(ty) = def.trigger.subject_type() {
             check_name_len(ty, "type name")?;
@@ -190,11 +194,11 @@ impl Database {
         if def.body.is_empty() {
             return Err(fail("syntax_error", "a rule needs at least one statement"));
         }
-        if def.body.iter().any(|s| s.kind.produces_result()) {
-            return Err(fail(
+        if let Some(stmt) = def.body.iter().find(|s| s.kind.produces_result()) {
+            return Err(stmt.loc.attach(fail(
                 "invalid_param",
                 "a rule has no result: GET and RETURN are not allowed",
-            ));
+            )));
         }
         for stmt in &def.body {
             for target in write_target(&stmt.kind) {
@@ -216,7 +220,7 @@ impl Database {
                 ));
             }
         }
-        let body = self.prepare(Action {
+        let body = prepare(Action {
             mode: Mode::Execute,
             atomic: true,
             relaxed: false,
@@ -224,7 +228,7 @@ impl Database {
         })?;
         let mut used: Vec<(String, ParamUse)> = body.params.iter().map(|(k, v)| (k.clone(), *v)).collect();
         if let Some(filter) = &def.filter {
-            let check = self.prepare(Action {
+            let check = prepare(Action {
                 mode: Mode::Execute,
                 atomic: true,
                 relaxed: false,
@@ -253,11 +257,17 @@ impl Database {
                         format!("`${name}` is not a value: read a field with `${name}.field`"),
                     ));
                 }
-                (Some(_), ParamUse::Object) => {}
+                (Some(_), ParamUse::Object | ParamUse::Any) => {}
             }
         }
+        Ok(body)
+    }
+
+    pub(crate) fn compile_rule(&self, def: &RuleDef, source: &str) -> Result<CompiledRule> {
+        let body = Self::rule_plan(def, self.instance)?;
         Ok(CompiledRule {
             source: def.after_commit.then(|| source.to_owned()),
+            text: source.to_owned(),
             name: def.name.clone(),
             trigger: def.trigger.clone(),
             alias: def.alias.clone(),
@@ -338,7 +348,11 @@ impl Database {
                 }
                 Ok(out)
             }
+            CatalogStmt::DefineAction { name, source, action } => self.define_action(name, source, action),
+            CatalogStmt::Event(stmt) => self.define_event(stmt),
+            CatalogStmt::Describe(name, doc) => self.describe_actor(name, doc),
             CatalogStmt::DefineRule(def) => {
+                self.check_rule_event(&def.trigger)?;
                 let rule = Arc::new(self.compile_rule(&def, text)?);
                 let mut edits = Edits::new();
                 edits.insert(
@@ -375,147 +389,6 @@ impl Database {
         let rule = self.compile_rule(&def, src)?;
         self.behavior.rules.insert(def.name, Arc::new(rule));
         Ok(())
-    }
-
-    /// Esegue le regole fino al punto fisso. Restituisce `true` se almeno una
-    /// regola è stata eseguita.
-    pub(super) fn fire_rules(&self, tx: &mut Tx<'_, crate::exec::Committed<'_>>, run: &mut RuleRun) -> Result<bool> {
-        if self.behavior.rules.is_empty() {
-            return Ok(false);
-        }
-        let mut any = false;
-        loop {
-            let batch = self.collect(tx, run)?;
-            if batch.is_empty() {
-                return Ok(any);
-            }
-            if run.depth >= MAX_CASCADE {
-                let names: BTreeSet<&str> = batch.iter().map(|f| f.rule.name.as_str()).collect();
-                return Err(fail(
-                    "limit_exceeded",
-                    format!(
-                        "rule cascade deeper than {MAX_CASCADE} levels (still firing: {})",
-                        names.into_iter().collect::<Vec<_>>().join(", ")
-                    ),
-                ));
-            }
-            run.depth += 1;
-            for firing in batch {
-                if !run.fired.insert(firing.key.clone()) {
-                    continue;
-                }
-                run.firings += 1;
-                if run.firings > MAX_FIRINGS {
-                    return Err(fail(
-                        "limit_exceeded",
-                        format!("more than {MAX_FIRINGS} rule activations"),
-                    ));
-                }
-                let rule = Arc::clone(&firing.rule);
-                let label = format!(
-                    "rule `{}`{}",
-                    rule.name,
-                    firing
-                        .subject
-                        .as_ref()
-                        .map(|s| format!(" on {s}"))
-                        .or_else(|| firing.event.as_ref().map(|e| format!(" on event {e:?}")))
-                        .unwrap_or_default()
-                );
-                let context = |e: Error| Error {
-                    message: format!("{label}: {}", e.message),
-                    ..e
-                };
-                if let Some(filter) = &rule.filter {
-                    match tx.eval_bound(firing.bindings.clone(), filter).map_err(context)? {
-                        Value::Bool(true) => {}
-                        Value::Bool(false) => continue,
-                        other => {
-                            return Err(context(fail(
-                                "type_error",
-                                format!("WHERE expects a boolean, got {}", other.type_name()),
-                            )))
-                        }
-                    }
-                }
-                run.statements += rule.body.action.stmts.len();
-                if run.statements > MAX_RULE_STATEMENTS {
-                    return Err(fail(
-                        "limit_exceeded",
-                        format!("more than {MAX_RULE_STATEMENTS} rule statements in one transaction"),
-                    ));
-                }
-                tx.fired.push(Fired {
-                    rule: rule.name.clone(),
-                    subject: firing.subject.clone(),
-                    event: firing.event.clone(),
-                    depth: run.depth,
-                });
-                if let Some(source) = &rule.source {
-                    let mut bindings = firing.bindings;
-                    bindings.retain(|name, _| rule.body.params.contains_key(name));
-                    tx.jobs.push(catalog::Job {
-                        source: source.clone(),
-                        name: rule.name.clone(),
-                        bindings,
-                        origin: 0,
-                        depth: 1,
-                        budget: 0,
-                        attempts: 0,
-                        due: 0,
-                        error: None,
-                    });
-                    continue;
-                }
-                tx.run_bound(firing.bindings, &rule.body.action).map_err(context)?;
-                any = true;
-            }
-        }
-    }
-
-    /// Trigger prodotti dall'ultimo passaggio.
-    fn collect(&self, tx: &Tx<'_, crate::exec::Committed<'_>>, run: &mut RuleRun) -> Result<Vec<Firing>> {
-        let mut out = Vec::new();
-        let ids: Vec<Identity> = tx.writes.keys().cloned().collect();
-        for id in ids {
-            let prev = match run.seen.get(&id) {
-                Some(p) => p.clone(),
-                None => self.working_row(&id).map(|r| r.into_owned()),
-            };
-            // I gruppi dinamici si calcolano al commit: qui si anticipano per
-            // poter reagire a `ENTER damaged`.
-            let mut cur = tx.current(&id).map(|r| r.into_owned());
-            if let Some(r) = cur.as_mut() {
-                self.views.classify(&id, prev.as_ref(), r);
-            }
-            if prev != cur {
-                self.match_object(&id, prev.as_ref(), cur.as_ref(), run, &mut out)?;
-            }
-            run.seen.insert(id, cur);
-        }
-        for (i, event) in tx.events.iter().enumerate().skip(run.events) {
-            for rule in self.behavior.rules.values() {
-                if matches!(&rule.trigger, Trigger::Event(name) if *name == event.name) {
-                    let record: Fields = event.fields.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-                    let mut bindings = Params::new();
-                    bindings.insert(
-                        rule.primary().unwrap_or("event").to_string(),
-                        Param::Record(Arc::new(record)),
-                    );
-                    self.push(
-                        &mut out,
-                        run,
-                        rule,
-                        format!("event#{i}"),
-                        None,
-                        Some(event.name.clone()),
-                        bindings,
-                    );
-                }
-            }
-        }
-        run.events = tx.events.len();
-        Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -663,5 +536,148 @@ impl Database {
             }
         }
         Ok(())
+    }
+}
+
+impl<'a> View<'a> {
+    /// Esegue le regole fino al punto fisso. Restituisce `true` se almeno una
+    /// regola è stata eseguita.
+    pub(super) fn fire_rules(&self, tx: &mut Tx<'_, crate::exec::Committed<'_>>, run: &mut RuleRun) -> Result<bool> {
+        if self.behavior.rules.is_empty() {
+            return Ok(false);
+        }
+        let mut any = false;
+        loop {
+            let batch = self.collect(tx, run)?;
+            if batch.is_empty() {
+                return Ok(any);
+            }
+            if run.depth >= MAX_CASCADE {
+                let names: BTreeSet<&str> = batch.iter().map(|f| f.rule.name.as_str()).collect();
+                return Err(fail(
+                    "limit_exceeded",
+                    format!(
+                        "rule cascade deeper than {MAX_CASCADE} levels (still firing: {})",
+                        names.into_iter().collect::<Vec<_>>().join(", ")
+                    ),
+                ));
+            }
+            run.depth += 1;
+            for firing in batch {
+                if !run.fired.insert(firing.key.clone()) {
+                    continue;
+                }
+                run.firings += 1;
+                if run.firings > MAX_FIRINGS {
+                    return Err(fail(
+                        "limit_exceeded",
+                        format!("more than {MAX_FIRINGS} rule activations"),
+                    ));
+                }
+                let rule = Arc::clone(&firing.rule);
+                let label = format!(
+                    "rule `{}`{}",
+                    rule.name,
+                    firing
+                        .subject
+                        .as_ref()
+                        .map(|s| format!(" on {s}"))
+                        .or_else(|| firing.event.as_ref().map(|e| format!(" on event {e:?}")))
+                        .unwrap_or_default()
+                );
+                let context = |e: Error| Error {
+                    message: format!("{label}: {}", e.message),
+                    ..e
+                };
+                if let Some(filter) = &rule.filter {
+                    match tx.eval_bound(firing.bindings.clone(), filter).map_err(context)? {
+                        Value::Bool(true) => {}
+                        Value::Bool(false) => continue,
+                        other => {
+                            return Err(context(fail(
+                                "type_error",
+                                format!("WHERE expects a boolean, got {}", other.type_name()),
+                            )))
+                        }
+                    }
+                }
+                run.statements += rule.body.action.stmts.len();
+                if run.statements > MAX_RULE_STATEMENTS {
+                    return Err(fail(
+                        "limit_exceeded",
+                        format!("more than {MAX_RULE_STATEMENTS} rule statements in one transaction"),
+                    ));
+                }
+                tx.fired.push(Fired {
+                    rule: rule.name.clone(),
+                    subject: firing.subject.clone(),
+                    event: firing.event.clone(),
+                    depth: run.depth,
+                });
+                if let Some(source) = &rule.source {
+                    let mut bindings = firing.bindings;
+                    bindings.retain(|name, _| rule.body.params.contains_key(name));
+                    tx.jobs.push(catalog::Job {
+                        source: source.clone(),
+                        name: rule.name.clone(),
+                        bindings,
+                        origin: 0,
+                        depth: 1,
+                        budget: 0,
+                        attempts: 0,
+                        due: 0,
+                        error: None,
+                    });
+                    continue;
+                }
+                tx.run_bound(firing.bindings, &rule.body.action).map_err(context)?;
+                any = true;
+            }
+        }
+    }
+
+    /// Trigger prodotti dall'ultimo passaggio.
+    fn collect(&self, tx: &Tx<'_, crate::exec::Committed<'_>>, run: &mut RuleRun) -> Result<Vec<Firing>> {
+        let mut out = Vec::new();
+        let ids: Vec<Identity> = tx.writes.keys().cloned().collect();
+        for id in ids {
+            let prev = match run.seen.get(&id) {
+                Some(p) => p.clone(),
+                None => self.working_row(&id).map(|r| r.into_owned()),
+            };
+            // I gruppi dinamici si calcolano al commit: qui si anticipano per
+            // poter reagire a `ENTER damaged`.
+            let mut cur = tx.current(&id).map(|r| r.into_owned());
+            if let Some(r) = cur.as_mut() {
+                self.views.classify(&id, prev.as_ref(), r);
+            }
+            if prev != cur {
+                self.match_object(&id, prev.as_ref(), cur.as_ref(), run, &mut out)?;
+            }
+            run.seen.insert(id, cur);
+        }
+        for (i, event) in tx.events.iter().enumerate().skip(run.events) {
+            for rule in self.behavior.rules.values() {
+                if matches!(&rule.trigger, Trigger::Event(name) if *name == event.name) {
+                    let record: Fields = event.fields.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+                    let mut bindings = Params::new();
+                    bindings.insert(
+                        rule.primary().unwrap_or("event").to_string(),
+                        Param::Record(Arc::new(record)),
+                    );
+                    self.push(
+                        &mut out,
+                        run,
+                        rule,
+                        format!("event#{i}"),
+                        None,
+                        Some(event.name.clone()),
+                        bindings,
+                    );
+                }
+            }
+        }
+        run.events = tx.events.len();
+        Ok(out)
     }
 }

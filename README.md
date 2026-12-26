@@ -633,6 +633,10 @@ set in RAM. Size memory for your objects, indexes, subscriptions and any
 ETS copies. The default uses durable redb writes. WAL is opt-in. Replication,
 network access and authorization are application concerns.
 
+Check [EAL offline](docs/actions.md#checking-eal-offline) with
+`mix entia.doctor --eal queries/*.eal` or `EntiaDB.validate/1`. For syntax
+alone, use `--syntax-only` or `EntiaDB.check_syntax/1`.
+
 Run `mix entia.doctor` to validate migration files in memory. Before a catalog
 migration, run `mix entia.doctor --backup /path/to/game.redb` to also rehearse
 the plan on a private copy and compare every stored object.

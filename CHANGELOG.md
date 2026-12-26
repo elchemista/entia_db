@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- **[Pages](docs/actions.md#queries).** `GET … PAGE n AFTER $next` walks a list of any
+  length at the same cost per page, without state in the database. `DB.page/4`,
+  `DB.stream/4`, `EntiaDB.Ecto.page/5` and `EntiaDB.Ecto.stream/5` use it.
+- **Long reads.** `SCAN` and other long queries no longer stop writers.
+- **[Actor descriptions](docs/actions.md#describe-actors-and-follow-events).**
+  `DESCRIBE ACTOR` states who an actor is, its relations, the events it answers
+  and their effects. `SHOW ACTOR` and `TRACE event` let an agent walk from one to
+  the next.
+- **[Simulated sequences](docs/actions.md#try-several-steps).** `SIMULATE DO … END`
+  runs several steps in memory, with rules and events, and returns the result and
+  changes of each. It is a virtual fork: it stores only touched objects, sees the
+  state from when it started and does not stop writers.
+- **[Named forks](docs/actions.md#work-on-a-fork).** `FORK name` takes a snapshot
+  into a separate database with its own processes, in RAM or saved with
+  `PERSIST`. Use it with `IN FORK name …`, list with `SHOW FORKS` or `DB.forks/1`,
+  remove with `DROP FORK name`. Snapshots no longer stop writers.
+  `SIMULATE` and `DB.explain/3` also list `schedules`.
+- **Catalog for agents.** `DEFINE EVENT` declares and checks event fields, and
+  `DEFINE EVENTS STRICT` rejects unknown names. `SHOW` lists types, events,
+  actions, rules, actors and groups as EAL text. `EXECUTE name WITH …` calls a registered
+  action inside a block, a loop or a rule. A database that uses `DEFINE EVENT`
+  cannot be opened by earlier versions.
+- **[Queries in EAL](docs/actions.md#queries).** `GET player WHERE guild = 1 AND
+  gold >= 100 ORDER BY gold DESC LIMIT 10` returns a list. `COUNT`, `SUM`, `MIN`,
+  `MAX` and `AVG` accept `WHERE`. `UPSERT`, `UPDATE … WHERE … SET` and
+  `DELETE … WHERE` write. A query uses the best index and fails with
+  `index_required` when none applies, unless it says `SCAN`. Commits detect
+  objects that entered or left a result. A missing field or a value of another
+  type never matches, and conditions that select everything by mistake are
+  rejected.
 - **[Catalog migrations](docs/migrations.md).** Generate, apply and inspect
   versioned files with Mix or use `EntiaDB.Migrator` on an open database.
   New fields can have constant lazy defaults. Pending files commit together

@@ -155,11 +155,112 @@ pub(super) fn encode_event<'a>(env: Env<'a>, e: &core::Event) -> Term<'a> {
     )
 }
 
+fn encode_changes<'a>(env: Env<'a>, changes: &[core::Change]) -> Vec<Term<'a>> {
+    changes
+        .iter()
+        .map(|c| {
+            Term::map_new(env)
+                .map_put(atoms::object(), encode_identity(env, &c.identity))
+                .and_then(|m| m.map_put(atoms::before(), encode_record(env, &c.before)))
+                .and_then(|m| m.map_put(atoms::after(), encode_record(env, &c.after)))
+                .expect("map_put on a map")
+        })
+        .collect()
+}
+
+fn encode_fired<'a>(env: Env<'a>, fired: &[core::exec::Fired]) -> Vec<Term<'a>> {
+    let nil = atoms::nil().encode(env);
+    fired
+        .iter()
+        .map(|f| {
+            let object = f.subject.as_ref().map_or(nil, |s| encode_identity(env, s));
+            Term::map_new(env)
+                .map_put(atoms::rule(), &f.rule)
+                .and_then(|m| m.map_put(atoms::object(), object))
+                .and_then(|m| m.map_put(atoms::event(), f.event.as_ref().map_or(nil, |e| e.encode(env))))
+                .and_then(|m| m.map_put(atoms::depth(), f.depth))
+                .expect("map_put on a map")
+        })
+        .collect()
+}
+
+fn encode_mail<'a>(env: Env<'a>, mail: &[(core::Identity, String, i64)]) -> Vec<Term<'a>> {
+    mail.iter()
+        .map(|(id, name, delay)| (encode_identity(env, id), name, delay).encode(env))
+        .collect()
+}
+
+fn encode_schedules<'a>(env: Env<'a>, schedules: &[core::db::PlannedSchedule]) -> Vec<Term<'a>> {
+    use super::core::db::PlannedSchedule;
+    schedules
+        .iter()
+        .map(|s| {
+            let map = Term::map_new(env);
+            match s {
+                PlannedSchedule::Set {
+                    action,
+                    target,
+                    after_ms,
+                } => map
+                    .map_put(atoms::action(), action)
+                    .and_then(|m| m.map_put(atoms::target(), encode_identity(env, target)))
+                    .and_then(|m| m.map_put(atoms::after(), after_ms)),
+                PlannedSchedule::Cancel(key) => map.map_put(atoms::cancel(), key),
+            }
+            .expect("map_put on a map")
+        })
+        .collect()
+}
+
+fn encode_step<'a>(env: Env<'a>, step: &core::db::Step) -> Term<'a> {
+    let events: Vec<Term> = step.events.iter().map(|e| encode_event(env, e)).collect();
+    Term::map_new(env)
+        .map_put(atoms::result(), encode_output(env, &step.result))
+        .and_then(|m| m.map_put(atoms::changes(), encode_changes(env, &step.changes)))
+        .and_then(|m| m.map_put(atoms::events(), events))
+        .and_then(|m| m.map_put(atoms::fired(), encode_fired(env, &step.fired)))
+        .and_then(|m| m.map_put(atoms::mail(), encode_mail(env, &step.mail)))
+        .and_then(|m| m.map_put(atoms::schedules(), encode_schedules(env, &step.schedules)))
+        .and_then(|m| m.map_put(atoms::failed(), step.failed.clone()))
+        .expect("map_put on a map")
+}
+
+fn encode_found<'a>(env: Env<'a>, rows: &[(core::Key, Arc<core::Fields>)]) -> Term<'a> {
+    let rows: Vec<Term> = rows
+        .iter()
+        .map(|(key, fields)| {
+            let id = key.to_value();
+            let fields = fields
+                .iter()
+                .map(|(k, v)| (AsRef::<str>::as_ref(k), v))
+                .filter(|(k, _)| *k != "id");
+            encode_pairs(env, std::iter::once(("id", &id)).chain(fields))
+        })
+        .collect();
+    rows.encode(env)
+}
+
 pub(super) fn encode_output<'a>(env: Env<'a>, out: &core::Output) -> Term<'a> {
     match out {
         core::Output::None => atoms::nil().encode(env),
         core::Output::Value(v) => encode_value(env, v),
         core::Output::Map(m) => encode_pairs(env, m.iter().map(|(k, v)| (k, v))),
+        core::Output::Rows(rows) => encode_found(env, rows),
+        core::Output::Page { rows, next } => Term::map_new(env)
+            .map_put(atoms::rows(), encode_found(env, rows))
+            .and_then(|m| m.map_put(atoms::next(), next.as_deref()))
+            .expect("map_put on a map"),
+        core::Output::Steps { steps, changes } => {
+            let result = steps
+                .last()
+                .map_or(atoms::nil().encode(env), |step| encode_output(env, &step.result));
+            let steps: Vec<Term> = steps.iter().map(|step| encode_step(env, step)).collect();
+            Term::map_new(env)
+                .map_put(atoms::steps(), steps)
+                .and_then(|m| m.map_put(atoms::result(), result))
+                .and_then(|m| m.map_put(atoms::changes(), encode_changes(env, changes)))
+                .expect("map_put on a map")
+        }
         core::Output::Ref(r) => encode_ref(env, r),
         core::Output::Validation { params } => {
             let mut map = Term::map_new(env);
@@ -167,6 +268,7 @@ pub(super) fn encode_output<'a>(env: Env<'a>, out: &core::Output) -> Term<'a> {
                 let kind = match usage {
                     core::ParamUse::Value => atoms::value(),
                     core::ParamUse::Object => atoms::object(),
+                    core::ParamUse::Any => atoms::any(),
                 };
                 map = map
                     .map_put(name.encode(env), kind.encode(env))
@@ -182,25 +284,11 @@ pub(super) fn encode_output<'a>(env: Env<'a>, out: &core::Output) -> Term<'a> {
             events,
             fired,
             mail,
+            schedules,
             subscriptions,
             basis,
         } => {
-            let changes: Vec<Term> = changes
-                .iter()
-                .map(|c| {
-                    let mut m = Term::map_new(env);
-                    m = m
-                        .map_put(atoms::object().encode(env), encode_identity(env, &c.identity))
-                        .unwrap();
-                    m = m
-                        .map_put(atoms::before().encode(env), encode_record(env, &c.before))
-                        .unwrap();
-                    m = m
-                        .map_put(atoms::after().encode(env), encode_record(env, &c.after))
-                        .unwrap();
-                    m
-                })
-                .collect();
+            let changes = encode_changes(env, changes);
             let events: Vec<Term> = events.iter().map(|e| encode_event(env, e)).collect();
             let mut m = Term::map_new(env);
             m = m
@@ -208,34 +296,11 @@ pub(super) fn encode_output<'a>(env: Env<'a>, out: &core::Output) -> Term<'a> {
                 .unwrap();
             m = m.map_put(atoms::changes().encode(env), changes.encode(env)).unwrap();
             m = m.map_put(atoms::events().encode(env), events.encode(env)).unwrap();
-            let fired: Vec<Term> = fired
-                .iter()
-                .map(|f| {
-                    let nil = atoms::nil().encode(env);
-                    let mut r = Term::map_new(env);
-                    r = r.map_put(atoms::rule().encode(env), f.rule.encode(env)).unwrap();
-                    r = r
-                        .map_put(
-                            atoms::object().encode(env),
-                            f.subject.as_ref().map_or(nil, |s| encode_identity(env, s)),
-                        )
-                        .unwrap();
-                    r = r
-                        .map_put(
-                            atoms::event().encode(env),
-                            f.event.as_ref().map_or(nil, |e| e.encode(env)),
-                        )
-                        .unwrap();
-                    r = r.map_put(atoms::depth().encode(env), f.depth.encode(env)).unwrap();
-                    r
-                })
-                .collect();
+            let fired = encode_fired(env, fired);
             m = m.map_put(atoms::fired().encode(env), fired.encode(env)).unwrap();
-            let mail: Vec<Term> = mail
-                .iter()
-                .map(|(id, name, delay)| (encode_identity(env, id), name, delay).encode(env))
-                .collect();
+            let mail = encode_mail(env, mail);
             m = m.map_put(atoms::mail().encode(env), mail.encode(env)).unwrap();
+            m = m.map_put(atoms::schedules(), encode_schedules(env, schedules)).unwrap();
             m = m
                 .map_put(atoms::subscriptions().encode(env), subscriptions.encode(env))
                 .unwrap();

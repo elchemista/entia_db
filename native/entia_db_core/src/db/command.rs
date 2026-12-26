@@ -226,6 +226,7 @@ fn write_op(db: &Database, t: &Term) -> Result<super::WriteOp> {
                 count: size(count)?,
                 prefix,
                 since: u64::try_from(integer(since)?).map_err(|_| invalid("negative revision"))?,
+                after: None,
             })))
         }
         (Some("put"), [id, map]) => Ok(WriteOp::Put(state(id)?, fields(map)?)),
@@ -407,7 +408,7 @@ impl Database {
             }
             (Some("check"), [Term::List(ops)]) => {
                 let ops = ops.iter().map(|op| write_op(self, op)).collect::<Result<Vec<_>>>()?;
-                self.check_reads(&ops)?;
+                self.view().check_reads(&ops)?;
                 Ok(Reply::Done)
             }
             (Some("scan"), [ty] | [ty, _]) => {
@@ -589,7 +590,7 @@ impl Database {
             [terms] => decode::grants(terms)?,
             _ => return Err(invalid("expected a list of leases")),
         };
-        self.authorize(&grants)?;
+        self.view().authorize(&grants)?;
         let id = self.state_target(decode::identity(target)?)?;
         // Anche la sola modifica di una scadenza richiede l'autorità sul record.
         let record = self.existing(&id)?;
@@ -661,7 +662,8 @@ impl Database {
                 return read(Reply::Done);
             }
             (Some("define"), [n, Term::Str(src)]) => {
-                edits.insert(Slot::Action(name(n)?), Some(Definition::Action(src.clone())));
+                let outcome = self.define_action(name(n)?, src.clone(), parser::parse_action(src)?)?;
+                return Ok((Reply::Done, outcome.notifications));
             }
             (Some("handler"), [ty, n, Term::Str(src)]) => {
                 let ty = match ty {
@@ -1023,10 +1025,10 @@ impl Database {
                 .base_revision()
                 .checked_add(1)
                 .ok_or_else(|| fail("overflow", "revision exhausted"))?;
-            self.assign_groups(&mut changes, rev)?;
+            self.view().assign_groups(&mut changes, rev)?;
             let tokens = grants.tokens(changes.len());
             for change in &changes {
-                self.guard_change(change, &tokens)?;
+                self.view().guard_change(change, &tokens)?;
             }
         }
         // Anche cambiare il solo filtro di un evento invalida le proposte

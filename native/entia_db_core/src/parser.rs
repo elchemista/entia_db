@@ -27,21 +27,118 @@ const STORED: Nesting = Nesting {
 
 /// Come [`parse_action`], per un sorgente già accettato e salvato.
 pub fn parse_stored_action(src: &str) -> Result<Action> {
-    action(src, STORED)
+    action(Parser::new(src, STORED)?)
 }
 
 /// Come [`parse_catalog`], per un sorgente già accettato e salvato.
 pub fn parse_stored_catalog(src: &str) -> Result<CatalogStmt> {
-    catalog(src, STORED)
+    catalog(Parser::new(src, STORED)?)
 }
 
 /// Analizza un'azione: `[VALIDATE | SIMULATE] (ATOMIC … END | istruzione)`.
 pub fn parse_action(src: &str) -> Result<Action> {
-    action(src, CURRENT)
+    action(Parser::new(src, CURRENT)?)
 }
 
-fn action(src: &str, nesting: Nesting) -> Result<Action> {
-    let mut p = Parser::new(src, nesting)?;
+/// Controlla un comando completo senza aprire un database.
+pub fn check_syntax(src: &str) -> Result<()> {
+    check(src, false)
+}
+
+/// Aggiunge i controlli del piano che non dipendono dal catalogo o dai dati.
+pub fn validate(src: &str) -> Result<()> {
+    check(src, true)
+}
+
+fn check(src: &str, validate: bool) -> Result<()> {
+    if leading(src).0.eq_ignore_ascii_case("WATCH") {
+        return parse_watch(src).map(drop);
+    }
+    let mut p = Parser::new(src, CURRENT)?;
+    // Il comando dopo IN FORK è normalmente analizzato sul fork. Qui si
+    // conserva lo stesso flusso di token, comprese le posizioni originali.
+    while p.at_kw("IN") {
+        p.enter_fork()?;
+        if p.at_kw("DO") {
+            return check_steps(action_steps(p)?, validate);
+        }
+    }
+    let pos = p.pos();
+    let text = p.remaining();
+    if is_fork(text) {
+        return fork(p).map(drop);
+    }
+    if is_simulation(text) {
+        return check_steps(simulation(p)?, validate);
+    }
+    let action = if is_catalog(text) {
+        match catalog(p)? {
+            CatalogStmt::DefineAction { action, .. } => action,
+            CatalogStmt::DefineRule(def) if validate => {
+                return crate::Database::rule_plan(&def, 0)
+                    .map(drop)
+                    .map_err(|e| e.with_phase(Phase::Validate).at(pos));
+            }
+            _ => return Ok(()),
+        }
+    } else if is_show(text) {
+        match show(p)? {
+            Show::Object(select) | Show::Found(select, _) => Action::search(select),
+            _ => return Ok(()),
+        }
+    } else {
+        action(p)?
+    };
+    if validate {
+        crate::plan::validate(action, 0).map_err(|e| e.at(pos))?;
+    }
+    Ok(())
+}
+
+fn check_steps(steps: Vec<Action>, validate: bool) -> Result<()> {
+    if validate {
+        for (i, step) in steps.into_iter().enumerate() {
+            crate::plan::validate(step, 0).map_err(|e| Error {
+                message: format!("step {}: {}", i + 1, e.message),
+                ..e
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Prepara una singola GET per page/stream. Inserire le clausole nell'AST
+/// conserva commenti e terminatori e impedisce di paginare un'altra modalità.
+pub fn parse_page(src: &str, size: String, after: String) -> Result<Action> {
+    let mut action = parse_action(src)?;
+    let invalid = || {
+        Error::new(
+            "invalid_ast",
+            Phase::Validate,
+            "expected a single GET query without PAGE, AFTER or LIMIT",
+        )
+    };
+    let [Stmt {
+        kind: StmtKind::Find { select, .. },
+        ..
+    }] = action.stmts.as_mut_slice()
+    else {
+        return Err(invalid());
+    };
+    if action.mode != Mode::Execute
+        || action.atomic
+        || select.page.is_some()
+        || select.after.is_some()
+        || select.limit.is_some()
+    {
+        return Err(invalid());
+    }
+    select.page = Some(Expr::Param(size));
+    select.after = Some(Expr::Param(after));
+    Ok(action)
+}
+
+fn action(mut p: Parser) -> Result<Action> {
     let mode = if p.eat_kw("VALIDATE") {
         Mode::Validate
     } else if p.eat_kw("SIMULATE") {
@@ -49,39 +146,148 @@ fn action(src: &str, nesting: Nesting) -> Result<Action> {
     } else {
         Mode::Execute
     };
-    let action = if p.eat_kw("ATOMIC") {
-        let relaxed = p.eat_kw("RELAXED");
-        if !relaxed {
-            p.eat_kw("STRONGEST");
+    if p.at_kw("DO") {
+        return Err(p.err("`SIMULATE DO … END` runs directly and cannot be prepared or stored"));
+    }
+    let action = p.action(mode)?;
+    p.skip_semis();
+    if let Tok::Ident(word) = p.peek() {
+        if STATEMENTS.contains(&word.to_ascii_uppercase().as_str()) && !p.at_kw("END") && !p.at_kw("AS") {
+            return Err(p.err("expected end of input, wrap multiple statements in `ATOMIC … END`"));
         }
-        let mut stmts = Vec::new();
-        p.skip_semis();
-        while !p.at_kw("END") {
-            if p.peek() == &Tok::Eof {
-                return Err(p.err("expected `END` to close the `ATOMIC` block"));
-            }
-            stmts.push(p.stmt()?);
-            p.skip_semis();
+    }
+    p.expect_eof()?;
+    Ok(action)
+}
+
+/// Le prime due parole del testo, senza tokenizzare tutto.
+fn leading(src: &str) -> (&str, &str) {
+    fn word(mut src: &str) -> (&str, &str) {
+        src = src.trim_start();
+        while src.starts_with("--") {
+            src = src.split_once('\n').map_or("", |(_, tail)| tail.trim_start());
         }
-        p.expect_kw("END")?;
-        Action {
-            mode,
-            atomic: true,
-            relaxed,
-            stmts,
+        let end = src
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(src.len());
+        src.split_at(end)
+    }
+    let (first, rest) = word(src);
+    (first, word(rest).0)
+}
+
+/// `SIMULATE DO …`: una sequenza di passi, non una singola azione.
+pub fn is_simulation(src: &str) -> bool {
+    let (verb, next) = leading(src);
+    verb.eq_ignore_ascii_case("SIMULATE") && next.eq_ignore_ascii_case("DO")
+}
+
+/// `SIMULATE DO azione; azione; … END`.
+pub fn parse_simulation(src: &str) -> Result<Vec<Action>> {
+    simulation(Parser::new(src, CURRENT)?)
+}
+
+fn simulation(mut p: Parser) -> Result<Vec<Action>> {
+    p.expect_kw("SIMULATE")?;
+    action_steps(p)
+}
+
+fn action_steps(mut p: Parser) -> Result<Vec<Action>> {
+    let steps = p.steps(|_, _, action| action)?;
+    p.skip_semis();
+    p.expect_eof()?;
+    Ok(steps)
+}
+
+pub fn is_fork(src: &str) -> bool {
+    let (verb, next) = leading(src);
+    verb.eq_ignore_ascii_case("FORK")
+        || (next.eq_ignore_ascii_case("FORK") && (verb.eq_ignore_ascii_case("IN") || verb.eq_ignore_ascii_case("DROP")))
+        || (verb.eq_ignore_ascii_case("SHOW") && next.eq_ignore_ascii_case("FORKS"))
+}
+
+/// `FORK nome [MEMORY | PERSIST]`, `IN FORK nome …`, `DROP FORK nome` e
+/// `SHOW FORKS`.
+pub fn parse_fork(src: &str) -> Result<ForkStmt> {
+    fork(Parser::new(src, CURRENT)?)
+}
+
+fn fork(mut p: Parser) -> Result<ForkStmt> {
+    let stmt = if p.eat_kw("SHOW") {
+        p.expect_kw("FORKS")?;
+        ForkStmt::List
+    } else if p.at_kw("IN") {
+        let name = p.enter_fork()?;
+        if !p.at_kw("DO") {
+            return Ok(ForkStmt::Run(name, p.remaining().to_string()));
         }
+        let steps = p.steps(|p, from, _| p.src[from..p.toks[p.i].start].trim().to_string())?;
+        ForkStmt::Steps(name, steps)
     } else {
-        let stmt = p.stmt()?;
-        Action {
-            mode,
-            atomic: false,
-            relaxed: false,
-            stmts: vec![stmt],
+        let drop = p.eat_kw("DROP");
+        p.expect_kw("FORK")?;
+        let name = p.fork_name()?;
+        if drop {
+            ForkStmt::Drop(name)
+        } else {
+            let persist = p.eat_kw("PERSIST");
+            if !persist {
+                p.eat_kw("MEMORY");
+            }
+            ForkStmt::Create { name, persist }
         }
     };
     p.skip_semis();
     p.expect_eof()?;
-    Ok(action)
+    Ok(stmt)
+}
+
+/// `[SIMULATE | VALIDATE] EXECUTE nome` senza argomenti: i parametri
+/// arrivano dal chiamante, come per un'azione registrata.
+pub fn parse_registered(src: &str) -> Option<(String, Mode)> {
+    let (first, second) = leading(src);
+    if !first.eq_ignore_ascii_case("EXECUTE") && !second.eq_ignore_ascii_case("EXECUTE") {
+        return None;
+    }
+    let mut p = Parser::new(src, CURRENT).ok()?;
+    let mode = if p.eat_kw("SIMULATE") {
+        Mode::Simulate
+    } else if p.eat_kw("VALIDATE") {
+        Mode::Validate
+    } else {
+        Mode::Execute
+    };
+    if !p.eat_kw("EXECUTE") {
+        return None;
+    }
+    let name = p.action_name().ok()?;
+    p.skip_semis();
+    p.expect_eof().ok()?;
+    Some((name, mode))
+}
+
+pub fn is_show(src: &str) -> bool {
+    let (verb, _) = leading(src);
+    verb.eq_ignore_ascii_case("SHOW") || verb.eq_ignore_ascii_case("TRACE")
+}
+
+/// `SHOW TYPES | EVENTS | ACTIONS | RULES | GROUPS | ACTORS`,
+/// `SHOW ACTOR nome`, `SHOW tipo(id)`, `SHOW tipo WHERE …` e `TRACE evento`.
+pub fn parse_show(src: &str) -> Result<Show> {
+    show(Parser::new(src, CURRENT)?)
+}
+
+fn show(mut p: Parser) -> Result<Show> {
+    let show = if p.eat_kw("TRACE") {
+        p.eat_kw("EVENT");
+        Show::Trace(p.event_name()?)
+    } else {
+        p.expect_kw("SHOW")?;
+        p.show()?
+    };
+    p.skip_semis();
+    p.expect_eof()?;
+    Ok(show)
 }
 
 /// Analizza una sottoscrizione `WATCH`.
@@ -228,25 +434,21 @@ pub fn parse_watch(src: &str) -> Result<WatchSpec> {
 /// Riconosce il catalogo anche dopo commenti iniziali, senza tokenizzare
 /// ogni azione due volte.
 pub fn is_catalog(src: &str) -> bool {
-    fn word(mut src: &str) -> (&str, &str) {
-        src = src.trim_start();
-        while src.starts_with("--") {
-            src = src.split_once('\n').map_or("", |(_, tail)| tail.trim_start());
-        }
-        let end = src
-            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .unwrap_or(src.len());
-        src.split_at(end)
-    }
-    let (verb, rest) = word(src);
+    let (verb, kind) = leading(src);
     let define = verb.eq_ignore_ascii_case("DEFINE");
+    if verb.eq_ignore_ascii_case("DESCRIBE") {
+        return true;
+    }
     if !define && !verb.eq_ignore_ascii_case("DROP") {
         return false;
     }
-    let (kind, _) = word(rest);
     kind.eq_ignore_ascii_case("RULE")
+        || kind.eq_ignore_ascii_case("EVENT")
+        || (!define && kind.eq_ignore_ascii_case("DESCRIPTION"))
         || (define
-            && (kind.eq_ignore_ascii_case("TYPE")
+            && (kind.eq_ignore_ascii_case("EVENTS")
+                || kind.eq_ignore_ascii_case("ACTION")
+                || kind.eq_ignore_ascii_case("TYPE")
                 || kind.eq_ignore_ascii_case("GROUP")
                 || kind.eq_ignore_ascii_case("ACTOR")
                 || kind.eq_ignore_ascii_case("AGGREGATE")
@@ -268,12 +470,29 @@ pub fn is_catalog(src: &str) -> bool {
 /// END
 /// ```
 pub fn parse_catalog(src: &str) -> Result<CatalogStmt> {
-    catalog(src, CURRENT)
+    catalog(Parser::new(src, CURRENT)?)
 }
 
-fn catalog(src: &str, nesting: Nesting) -> Result<CatalogStmt> {
-    let mut p = Parser::new(src, nesting)?;
+fn catalog(mut p: Parser) -> Result<CatalogStmt> {
+    if p.eat_kw("DESCRIBE") {
+        let (name, doc) = p.actor_doc()?;
+        p.skip_semis();
+        p.expect_eof()?;
+        return Ok(CatalogStmt::Describe(name, Some(doc)));
+    }
     if p.eat_kw("DROP") {
+        if p.eat_kw("DESCRIPTION") {
+            let name = p.name("an actor name")?;
+            p.skip_semis();
+            p.expect_eof()?;
+            return Ok(CatalogStmt::Describe(name, None));
+        }
+        if p.eat_kw("EVENT") {
+            let name = p.event_name()?;
+            p.skip_semis();
+            p.expect_eof()?;
+            return Ok(CatalogStmt::Event(EventStmt::Drop(name)));
+        }
         p.expect_kw("RULE")?;
         let name = p.name("a rule name")?;
         p.skip_semis();
@@ -281,6 +500,21 @@ fn catalog(src: &str, nesting: Nesting) -> Result<CatalogStmt> {
         return Ok(CatalogStmt::DropRule(name));
     }
     p.expect_kw("DEFINE")?;
+    if p.eat_kw("ACTION") {
+        let name = p.action_name()?;
+        p.expect_kw("AS")?;
+        let source = p.remaining().to_string();
+        let action = p.action(Mode::Execute)?;
+        p.skip_semis();
+        p.expect_eof()?;
+        return Ok(CatalogStmt::DefineAction { name, source, action });
+    }
+    if p.at_kw("EVENT") || p.at_kw("EVENTS") {
+        let stmt = p.event()?;
+        p.skip_semis();
+        p.expect_eof()?;
+        return Ok(CatalogStmt::Event(stmt));
+    }
     if ["TYPE", "GROUP", "ACTOR", "AGGREGATE", "SPATIAL", "WORLD"]
         .iter()
         .any(|kw| p.at_kw(kw))
@@ -410,23 +644,6 @@ fn catalog(src: &str, nesting: Nesting) -> Result<CatalogStmt> {
     })))
 }
 
-/// Posizione in byte di una riga e colonna (in caratteri, da 1) del testo.
-fn byte_offset(src: &str, pos: Pos) -> usize {
-    let (mut line, mut col) = (1, 1);
-    for (i, c) in src.char_indices() {
-        if line == pos.line && col == pos.column {
-            return i;
-        }
-        if c == '\n' {
-            line += 1;
-            col = 1;
-        } else {
-            col += 1;
-        }
-    }
-    src.len()
-}
-
 fn dup(clause: &str, pos: Pos) -> Error {
     Error::new("duplicate_argument", Phase::Parse, format!("`{clause}` given twice")).at(pos)
 }
@@ -437,6 +654,36 @@ const KEYWORDS: &[&str] = &[
     "AS", "IS", "IN", "EXISTS", "NOT", "AND", "OR", "TRUE", "FALSE", "NULL", "WATCH", "WHERE", "ON", "ENTER", "CHANGE",
     "EXIT", "EVENTS", "EVENT", "RULE", "DO", "DROP", "DEFINE", "WHEN", "LINK", "UNLINK",
 ];
+
+const CLAUSES: &[&str] = &[
+    "WHERE", "ORDER", "LIMIT", "SCAN", "FIELDS", "SET", "DESC", "ASC", "PAGE", "AFTER",
+];
+
+/// Parole con cui può cominciare l'istruzione dopo una query, o chiudersi il
+/// blocco o l'espressione che la contiene.
+const STATEMENTS: &[&str] = &[
+    "END", "REQUIRE", "CREATE", "UPSERT", "GET", "UPDATE", "DELETE", "SET", "REMOVE", "INCREASE", "DECREASE", "LINK",
+    "UNLINK", "EXECUTE", "JOIN", "LEAVE", "MOVE", "SCHEDULE", "CANCEL", "FOR", "SEND", "EMIT", "RETURN", "AS",
+];
+
+/// Le due parole differiscono per una lettera o uno scambio?
+pub(crate) fn close(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let head = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[head..], &b[head..]);
+    let tail = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[..a.len() - tail], &b[..b.len() - tail]);
+    (a.len() <= 1 && b.len() <= 1) || (a.len() == 2 && b.len() == 2 && a[0] == b[1] && a[1] == b[0])
+}
+
+/// Clausole proprie dell'istruzione che contiene una query.
+#[derive(Clone, Copy, PartialEq)]
+enum Clauses {
+    Get,
+    Show,
+    Update,
+    Delete,
+}
 
 struct Parser {
     toks: Vec<Token>,
@@ -449,6 +696,10 @@ struct Parser {
     nesting: Nesting,
     /// Operatori binari annidati nell'ultima espressione letta.
     height: usize,
+    /// Dentro una query: un nome da solo è un campo dell'oggetto esaminato.
+    row: bool,
+    /// Posizione dell'ultima clausola `AFTER`.
+    after: Option<(usize, usize)>,
     /// Testo sorgente, per conservare le condizioni `REQUIRE` di `SCHEDULE`.
     src: String,
 }
@@ -463,8 +714,38 @@ impl Parser {
             loops: 0,
             nesting,
             height: 0,
+            row: false,
+            after: None,
             src: src.to_string(),
         })
+    }
+
+    fn remaining(&self) -> &str {
+        &self.src[self.toks[self.i].start..]
+    }
+
+    fn fork_name(&mut self) -> Result<String> {
+        let pos = self.pos();
+        let name = self.name("a fork name")?;
+        if name.len() > 100 {
+            return Err(Error::new(
+                "invalid_name",
+                Phase::Validate,
+                "fork names are limited to 100 characters",
+            )
+            .at(pos));
+        }
+        Ok(name)
+    }
+
+    fn enter_fork(&mut self) -> Result<String> {
+        self.expect_kw("IN")?;
+        self.expect_kw("FORK")?;
+        let name = self.fork_name()?;
+        if *self.peek() == Tok::Eof {
+            return Err(self.err("expected a statement or `DO … END`"));
+        }
+        Ok(name)
     }
 
     fn peek(&self) -> &Tok {
@@ -499,6 +780,15 @@ impl Parser {
             "syntax_error",
             Phase::Parse,
             format!("{msg}, found {}", self.peek().describe()),
+        )
+        .at(self.pos())
+    }
+
+    fn suggest(&self, keyword: &str) -> Error {
+        Error::new(
+            "syntax_error",
+            Phase::Parse,
+            format!("found {}, did you mean `{keyword}`?", self.peek().describe()),
         )
         .at(self.pos())
     }
@@ -578,7 +868,7 @@ impl Parser {
     /// [KEY espr] [EXPIRES AFTER espr unità] [PRIORITY espr]`, dopo `SCHEDULE`.
     fn schedule(&mut self) -> Result<ScheduleStmt> {
         self.expect_kw("ACTION")?;
-        let action = self.name("an action name")?;
+        let action = self.action_name()?;
         self.expect_kw("FOR")?;
         let target = self.target()?;
         self.expect_kw("AFTER")?;
@@ -598,9 +888,9 @@ impl Parser {
                 stmt.params = self.assigns()?;
             } else if stmt.require.is_none() && self.eat_kw("REQUIRE") {
                 // Si conserva il testo: la condizione si ricompila all'esecuzione.
-                let from = byte_offset(&self.src, self.pos());
+                let from = self.toks[self.i].start;
                 self.expr()?;
-                let to = byte_offset(&self.src, self.pos());
+                let to = self.toks[self.i].start;
                 stmt.require = Some(self.src[from..to].trim().to_string());
             } else if stmt.key.is_none() && self.eat_kw("KEY") {
                 stmt.key = Some(self.expr()?);
@@ -878,6 +1168,28 @@ impl Parser {
         Ok(())
     }
 
+    fn unknown_statement(&self, word: &str) -> Error {
+        match word {
+            "SELECT" | "FIND" => return self.err("expected a statement: read with `GET type WHERE … FIELDS …`"),
+            "INSERT" | "REPLACE" | "MERGE" | "PUT" => {
+                return self
+                    .err("expected a statement: write with `CREATE type(id) WITH …` or `UPSERT type(id) WITH …`");
+            }
+            _ => {}
+        }
+        let commands = [
+            "ATOMIC", "SIMULATE", "VALIDATE", "DEFINE", "DESCRIBE", "WATCH", "SHOW", "TRACE", "FORK", "DROP",
+        ];
+        let suggestion = STATEMENTS
+            .iter()
+            .chain(&commands)
+            .find(|candidate| **candidate != word && !matches!(**candidate, "AS" | "END") && close(word, candidate));
+        match suggestion {
+            Some(known) => self.suggest(known),
+            None => self.err("expected a statement"),
+        }
+    }
+
     fn stmt(&mut self) -> Result<Stmt> {
         let pos = self.pos();
         let kw = match self.peek() {
@@ -896,6 +1208,14 @@ impl Parser {
                 };
                 StmtKind::Create { target, fields }
             }
+            "GET" if *self.peek() == Tok::Star => {
+                return Err(self.err("every field is returned by default: use `GET type WHERE …`"));
+            }
+            "GET" if self.at_type() && !self.at_kw("REF") => {
+                let mut fields = None;
+                let select = self.select(&mut fields, &mut None, Clauses::Get)?;
+                StmtKind::Find { select, fields }
+            }
             "GET" => {
                 let as_ref = self.eat_kw("REF");
                 let target = self.target()?;
@@ -906,6 +1226,23 @@ impl Parser {
                 };
                 StmtKind::Get { target, fields, as_ref }
             }
+            "UPSERT" => {
+                let target = self.target()?;
+                self.expect_kw("WITH")?;
+                StmtKind::Upsert {
+                    target,
+                    fields: self.assigns()?,
+                }
+            }
+            "UPDATE" if self.at_type() => {
+                let mut set = None;
+                let select = self.select(&mut None, &mut set, Clauses::Update)?;
+                match set {
+                    Some(fields) => StmtKind::UpdateAll { select, fields },
+                    None => return Err(self.err("expected `SET`")),
+                }
+            }
+            "DELETE" if self.at_type() => StmtKind::DeleteAll(self.select(&mut None, &mut None, Clauses::Delete)?),
             "UPDATE" => {
                 let target = self.target()?;
                 self.expect_kw("SET")?;
@@ -973,6 +1310,22 @@ impl Parser {
                     from,
                     to: self.group()?,
                 }
+            }
+            "EXECUTE" => {
+                let action = self.action_name()?;
+                let mut args = Vec::new();
+                if self.eat_kw("WITH") {
+                    loop {
+                        let name = self.name("a parameter name")?;
+                        self.expect(Tok::Eq)?;
+                        args.push((name, self.arg()?));
+                        if *self.peek() != Tok::Comma {
+                            break;
+                        }
+                        self.next();
+                    }
+                }
+                StmtKind::Execute { action, args }
             }
             "SCHEDULE" => StmtKind::Schedule(Box::new(self.schedule()?)),
             "CANCEL" => {
@@ -1083,13 +1436,421 @@ impl Parser {
             }
             _ => {
                 self.back();
-                return Err(self.err("expected a statement"));
+                return Err(self.unknown_statement(&kw));
             }
         };
+        if matches!(kw.as_str(), "GET" | "UPDATE" | "DELETE" | "UPSERT") {
+            self.check_object_end()?;
+        }
         Ok(Stmt {
             kind,
             loc: Loc::Text(pos),
         })
+    }
+
+    /// Il token corrente è il nome di un tipo, non un oggetto `tipo(id)`?
+    fn at_type(&self) -> bool {
+        matches!(self.peek(), Tok::Ident(_)) && !self.at_object()
+    }
+
+    fn at_object(&self) -> bool {
+        match self.peek() {
+            Tok::Ident(_) if *self.peek_at(1) == Tok::LParen => true,
+            Tok::Ident(w) => {
+                w.eq_ignore_ascii_case("ACTOR")
+                    && matches!(self.peek_at(1), Tok::Ident(_))
+                    && *self.peek_at(2) == Tok::LParen
+            }
+            _ => false,
+        }
+    }
+
+    /// Esegue `parse` con i nomi soli letti come campi dell'oggetto esaminato.
+    fn in_row<T>(&mut self, parse: fn(&mut Self) -> Result<T>) -> Result<T> {
+        let outer = std::mem::replace(&mut self.row, true);
+        let out = parse(self);
+        self.row = outer;
+        out
+    }
+
+    /// Dopo una query può seguire solo la fine o un'altra istruzione. Per gli
+    /// errori comuni il messaggio dice come scrivere la frase.
+    fn check_query_end(&self, select: &Select) -> Result<()> {
+        let word = match self.peek() {
+            Tok::Comma if select.order.is_some() => return Err(self.err("ORDER BY takes one field")),
+            Tok::Comma => return Err(self.err("join conditions with `AND`")),
+            Tok::Dot => return Err(self.err(format!("write a field of `{}` without its type", select.ty))),
+            Tok::Ident(w) => w.to_ascii_uppercase(),
+            _ => return Ok(()),
+        };
+        let hint = match word.as_str() {
+            "FROM" => format!("use `GET type FIELDS {}`", select.ty),
+            "IS" => "use `= null` or `!= null`".into(),
+            "BETWEEN" => "use `a >= low AND a <= high`".into(),
+            "LIKE" | "ILIKE" => "text patterns are not supported".into(),
+            "GROUP" | "HAVING" => "use `DEFINE AGGREGATE` to group".into(),
+            "OFFSET" => "use `PAGE n`, then `PAGE n AFTER $next`".into(),
+            "NOT" => "`NOT` goes before the whole condition".into(),
+            _ if STATEMENTS.contains(&word.as_str()) => return Ok(()),
+            _ => match CLAUSES.iter().find(|c| close(&word, c)) {
+                Some(clause) => return Err(self.suggest(clause)),
+                None => return Ok(()),
+            },
+        };
+        Err(self.err(hint))
+    }
+
+    /// Una clausola di query dopo un singolo oggetto sarebbe ignorata.
+    fn check_object_end(&self) -> Result<()> {
+        if ["WHERE", "SCAN", "ORDER", "LIMIT", "PAGE"]
+            .iter()
+            .any(|c| self.at_kw(c))
+        {
+            return Err(self.err("this statement names one object: use the type without `(id)` for a query"));
+        }
+        Ok(())
+    }
+
+    /// `tipo` e le clausole ammesse, in qualsiasi ordine.
+    fn select(
+        &mut self,
+        fields: &mut Option<Vec<String>>,
+        set: &mut Option<Assigns>,
+        allowed: Clauses,
+    ) -> Result<Box<Select>> {
+        let mut select = Box::new(Select::all(self.name("an object type")?));
+        loop {
+            let pos = self.pos();
+            let once = |given: bool, clause: &str| if given { Err(dup(clause, pos)) } else { Ok(()) };
+            if self.eat_kw("IN") {
+                if *self.peek() == Tok::LParen {
+                    return Err(self.err("a list is not supported: use `a = 1 OR a = 2` with SCAN, or DB.find_many"));
+                }
+                once(select.group.is_some(), "IN")?;
+                select.group = Some(self.group()?);
+            } else if self.eat_kw("SCAN") {
+                once(select.scan, "SCAN")?;
+                select.scan = true;
+            } else if self.eat_kw("WHERE") {
+                once(select.filter.is_some(), "WHERE")?;
+                select.loc.filter = Loc::Text(pos);
+                select.filter = Some(self.in_row(Self::expr)?);
+            } else if self.eat_kw("ORDER") {
+                once(select.order.is_some(), "ORDER BY")?;
+                self.expect_kw("BY")?;
+                let field = self.name("a field name")?;
+                let descending = self.eat_kw("DESC");
+                if !descending {
+                    self.eat_kw("ASC");
+                }
+                select.order = Some((field, descending));
+            } else if self.eat_kw("LIMIT") {
+                once(select.limit.is_some(), "LIMIT")?;
+                select.loc.limit = Loc::Text(pos);
+                select.limit = Some(self.expr()?);
+            } else if matches!(allowed, Clauses::Get | Clauses::Show) && self.eat_kw("PAGE") {
+                once(select.page.is_some(), "PAGE")?;
+                select.loc.page = Loc::Text(pos);
+                select.page = Some(self.expr()?);
+            } else if matches!(allowed, Clauses::Get | Clauses::Show) && self.eat_kw("AFTER") {
+                once(select.after.is_some(), "AFTER")?;
+                let before = self.toks[self.i - 2].end;
+                select.loc.after = Loc::Text(pos);
+                select.after = Some(self.expr()?);
+                self.after = Some((before, self.toks[self.i - 1].end));
+            } else if allowed == Clauses::Get && self.eat_kw("FIELDS") {
+                once(fields.is_some(), "FIELDS")?;
+                let names = self.name_list()?;
+                if names.iter().any(|n| CLAUSES.iter().any(|c| n.eq_ignore_ascii_case(c))) {
+                    return Err(self.err("a clause follows a comma: remove the last `,`"));
+                }
+                *fields = Some(names);
+            } else if allowed == Clauses::Update && set.is_none() && self.eat_kw("SET") {
+                // Un secondo `SET` è l'istruzione successiva del blocco.
+                *set = Some(self.in_row(Self::assigns)?);
+            } else {
+                self.check_query_end(&select)?;
+                return Ok(select);
+            }
+        }
+    }
+
+    /// `DO azione; azione; … END`, con il testo di ogni azione.
+    fn steps<T>(&mut self, collect: impl Fn(&Self, usize, Action) -> T) -> Result<Vec<T>> {
+        self.expect_kw("DO")?;
+        let mut steps = Vec::new();
+        self.skip_semis();
+        while !self.at_kw("END") {
+            if self.peek() == &Tok::Eof {
+                return Err(self.err("expected `END` to close `DO`"));
+            }
+            if self.at_kw("SIMULATE") || self.at_kw("VALIDATE") {
+                return Err(self.err("write the step without `SIMULATE` or `VALIDATE`"));
+            }
+            if ["DEFINE", "DESCRIBE", "DROP", "FORK", "SHOW", "TRACE"]
+                .iter()
+                .any(|kw| self.at_kw(kw))
+            {
+                return Err(self.err("a sequence contains only actions: run definitions with `IN FORK name DEFINE …`"));
+            }
+            let from = self.toks[self.i].start;
+            let action = self.action(Mode::Execute)?;
+            steps.push(collect(self, from, action));
+            self.skip_semis();
+        }
+        if steps.is_empty() {
+            return Err(self.err("expected at least one step"));
+        }
+        self.expect_kw("END")?;
+        Ok(steps)
+    }
+
+    /// `ATOMIC … END` o una singola istruzione.
+    fn action(&mut self, mode: Mode) -> Result<Action> {
+        Ok(if self.eat_kw("ATOMIC") {
+            let relaxed = self.eat_kw("RELAXED");
+            if !relaxed {
+                self.eat_kw("STRONGEST");
+            }
+            let mut stmts = Vec::new();
+            self.skip_semis();
+            while !self.at_kw("END") {
+                if self.peek() == &Tok::Eof {
+                    return Err(self.err("expected `END` to close the `ATOMIC` block"));
+                }
+                stmts.push(self.stmt()?);
+                self.skip_semis();
+            }
+            self.expect_kw("END")?;
+            Action {
+                mode,
+                atomic: true,
+                relaxed,
+                stmts,
+            }
+        } else {
+            let stmt = self.stmt()?;
+            Action {
+                mode,
+                atomic: false,
+                relaxed: false,
+                stmts: vec![stmt],
+            }
+        })
+    }
+
+    /// `tipo(id)` è un oggetto, `$nome` da solo si passa così com'è, il
+    /// resto è un'espressione.
+    fn arg(&mut self) -> Result<Arg> {
+        let start = self.i;
+        if self.at_object() || matches!(self.peek(), Tok::Param(_)) {
+            let target = self.target()?;
+            let ends = match self.peek() {
+                Tok::Comma | Tok::Semi | Tok::Eof => true,
+                Tok::Ident(w) => STATEMENTS.contains(&w.to_ascii_uppercase().as_str()),
+                _ => false,
+            };
+            if ends {
+                return Ok(match target {
+                    Target::Param(name) => Arg::Param(name),
+                    target => Arg::Object(target),
+                });
+            }
+            self.i = start;
+        }
+        Ok(Arg::Value(self.expr()?))
+    }
+
+    fn action_name(&mut self) -> Result<String> {
+        if matches!(self.peek(), Tok::Str(_)) {
+            let pos = self.pos();
+            let name = self.sentence("an action name")?;
+            crate::value::check_name_len(&name, "action name").map_err(|e| e.at(pos))?;
+            return Ok(name);
+        }
+        let pos = self.pos();
+        let mut name = self.name("an action name")?;
+        while *self.peek() == Tok::Dot {
+            self.next();
+            name.push('.');
+            name.push_str(&self.name("a name after the dot")?);
+        }
+        crate::value::check_name_len(&name, "action name").map_err(|e| e.at(pos))?;
+        Ok(name)
+    }
+
+    fn event_name(&mut self) -> Result<String> {
+        match self.next() {
+            Tok::Str(s) | Tok::Ident(s) => Ok(s),
+            _ => {
+                self.back();
+                Err(self.err("expected an event name"))
+            }
+        }
+    }
+
+    fn show(&mut self) -> Result<Show> {
+        let views = [
+            ("ACTORS", Show::Actors),
+            ("EVENTS", Show::Events),
+            ("ACTIONS", Show::Actions),
+            ("TYPES", Show::Types),
+            ("RULES", Show::Rules),
+            ("GROUPS", Show::Groups),
+        ];
+        // Da sola è una parola del catalogo, con altre clausole è un tipo.
+        if matches!(self.peek_at(1), Tok::Eof | Tok::Semi) {
+            if let Some((_, view)) = views.into_iter().find(|(kw, _)| self.eat_kw(kw)) {
+                return Ok(view);
+            }
+        }
+        if self.at_kw("ACTOR") && matches!(self.peek_at(1), Tok::Ident(_)) && *self.peek_at(2) != Tok::LParen {
+            self.next();
+            return Ok(Show::Actor(self.name("an actor name")?));
+        }
+        if self.at_object() {
+            self.eat_kw("ACTOR");
+            let ty = self.name("an object type")?;
+            self.expect(Tok::LParen)?;
+            let id = self.expr()?;
+            self.expect(Tok::RParen)?;
+            let same = Expr::Bin(BinOp::Eq, Box::new(Expr::Id(Target::Row)), Box::new(id));
+            return Ok(Show::Object(Box::new(Select {
+                filter: Some(same),
+                ..Select::all(ty)
+            })));
+        }
+        if self.at_type() {
+            let start = self.i;
+            let select = self.select(&mut None, &mut None, Clauses::Show)?;
+            // Un nome da solo è quasi sempre un elenco scritto male.
+            if self.i > start + 1 {
+                // Escludi commenti e punti e virgola dopo l'ultimo token.
+                let end = self.toks[self.i - 1].end;
+                let mut text = self.src[..end].to_string();
+                if let Some((from, to)) = self.after {
+                    text.replace_range(from..to, " ");
+                }
+                let text = text.trim().to_string();
+                return Ok(Show::Found(select, text));
+            }
+            self.i = start;
+        }
+        Err(self
+            .err("expected ACTORS, ACTOR name, EVENTS, ACTIONS, TYPES, RULES, GROUPS, FORKS, type(id) or type WHERE …"))
+    }
+
+    fn sentence(&mut self, what: &str) -> Result<String> {
+        match self.next() {
+            Tok::Str(text) if !text.trim().is_empty() => Ok(text),
+            _ => {
+                self.back();
+                Err(self.err(format!("expected {what} in double quotes")))
+            }
+        }
+    }
+
+    /// `ACTOR nome "chi è" [RELATION …] [ON …] END`, dopo `DESCRIBE`.
+    fn actor_doc(&mut self) -> Result<(String, ActorDoc)> {
+        self.expect_kw("ACTOR")?;
+        let name = self.name("an actor name")?;
+        let mut doc = ActorDoc {
+            text: self.sentence("what the actor does")?,
+            relations: Vec::new(),
+            reactions: Vec::new(),
+        };
+        loop {
+            self.skip_semis();
+            let pos = self.pos();
+            if self.eat_kw("RELATION") {
+                let verb = self.name("a verb such as `works_for`")?;
+                let many = self.eat_kw("MANY");
+                if !many && !self.eat_kw("ONE") {
+                    return Err(self.err("expected `ONE` or `MANY`"));
+                }
+                let to = self.name("the related actor or object")?;
+                let by = if self.eat_kw("BY") {
+                    Some(self.name("the field that holds the key")?)
+                } else {
+                    None
+                };
+                if doc.relations.iter().any(|r| r.verb == verb && r.to == to) {
+                    return Err(dup(&format!("{verb} {to}"), pos));
+                }
+                doc.relations.push(Relation { verb, many, to, by });
+            } else if self.eat_kw("ON") {
+                let event = self.event_name()?;
+                self.expect_kw("EFFECT")?;
+                let effect = self.sentence("the effect")?;
+                let mut then = Vec::new();
+                if self.eat_kw("THEN") {
+                    loop {
+                        let event = self.event_name()?;
+                        let to = if self.eat_kw("TO") {
+                            Some(self.name("an actor name")?)
+                        } else {
+                            None
+                        };
+                        then.push((event, to));
+                        if *self.peek() != Tok::Comma {
+                            break;
+                        }
+                        self.next();
+                    }
+                }
+                if doc.reactions.iter().any(|r| r.event == event) {
+                    return Err(dup(&format!("ON {event}"), pos));
+                }
+                doc.reactions.push(Reaction { event, effect, then });
+            } else if self.eat_kw("END") {
+                return Ok((name, doc));
+            } else {
+                return Err(self.err("expected `RELATION`, `ON` or `END`"));
+            }
+        }
+    }
+
+    /// `EVENT nome [WITH campo tipo [OPTIONAL], …]` o `EVENTS STRICT | OPEN`.
+    fn event(&mut self) -> Result<EventStmt> {
+        if self.eat_kw("EVENTS") {
+            let strict = self.eat_kw("STRICT");
+            if !strict {
+                self.expect_kw("OPEN")?;
+            }
+            return Ok(EventStmt::Strict(strict));
+        }
+        self.expect_kw("EVENT")?;
+        let pos = self.pos();
+        let event = self.event_name()?;
+        crate::value::check_name_len(&event, "event name").map_err(|e| e.at(pos))?;
+        let mut fields = crate::db::EventFields::new();
+        if self.eat_kw("WITH") {
+            loop {
+                let pos = self.pos();
+                let field = self.name("a field name")?;
+                let ty = match self.peek() {
+                    Tok::Ident(w) => w.to_ascii_lowercase(),
+                    _ => String::new(),
+                };
+                if !crate::db::describe::FIELD_TYPES.contains(&ty.as_str()) {
+                    let types = crate::db::describe::FIELD_TYPES.join(", ");
+                    return Err(self.err(format!("expected the type of `{field}` ({types})")));
+                }
+                self.next();
+                let optional = self.eat_kw("OPTIONAL");
+                if fields.insert(field.clone(), (ty, optional)).is_some() {
+                    return Err(dup(&field, pos));
+                }
+                if fields.len() > limits::MAX_FIELDS_PER_OBJECT {
+                    return Err(Error::new("limit_exceeded", Phase::Parse, "too many fields").at(pos));
+                }
+                if *self.peek() != Tok::Comma {
+                    break;
+                }
+                self.next();
+            }
+        }
+        Ok(EventStmt::Define(event, fields))
     }
 
     fn return_item(&mut self) -> Result<ReturnItem> {
@@ -1420,7 +2181,8 @@ impl Parser {
             }
             Tok::Ident(w)
                 if ["SUM", "COUNT", "MIN", "MAX", "AVG"].contains(&w.to_ascii_uppercase().as_str())
-                    && !matches!(self.peek_at(1), Tok::LParen | Tok::Dot) =>
+                    && !matches!(self.peek_at(1), Tok::LParen | Tok::Dot)
+                    && (!self.row || matches!(self.peek_at(1), Tok::Ident(_))) =>
             {
                 self.next();
                 let op = w.to_ascii_lowercase();
@@ -1440,13 +2202,42 @@ impl Parser {
                 if op != "count" && field.is_none() {
                     return Err(self.err(format!("{} needs a field", op.to_ascii_uppercase())));
                 }
-                self.expect_kw("IN")?;
-                Ok(Expr::Reduce {
-                    op,
-                    ty,
-                    field,
-                    group: Box::new(self.group()?),
-                })
+                if ty.is_none() && (self.at_kw("WHERE") || self.at_kw("SCAN")) {
+                    let op = op.to_ascii_uppercase();
+                    return Err(self.err(format!("a query needs an object type: `{op} type.field WHERE …`")));
+                }
+                let group = if ty.is_some() && (self.at_kw("WHERE") || self.at_kw("SCAN")) {
+                    None
+                } else {
+                    self.expect_kw("IN")?;
+                    Some(self.group()?)
+                };
+                let scan = self.eat_kw("SCAN");
+                let where_pos = self.pos();
+                let filtered = self.eat_kw("WHERE");
+                match (ty, group) {
+                    (ty, Some(group)) if !scan && !filtered => Ok(Expr::Reduce {
+                        op,
+                        ty,
+                        field,
+                        group: Box::new(group),
+                    }),
+                    (Some(ty), group) => Ok(Expr::Aggregate {
+                        op,
+                        field,
+                        select: Box::new(Select {
+                            group,
+                            scan,
+                            loc: QueryLoc {
+                                filter: Loc::Text(where_pos),
+                                ..Default::default()
+                            },
+                            filter: if filtered { Some(self.in_row(Self::expr)?) } else { None },
+                            ..Select::all(ty)
+                        }),
+                    }),
+                    (None, _) => Err(self.err("a filtered reduction needs an object type")),
+                }
             }
             Tok::Ident(w) if w.eq_ignore_ascii_case("EXISTS") => {
                 self.next();
@@ -1455,9 +2246,33 @@ impl Parser {
             Tok::Param(_) | Tok::Ident(_) => {
                 if let Tok::Ident(w) = self.peek() {
                     let upper = w.to_ascii_uppercase();
-                    if KEYWORDS.contains(&upper.as_str()) && *self.peek_at(1) != Tok::LParen {
+                    // `group = 1` in una query: il confronto rende univoco il nome.
+                    let compared = self.row
+                        && matches!(
+                            self.peek_at(1),
+                            Tok::Eq | Tok::Ne | Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge
+                        );
+                    if KEYWORDS.contains(&upper.as_str()) && *self.peek_at(1) != Tok::LParen && !compared {
                         return Err(self.err("expected an expression"));
                     }
+                }
+                if self.row && self.at_type() {
+                    let compared = matches!(
+                        self.peek_at(1),
+                        Tok::Eq | Tok::Ne | Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge
+                    );
+                    if !compared && CLAUSES.iter().any(|c| self.at_kw(c)) {
+                        return Err(self.err("expected an expression"));
+                    }
+                    let field = self.name("a field name")?;
+                    return Ok(if field == "id" {
+                        Expr::Id(Target::Row)
+                    } else {
+                        Expr::Field(FieldRef {
+                            target: Target::Row,
+                            field,
+                        })
+                    });
                 }
                 let target = self.target()?;
                 self.target_suffix(target)
@@ -1485,7 +2300,7 @@ impl Parser {
         }
         match target {
             Target::Param(name) => Ok(Expr::Param(name)),
-            Target::Literal { .. } => {
+            Target::Literal { .. } | Target::Row => {
                 Err(self.err("an object cannot be used as a value; use `.field`, `.id`, `IS` or `IN group`"))
             }
         }

@@ -428,87 +428,6 @@ impl Database {
             .ok_or_else(|| fail("not_found", format!("missing object {id}")))
     }
 
-    fn check_downgrade(&self, id: &Identity, policy: Policy) -> Result<()> {
-        if policy != Policy::Memory {
-            return Ok(());
-        }
-        let has_state = match self.overlay().filter(|o| !o.catalog.is_empty()) {
-            None => self.actors.has_persistent_state(id),
-            Some(o) => {
-                let remains = |slot: Slot| o.catalog.get(&slot).is_none_or(Option::is_some);
-                o.catalog.iter().any(|(slot, def)| {
-                    def.is_some()
-                        && matches!(slot,
-                    Slot::Message(owner,_) | Slot::Temporal(owner,_) | Slot::Expires(owner) if owner==id)
-                }) || self
-                    .actors
-                    .queues
-                    .get(id)
-                    .is_some_and(|q| q.keys().any(|(_, seq)| remains(Slot::Message(id.clone(), *seq))))
-                    || self
-                        .actors
-                        .clocks
-                        .get(id)
-                        .is_some_and(|c| c.keys().any(|f| remains(Slot::Temporal(id.clone(), f.clone()))))
-                    || (self.actors.expires.contains_key(id) && remains(Slot::Expires(id.clone())))
-            }
-        };
-        if has_state || self.actors.ephemeral_by_type.contains_key(id.ty.as_str()) {
-            return Err(fail(
-                "mixed_persistence",
-                format!("{id} has persistent mail or timers and requires DURABLE or BUFFERED"),
-            ));
-        }
-        Ok(())
-    }
-
-    pub(super) fn validate_persistence(&self, changes: &[Change], edits: &Edits) -> Result<()> {
-        if !self.persistence.policies.groups.is_empty() || !self.actors.event_families.is_empty() {
-            for ch in changes {
-                if let Some(after) = &ch.after {
-                    let check = match &ch.before {
-                        Some(before) => before.groups != after.groups && !self.persistence.policies.groups.is_empty(),
-                        None => self.actors.ephemeral_by_type.contains_key(ch.identity.ty.as_str()),
-                    };
-                    if check {
-                        self.check_downgrade(&ch.identity, self.persistence.policies.effective(&ch.identity, after))?;
-                    }
-                }
-            }
-        }
-        // Un lotto di attori effimeri introduce una scadenza per ogni riga.
-        // Evita una ricerca lineare per ciascuna scadenza.
-        let mut rows = None;
-        for (slot, value) in edits {
-            if value.is_none() {
-                continue;
-            }
-            // La mailbox di un attore ha la propria policy (`MAILBOX`).
-            if let Slot::Message(id, _) = slot {
-                if self.mailbox_policy(id).is_some() {
-                    continue;
-                }
-            }
-            if let Slot::Temporal(id, _) | Slot::Expires(id) | Slot::Message(id, _) = slot {
-                let changed = if changes.len() > 16 && edits.len() > 1 {
-                    rows.get_or_insert_with(|| changes.iter().map(|ch| (&ch.identity, ch)).collect::<HashMap<_, _>>())
-                        .get(id)
-                        .copied()
-                } else {
-                    changes.iter().find(|c| &c.identity == id)
-                };
-                let row = changed.map_or_else(|| self.working_object(id), |c| c.after.as_ref());
-                if !row.is_some_and(|r| self.persistence.policies.effective(id, r) != Policy::Memory) {
-                    return Err(fail(
-                        "mixed_persistence",
-                        "persistent timers and mail require DURABLE or BUFFERED objects",
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Valida l'intero piano prima di modificare il catalogo. Confronta le
     /// policy finali, così l'ordine delle dichiarazioni non cambia il risultato.
     pub(super) fn define_policies(&mut self, declarations: Vec<PolicyDecl>) -> Result<Outcome> {
@@ -561,7 +480,7 @@ impl Database {
             if from == to {
                 continue;
             }
-            self.check_downgrade(id, to)?;
+            self.view().check_downgrade(id, to)?;
             if to == Policy::Memory {
                 if unconfirmed.effective(id, row) == Policy::Memory {
                     return Err(fail("invalid_param", format!("demoting {id} to MEMORY requires FORCE")));
@@ -994,6 +913,7 @@ impl Database {
         let policies = &self.persistence.policies;
         let object = |id: &Identity| {
             let p = self
+                .view()
                 .working_object(id)
                 .map_or_else(|| policies.base(&id.ty), |row| policies.effective(id, row));
             // Una rimozione deve cancellare anche una vecchia copia su disco.
@@ -1007,7 +927,7 @@ impl Database {
             Slot::Message(id, _) => self.mailbox_policy(id).unwrap_or_else(|| object(id)),
             Slot::Temporal(id, _) | Slot::Expires(id) => object(id),
             Slot::Scheduled(key) => {
-                let prior = match self.overlay().and_then(|o| o.catalog.get(slot)) {
+                let prior = match self.view().overlay.and_then(|o| o.catalog.get(slot)) {
                     Some(Some(Definition::Scheduled(s))) => Some(&s.target),
                     Some(_) => None,
                     None => self.schedules.get(key).map(|s| &s.target),
@@ -1087,7 +1007,7 @@ impl Database {
         self.check_storage()?;
         self.reclaim();
         let changes = &entry.changes[..object_count];
-        self.validate_persistence(changes, edits)?;
+        self.view().validate_persistence(changes, edits)?;
         let (edits, buffered, edit_delay) = self.split_edits(edits);
         let edits = edits.as_ref();
         let revision = entry.revision;
@@ -1343,5 +1263,88 @@ impl Persistence {
             }
         }
         batch
+    }
+}
+
+impl<'a> View<'a> {
+    fn check_downgrade(&self, id: &Identity, policy: Policy) -> Result<()> {
+        if policy != Policy::Memory {
+            return Ok(());
+        }
+        let has_state = match self.overlay.filter(|o| !o.catalog.is_empty()) {
+            None => self.actors.has_persistent_state(id),
+            Some(o) => {
+                let remains = |slot: Slot| o.catalog.get(&slot).is_none_or(Option::is_some);
+                o.catalog.iter().any(|(slot, def)| {
+                    def.is_some()
+                        && matches!(slot,
+                    Slot::Message(owner,_) | Slot::Temporal(owner,_) | Slot::Expires(owner) if owner==id)
+                }) || self
+                    .actors
+                    .queues
+                    .get(id)
+                    .is_some_and(|q| q.keys().any(|(_, seq)| remains(Slot::Message(id.clone(), *seq))))
+                    || self
+                        .actors
+                        .clocks
+                        .get(id)
+                        .is_some_and(|c| c.keys().any(|f| remains(Slot::Temporal(id.clone(), f.clone()))))
+                    || (self.actors.expires.contains_key(id) && remains(Slot::Expires(id.clone())))
+            }
+        };
+        if has_state || self.actors.ephemeral_by_type.contains_key(id.ty.as_str()) {
+            return Err(fail(
+                "mixed_persistence",
+                format!("{id} has persistent mail or timers and requires DURABLE or BUFFERED"),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_persistence(&self, changes: &[Change], edits: &Edits) -> Result<()> {
+        if !self.persistence.policies.groups.is_empty() || !self.actors.event_families.is_empty() {
+            for ch in changes {
+                if let Some(after) = &ch.after {
+                    let check = match &ch.before {
+                        Some(before) => before.groups != after.groups && !self.persistence.policies.groups.is_empty(),
+                        None => self.actors.ephemeral_by_type.contains_key(ch.identity.ty.as_str()),
+                    };
+                    if check {
+                        self.check_downgrade(&ch.identity, self.persistence.policies.effective(&ch.identity, after))?;
+                    }
+                }
+            }
+        }
+        // Un lotto di attori effimeri introduce una scadenza per ogni riga.
+        // Evita una ricerca lineare per ciascuna scadenza.
+        let mut rows = None;
+        for (slot, value) in edits {
+            if value.is_none() {
+                continue;
+            }
+            // La mailbox di un attore ha la propria policy (`MAILBOX`).
+            if let Slot::Message(id, _) = slot {
+                if self.mailbox_policy(id).is_some() {
+                    continue;
+                }
+            }
+            if let Slot::Temporal(id, _) | Slot::Expires(id) | Slot::Message(id, _) = slot {
+                let changed = if changes.len() > 16 && edits.len() > 1 {
+                    rows.get_or_insert_with(|| changes.iter().map(|ch| (&ch.identity, ch)).collect::<HashMap<_, _>>())
+                        .get(id)
+                        .copied()
+                } else {
+                    changes.iter().find(|c| &c.identity == id)
+                };
+                let row = changed.map_or_else(|| self.working_object(id), |c| c.after.as_ref());
+                if !row.is_some_and(|r| self.persistence.policies.effective(id, r) != Policy::Memory) {
+                    return Err(fail(
+                        "mixed_persistence",
+                        "persistent timers and mail require DURABLE or BUFFERED objects",
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 }

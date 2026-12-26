@@ -20,8 +20,13 @@ pub(crate) struct BatchOverlay {
 }
 
 impl BatchOverlay {
-    pub(super) fn extend(&mut self, staged: &persistence::Staged, views: &views::Views) {
-        let changes = &staged.entry.changes[..staged.object_count];
+    pub(super) fn extend<'i>(
+        &mut self,
+        changes: &[Change],
+        edits: &Edits,
+        released: impl Iterator<Item = &'i Identity>,
+        views: &views::Views,
+    ) {
         for ch in changes {
             let id = &ch.identity;
             let (before, after) = (ch.before.as_ref(), ch.after.as_ref());
@@ -37,17 +42,16 @@ impl BatchOverlay {
             self.objects.insert(id.clone(), ch.after.clone());
         }
         views.overlay_keys(changes, &mut self.unique);
-        for (slot, value) in &staged.edits {
+        for (slot, value) in edits {
             if let Slot::Message(_, seq) = slot {
                 self.sequence = self.sequence.max(*seq);
             }
             self.catalog.insert(slot.clone(), value.clone());
         }
-        if staged.edits.keys().any(changes_epoch) {
+        if edits.keys().any(changes_epoch) {
             self.epoch += 1;
         }
-        self.released.extend(staged.released.iter().cloned());
-        self.indexed += 1;
+        self.released.extend(released.cloned());
     }
 }
 
@@ -58,15 +62,12 @@ pub(super) fn changes_epoch(slot: &Slot) -> bool {
     )
 }
 
-impl Database {
-    pub(super) fn overlay(&self) -> Option<&BatchOverlay> {
-        self.overlay.active.then_some(&self.overlay)
-    }
-
-    pub(super) fn working_object(&self, id: &Identity) -> Option<&Record> {
-        match self.overlay().and_then(|o| o.objects.get(id)) {
+impl<'a> View<'a> {
+    pub(super) fn working_object(&self, id: &Identity) -> Option<&'a Record> {
+        let db = self.database();
+        match self.overlay.and_then(|o| o.objects.get(id)) {
             Some(row) => row.as_ref(),
-            None => self.objects.get(id),
+            None => db.objects.get(id),
         }
     }
 
@@ -75,35 +76,27 @@ impl Database {
     }
 
     pub(super) fn same_group(&self, group: &Group, seen: &[Identity]) -> bool {
-        if self.overlay().is_some_and(|o| o.groups.contains_key(group)) {
+        if self.overlay.is_some_and(|o| o.groups.contains_key(group)) {
             self.working_members(group) == seen
         } else {
             self.groups.get(group).map_or(seen.is_empty(), |m| m.iter().eq(seen))
         }
     }
 
-    pub(super) fn working_revision(&self) -> u64 {
-        if self.overlay.active {
-            self.base_revision()
-        } else {
-            self.revision
-        }
-    }
-
     pub(super) fn working_epoch(&self) -> u64 {
-        self.catalog_epoch + self.overlay().map_or(0, |o| o.epoch)
+        self.catalog_epoch + self.overlay.map_or(0, |o| o.epoch)
     }
 
     pub(super) fn message_sequence(&self) -> u64 {
         self.actors
             .sequence
             .max(self.working_revision())
-            .max(self.overlay().map_or(0, |o| o.sequence))
+            .max(self.overlay.map_or(0, |o| o.sequence))
     }
 
     pub(super) fn authorize(&self, grants: &Grants) -> Result<()> {
         if self
-            .overlay()
+            .overlay
             .is_some_and(|o| grants.0.iter().any(|(id, _)| o.released.contains(id)))
         {
             return Err(fail("lease_expired", "lease released by a previous revision"));

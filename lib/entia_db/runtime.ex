@@ -37,6 +37,35 @@ defmodule EntiaDB.Runtime do
     end
   end
 
+  # Dove è stato aperto il database: i fork persistenti stanno lì accanto.
+  @doc false
+  def remember(db, path, namespace, opts) do
+    root = path <> ".forks"
+
+    dir =
+      if namespace,
+        do: Path.join(root, "ns-" <> Base.encode16(namespace, case: :lower)),
+        else: root
+
+    given = Map.new(opts, fn {key, value} -> {to_string(key), value} end)
+
+    inherited =
+      for key <- [:wal, :history, :log_retention],
+          name = Atom.to_string(key),
+          Map.has_key?(given, name),
+          do: {key, given[name]}
+
+    :ets.insert(@config, {{:origin, db}, {dir, [runtime: options(db)] ++ inherited}})
+  end
+
+  @doc false
+  def origin(db) do
+    case :ets.lookup(@config, {:origin, db}) do
+      [{_, origin}] -> origin
+      [] -> nil
+    end
+  end
+
   @doc false
   def partition(db, object), do: :erlang.phash2(address(object), options(db)[:workers])
 
@@ -117,6 +146,7 @@ defmodule EntiaDB.Runtime do
     end
 
     :ets.delete(@config, db)
+    :ets.delete(@config, {:origin, db})
     :ok
   end
 

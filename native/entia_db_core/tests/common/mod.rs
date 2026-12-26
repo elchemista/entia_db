@@ -27,6 +27,19 @@ pub fn run(db: &mut Database, text: &str) -> Outcome {
         .unwrap_or_else(|e| panic!("{text}: {e}"))
 }
 
+/// Esegue `SIMULATE DO … END` su un fork virtuale che resta aperto.
+pub fn in_fork(db: &Database, fork: &mut db::Fork, text: &str) -> Output {
+    try_in_fork(db, fork, text).unwrap_or_else(|e| panic!("{text}: {e}"))
+}
+
+pub fn try_in_fork(db: &Database, fork: &mut db::Fork, text: &str) -> Result<Output> {
+    let steps = parser::parse_simulation(text)?;
+    db::run_steps(fork, steps, &Params::new(), &Grants::default(), &mut |work| {
+        work(db);
+        Ok(())
+    })
+}
+
 pub fn value(out: &Outcome) -> Value {
     match &out.output {
         Output::Value(v) => v.clone(),

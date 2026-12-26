@@ -1,6 +1,6 @@
 //! Adattatore Rustler di EntiaDB.
 //!
-//! Espone `open`, `prepare`, `execute`, `try_read`, `subscribe`,
+//! Espone `open`, `check_eal`, `prepare`, `execute`, `try_read`, `subscribe`,
 //! `unsubscribe` e `close`. Il linguaggio e l'esecutore vivono in
 //! `entia_db_core`; qui si convertono solo termini, risorse ed errori.
 //! I nomi forniti dagli utenti restano binary: l'adattatore crea atomi solo
@@ -41,6 +41,7 @@ mod atoms {
         get, fetch, fields, info, read, id, identity, revision, version, projection, instance, db_id,
         log_start, history_capacity, history_count, objects, subscriptions, closed, result, changes, events, before, after,
         params, value, all, unknown, group, groups, mode, validate, simulate, rule, depth, fired,
+        any, page, rows, next, steps, fork, create, run, drop, list, schedules, action, target, cancel, failed,
         execute_mode = "execute"
     }
 }
@@ -137,9 +138,21 @@ fn open<'a>(env: Env<'a>, path: Term<'a>, opts: Term<'a>) -> Term<'a> {
 #[rustler::nif(schedule = "DirtyCpu")]
 fn fork(env: Env, db: ResourceArc<DbResource>) -> Term {
     let result = (|| {
-        // Il catalogo del fork viene letto da redb. Attendere anche la
-        // pubblicazione in RAM impedisce di mescolare revisioni diverse.
-        let forked = Session::new(env, &db).parts().0.as_ref().ok_or_else(closed)?.fork()?;
+        // Il catalogo si legge da redb a una revisione pubblicata. Gli oggetti
+        // si copiano a fette, senza fermare chi scrive.
+        let mut snapshot = Session::new(env, &db)
+            .parts()
+            .0
+            .as_ref()
+            .ok_or_else(closed)?
+            .begin_fork()?;
+        loop {
+            db.yield_to_writers();
+            if !snapshot.advance(db.read_db().as_ref().ok_or_else(closed)?)? {
+                break;
+            }
+        }
+        let forked = snapshot.finish()?;
         Ok((
             atoms::ok(),
             new_resource(
@@ -151,6 +164,24 @@ fn fork(env: Env, db: ResourceArc<DbResource>) -> Term {
             ),
         )
             .encode(env))
+    })();
+    reply(env, result)
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn check_eal<'a>(env: Env<'a>, source: Term<'a>, validate: bool) -> Term<'a> {
+    let result = (|| {
+        if validate && source.is_tuple() {
+            prepare_input(0, source)?;
+        } else {
+            let text = eal_text(source)?;
+            if validate {
+                core::parser::validate(text)?;
+            } else {
+                core::parser::check_syntax(text)?;
+            }
+        }
+        Ok(atoms::ok().encode(env))
     })();
     reply(env, result)
 }

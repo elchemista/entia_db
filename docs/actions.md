@@ -54,17 +54,54 @@ the write block.
 | Structured AST | The SDK sends typed nodes and parameters with a format version. The engine checks structure, limits, and allowed operators. |
 | Prepared action | The client passes back a local reference to the already verified plan and the new parameters. The engine checks plan validity, types, and current permissions. |
 
-Text and AST flow into the same validator. The catalog resolves types,
-fields, indexes, and actions. The planner chooses access paths and produces a
-sequence of typed Rust instructions, the internal intermediate representation.
-Only the engine can build these instructions. A client can supply an AST, but
-cannot skip checks by sending internal instructions.
+Text and structured actions share a validator. `EntiaDB.prepare/2` returns
+a reusable plan tied to the open instance. Each execution binds the
+parameters and checks the preconditions against current data.
 
-`prepare` keeps the plan in the open instance. Every execution binds the
-parameters separately from the text, rechecks authorization, and evaluates
-the preconditions against current data. An incompatible change to the schema,
-to the indexes used, or to the definition returns `stale_plan`. A prepared
-plan does not carry the permissions of whoever created it.
+## Checking EAL offline
+
+Use `EntiaDB.check_syntax/1` to parse a complete UTF-8 input. Use
+`EntiaDB.validate/1` to include static checks such as parameter usage,
+incompatible query clauses, literal page sizes, cursor format and rule
+bindings. Both work without a database and have no side effects.
+
+```elixir
+query = "GET task\n  PAGE 0"
+:ok = EntiaDB.check_syntax(query)
+{:error, %EntiaDB.Error{phase: :validate, position: {2, 3}}} = EntiaDB.validate(query)
+
+:ok = EntiaDB.validate("GET task WHERE state = $state PAGE 20 AFTER $next")
+:ok = EntiaDB.validate({:get, {:query, :task, page: 20}})
+```
+
+A text error identifies a one-based line and column when available. An AST
+error uses `path` inside the versioned action. An offline check cannot tell
+whether an index or a registered action exists, whether a supplied cursor
+belongs to the current query, or whether the data meets a precondition.
+For repeated execution, call `prepare/2` directly. It includes the static
+checks and keeps the plan for reuse.
+
+### Checking files in CI
+
+```sh
+mix entia.doctor --eal queries/*.eal
+mix entia.doctor --eal actions/transfer.eal --syntax-only
+echo 'GET task WHERE done = $done PAGE 10' | mix entia.doctor --eal -
+```
+
+Each file or standard input holds one complete EAL command, including an
+`ATOMIC … END` block, `SIMULATE DO … END`, a catalog declaration, `WATCH`,
+`SHOW`, or a fork command. Use separate files for independent commands.
+The doctor checks all inputs, prints the first error per failed input and
+exits with a nonzero status if any check fails.
+
+```text
+queries/tasks.eal:2:3: validate type_error: PAGE needs an integer from 1 to 4096
+  PAGE 0
+  ^
+```
+
+Without `--eal`, the doctor checks [migrations](migrations.md).
 
 ## Language capabilities
 
@@ -125,6 +162,8 @@ DEFINE ACTOR <name> [OWNS GROUP <keyed family>] [STATE <type>, …] [MEMBERS GRO
 DEFINE ACTOR <name> STATE <type> [MEMBERS GROUP <family>] EPHEMERAL <positive integer> <unit> END
 DEFINE ACTOR <name> STATE <type> [MEMBERS GROUP <family>] EPHEMERAL UNTIL EVENT "<event>" BY <field> END
 <unit> = MILLISECONDS | SECONDS | MINUTES
+DEFINE EVENT <name> [WITH <field> <value type> [OPTIONAL], …]
+DEFINE EVENTS STRICT | OPEN
 DEFINE AGGREGATE <name> COUNT | SUM | MIN | MAX | AVG [<field>] [BY <field>] OVER GROUP <family>(<key> | *)
 <world_policy> = DURABLE | BUFFERED <positive integer> MS
 <policy> = <world_policy> | MEMORY
@@ -212,12 +251,16 @@ accepts `{:atomic, statements}`, `{:atomic, :strongest, statements}` and
 | --- | --- |
 | Identity | `CREATE fleet("F6") WITH fuel = 500, status = "idle"` · `DELETE $ship` |
 | Read | `GET fleet("F6")` · `GET fleet("F6") FIELDS fuel, health` · `GET REF $ship FIELDS fuel` |
+| Query | `GET fleet WHERE status = "idle" AND fuel > $min ORDER BY fuel DESC LIMIT 10 FIELDS fuel` |
+| Bulk change | `UPDATE fleet WHERE status = "idle" SET fuel = fuel + 1` · `DELETE fleet WHERE fuel = 0` |
+| Create or update | `UPSERT fleet("F6") WITH fuel = 500` |
 | State | `UPDATE $ship SET fuel = 1, status = "idle"` · `SET $ship.status TO "moving"` · `REMOVE $ship.note` · `INCREASE $ship.fuel BY 10` · `DECREASE $ship.fuel BY $cost` |
 | Membership | `JOIN $ship TO group sector(12)` · `LEAVE $ship FROM group sector(12)` · `MOVE $ship FROM group sector($from) TO group sector($to)` |
 | Control | `REQUIRE expression` · `EMIT "name" WITH field = expression` |
 | Result | `RETURN $ship.fuel` · `RETURN $ship.fuel, $ship.id, $cost * 2 AS double` · `RETURN REF $ship FIELDS fuel` |
 | Iteration | `FOR EACH fleet $f IN group union($u) DO SET $f.status TO "regrouped" END` |
 | Message | `SEND "loot" TO ACTOR empire($f.player_id) WITH amount = 10 AFTER 5 SECONDS` |
+| Registered action | `EXECUTE restock WITH item = item(1), n = 4` |
 | Schedule | `SCHEDULE ACTION arrive FOR $ship AFTER $t SECONDS WITH port = $to REQUIRE $self.status = "travelling"` · `CANCEL SCHEDULE $key` |
 
 An object is given by a parameter (`$ship`, holding an identity or an
@@ -238,6 +281,104 @@ recomputed (also for `IN group`). The membership read is validated like the
 objects read: if a member joins or leaves before the commit, the action runs
 again on the current state. One action visits at most 4,096 members in all.
 `ACTOR name(key)` is a recipient for `SEND`.
+
+### Queries
+
+```text
+GET    <type> [clauses] [FIELDS <field>, …]
+UPDATE <type> [clauses] SET <field> = <expression>, …
+DELETE <type> [clauses]
+COUNT  <type> [IN group g(k)] [SCAN] WHERE …       SUM | MIN | MAX | AVG <type>.<field> …
+clauses = IN group g(k) | SCAN | WHERE <condition> | ORDER BY <field> [ASC | DESC] | LIMIT <n>
+          | PAGE <n> [AFTER <next>]          (GET and SHOW)
+```
+
+Clauses can appear in any order, each at most once. `COUNT` and the other
+reductions are expressions and take only `IN`, `SCAN` and `WHERE`. A type
+followed by `(` is still a single object: `GET fleet("F6")`.
+
+**Fields.** Inside `WHERE` and `SET` a bare name is a field of the object being
+examined and `id` is its key. Queries also use the key for projections, ordering
+and reductions such as `SUM player.id`. A payload field named `id` written via
+`DB.write` remains available through `DB.get`. EAL ignores secondary indexes that
+contain that field. In `SET` a missing field is an error.
+
+**Unknown comparisons.** `WHERE` uses the three-valued logic of SQL. A comparison
+is *unknown* when a field is missing or `null`, when a parameter is `null`, or
+when the two values have different types. `NOT` keeps it unknown, and an object
+is selected only if the condition is true. So `status != "idle"` leaves out
+objects without `status`, and a misspelled field or a missing pair of quotes
+selects nothing, even in `DELETE … WHERE NOT …`. To test for absence write the
+literal: `status = null` or `status != null`.
+
+**Checks before running.** The engine rejects queries that cannot mean what they
+say: a `WHERE` that reads no field, a constant condition (`1 + 1 = 2`, `OR true`), a
+value compared with itself, `> null`, a number compared with a quoted string,
+`SET a = true AND b = 5` instead of a comma, or an invalid `LIMIT`. For a type
+with a schema, a value that does not match the declared type of a field is a
+`type_error`. Syntax errors suggest the EAL form for common SQL habits.
+
+**Indexes.** The engine reads the top-level `AND` terms that compare a field
+with a value, then picks the index with the most equalities, then a range, then
+the requested order. The whole filter is checked on every candidate, so the
+index never changes the result. A composite index leaves out objects that lack
+one of its fields. It is used only when the query constrains or sorts by all of
+them: an index on `[guild, gold]` serves `guild = 1 AND gold > 5`, not
+`guild = 1`. `OR`, `NOT`, `!=` and `= null` do not use an index. Without an index, a
+group, a condition on `id`, or a `LIMIT` in key or index order, the query fails
+with `index_required` unless it says `SCAN`.
+
+**Order.** The default order is by key. `ORDER BY field` returns only the
+objects that have the field, as an index does. Equal values follow the key, in
+the same direction.
+
+**Limits.** A query returns or changes at most 4,096 objects, and `IN group`
+visits at most 4,096 members. A larger result is an error, never a truncated
+list. A `LIMIT` in index order stops reading as soon as it is satisfied. Every
+visited object counts toward the work budget below.
+
+**Pages.** `PAGE <n>` in place of `LIMIT` returns `rows` and `next`, a
+string that marks where the page ended. `AFTER` continues from there, and `next`
+is `nil` on the last page.
+
+```text
+GET task WHERE state = "open" ORDER BY priority DESC PAGE 50
+GET task WHERE state = "open" ORDER BY priority DESC PAGE 50 AFTER $next
+```
+
+The engine can resume directly at the marked position in an ordered index.
+A filter on other fields can still require visiting many candidates. The rows
+must be in key order or in the order of an index on the fields compared with
+`=` followed by the `ORDER BY` field, here `(state, priority)`. When the order
+field is fixed by equality, the key breaks ties in the requested direction.
+Without a suitable index the query fails with
+`index_required` and names the index, or `SCAN` sorts everything for every page.
+`IN group g(k)` is paged by `id` without an index, whatever its size.
+
+`next` encodes the sort value and key. Its length depends on their size.
+The server stores no cursor state. The token survives a restart and works with
+the same type, group, filter, parameter values and order. The page size may change.
+Use a parameter for a large token so it stays outside the EAL text limit.
+After upgrading from unversioned tokens, start again with the first page.
+
+Rows created or deleted between two pages never repeat others, but a row whose `ORDER BY` field
+changes can appear twice or be missed. Page a fork when the list must stand still.
+
+`SHOW … PAGE n` includes the command for the next page when one exists.
+If the command exceeds the text limit, use `GET … PAGE n AFTER $next` instead.
+From Elixir use `DB.page/4` and `DB.stream/4`, or `EntiaDB.Ecto.page/5` and `EntiaDB.Ecto.stream/5`
+for structs.
+
+**Long reads.** A read that may visit many objects, such as `SCAN` or a `COUNT`
+over an index, sees the state from when it started, pauses every half
+millisecond and lets waiting writers go first.
+
+**Transactions.** A query sees the earlier writes of its block. `UPDATE`
+computes all the new values before writing. At commit the engine checks that
+the part of the index or type that was read is unchanged. If an object entered,
+left or changed there, the action runs again on the current state. Queries
+cannot be nested. Joins and grouping belong to groups, relations and
+`DEFINE AGGREGATE`.
 
 EAL describes data and simple reactions. Behaviour, simulations and
 algorithms belong in the application (Elixir): iteration and reductions are
@@ -262,6 +403,12 @@ WATCH EVENTS "fleet_departed"
 `RETURN` chooses the delivered fields, while `id` is always part of the row.
 `ON` limits the event kinds.
 
+In the structured AST a query is `{:query, type, clauses}`, with the clauses
+`where:`, `in:`, `order: {name, :asc | :desc}`, `limit:` and `scan: true`, and
+`{:field, name}` is a field of the examined object. For example
+`{:get, {:query, "fleet", where: {:==, {:field, "status"}, "idle"}}, fields: ["fuel"]}`,
+`{:delete, query}`, `{:count, query}` or `{:sum, query, "fuel"}`.
+
 The structured AST uses tuples with string or atom names, inside the
 envelope `{:eal, 1, action}`. The full grammar is in
 [`decode.rs`](../native/entia_db_core/src/decode.rs).
@@ -274,6 +421,178 @@ envelope `{:eal, 1, action}`. The full grammar is in
   {:return, [{:field, {:param, "ship"}, "fuel"}]}
 ]}
 ```
+
+### Try several steps
+
+`SIMULATE` tries one action, which can be an `ATOMIC` block (one transaction,
+all or nothing). `SIMULATE DO … END` tries a sequence. Each statement or
+`ATOMIC` block is a separate step with its own transaction. A step sees the
+state left by the previous ones, including the effects of rules and of
+`AFTER COMMIT` rules, which run at once.
+
+```text
+SIMULATE DO
+  UPDATE order SCAN WHERE total >= 20 SET total = total + 5
+  EMIT "ship_order" WITH id = 1
+  GET order SCAN
+END
+```
+
+The answer holds the `result`, `changes`, `events`, fired rules, `mail` and
+`schedules` of every step, the `failed` asynchronous rules, and the net
+`changes` of the whole sequence. Then everything is discarded: no revision, file write, notification, message or
+job remains. An error names its step.
+
+The returned revision identifies the snapshot at the start of the sequence.
+Each step includes the events, rules, messages and schedules produced by
+successful `AFTER COMMIT` jobs.
+
+The simulation is a *virtual fork*. It keeps in memory only the objects it
+changes and reads the others from the database. Other processes keep reading and
+committing: a long query pauses every half millisecond, lets waiting writers go
+first and resumes where it stopped. When a commit replaces an object, open forks receive its previous
+value, so a fork always sees the database as it was when it started. Rules,
+indexes, registered actions and leases are those of the live database.
+
+Messages are listed but no handler processes them, and scheduled actions do not
+run. Definitions are not allowed in a sequence: try them in a fork.
+
+### Work on a fork
+
+```text
+FORK trial                  -- a snapshot in RAM
+FORK archive PERSIST        -- a snapshot saved on disk
+IN FORK trial DELETE order SCAN WHERE total < 25
+IN FORK trial DEFINE RULE audit ON order DELETE DO CREATE log($self.id) END
+IN FORK trial DO
+  EMIT "ship_order" WITH id = 3
+  GET order SCAN
+END
+SHOW FORKS
+DROP FORK trial
+```
+
+A fork is a separate database that starts from a snapshot, with its own lock and
+its own Elixir processes. After the snapshot the two share nothing: changes on
+one never reach the other, and work on one does not slow the other's
+transactions. Commits continue while the snapshot is taken.
+
+| Mode | Where | Lasts until |
+| --- | --- | --- |
+| `MEMORY` (default) | RAM | `DROP FORK` or the database closes |
+| `PERSIST` | `PATH.forks/name.redb` | `DROP FORK`, also across restarts |
+
+`IN FORK name` accepts any EAL text and returns what the same text returns on a
+database. With `DO … END` it runs the steps for real, each in its own
+transaction, and returns the result and changes of each like `SIMULATE DO`. If a
+step fails, the ones before it stay in the fork. `AFTER COMMIT` rules, timers and
+scheduled actions run in the fork on their own, as in any database. Handlers and
+callbacks registered from Elixir are not copied.
+
+A persistent fork does not include `MEMORY` objects. From Elixir use
+`DB.fork/3`, `DB.get_fork/2`, `DB.forks/1` and `DB.drop_fork/2`. Closing a
+named fork discards an in-memory copy. A saved copy reopens on first use.
+Drop persistent children before dropping their parent.
+
+A database opened with a namespace stores its forks under
+`PATH.forks/ns-<hex-encoded namespace>/`. Older builds could save forks in
+the shared directory when the namespace option used a string key. The engine
+leaves these files in place. Verify their origin before moving a database
+and its companion WAL together while the databases are closed.
+
+### Call a registered action
+
+`EXECUTE name WITH parameter = value, …` runs an action registered with
+`DEFINE ACTION` inside the same transaction, also in `FOR EACH` and in rules.
+Dotted names such as `shop.add` work directly. Use double quotes for names
+containing spaces or punctuation, as in `EXECUTE "add-item"`.
+Pass `type(id)` for an object and an expression for a value. `$name` alone is
+passed as it is. The action receives only the listed parameters. The last result
+of a block is its result. Calls nest up to 8 levels.
+
+### Declare events
+
+`DEFINE EVENT ship_order WITH id integer, note string OPTIONAL` declares the
+fields of an event. Every `EMIT` of that name, from EAL, rules or Elixir, must
+match. Value types are `integer`, `float`, `number`, `string`, `boolean` and
+`bytes`. Other events stay allowed until `DEFINE EVENTS STRICT`, which rejects
+undeclared names with `unknown_event`. `DEFINE EVENTS OPEN` lifts it and
+`DROP EVENT name` removes a declaration.
+
+### Describe actors and follow events
+
+A description tells who an actor is, who it is related to, which events it
+answers and with what effect. It says nothing about how, so it also fits
+behaviour written in Elixir.
+
+```text
+DESCRIBE ACTOR company "Receives orders and organises the work"
+  RELATION employs MANY worker BY company_id
+  ON order_received EFFECT "creates a task and assigns it" THEN task_assigned TO worker
+  ON task_done EFFECT "closes the order"
+END
+
+DESCRIBE ACTOR worker "Prepares orders in the warehouse"
+  RELATION works_for ONE company BY company_id
+  ON task_assigned EFFECT "prepares the goods" THEN task_done TO company
+END
+```
+
+- `RELATION verb ONE | MANY other [BY field]`. With `ONE` the field is in this
+  actor, with `MANY` in the other. Without `BY` the relation is a
+  `LINK … AS verb`.
+- `ON event EFFECT "…" [THEN event [TO actor], …]`. `THEN` names the events that
+  follow, and joins one actor to the next.
+
+Descriptions document the system and are saved with it. They do not run anything.
+A new `DESCRIBE ACTOR` replaces the old one and `DROP DESCRIPTION name` removes
+it.
+
+The answers are EAL too. A list is made of commands that open the next level, and
+a comment tells what each one is.
+
+| Command | Answer |
+| --- | --- |
+| `SHOW ACTORS` | one `SHOW ACTOR name` per actor |
+| `SHOW ACTOR worker` | its `DESCRIBE ACTOR … END`, ready to edit and send back. Comments add what other actors say: who causes each event, their relations with it, and events nobody answers |
+| `SHOW worker(7)` | what that object is related to, and what can happen to it |
+| `SHOW task WHERE …` | the same for everything a search finds |
+| `TRACE order_received` | every answer in order, from actor to actor |
+| `SHOW EVENTS` | `DEFINE EVENT` or `EMIT`, with who answers |
+| `SHOW ACTIONS` | how to call each registered action |
+| `SHOW TYPES` | how to read each type, with fields and indexes |
+| `SHOW RULES`, `SHOW GROUPS` | their definitions |
+
+```text
+> TRACE order_received
+ACTOR company ON order_received EFFECT "creates a task and assigns it" THEN task_assigned TO worker
+ACTOR worker ON task_assigned EFFECT "prepares the goods" THEN task_done TO company
+ACTOR company ON task_done EFFECT "closes the order"
+```
+
+`SHOW` accepts a type with the clauses of `GET`. `GET` returns the data, `SHOW`
+explains them: who is related to the objects found, grouped, and the events those
+actors answer.
+
+```text
+> SHOW task WHERE state = "late"
+-- 3 task found
+GET task(10)
+GET task(20)
+GET task(30)
+
+-- related
+SHOW ACTOR worker(7)  -- performs task(20)
+SHOW ACTOR worker(8)  -- performs task(10), task(30)
+
+-- what can happen
+ACTOR worker ON task_assigned EFFECT "prepares the goods" THEN task_done TO company
+```
+
+It follows one level of relations. Run one of the lines to go further. Relations
+come from the descriptions, in both directions, so `task` needs none of its own.
+Each part lists up to 20 lines, then a count or the query that reads them all. Fields of a type without a schema are deduced from its first 100
+objects.
 
 **Budgets.** Besides the limits below, one action (with the rules it fires)
 does at most 1,000,000 units of work (statements, evaluated expressions,
@@ -298,7 +617,7 @@ objects, and 256 events per action.
 
 | Request | Result and guarantees |
 | --- | --- |
-| `VALIDATE` | Checks form, names, types, parameters, limits, and permissions that can be verified without running the changes. Reports the preconditions still to be evaluated. |
+| `VALIDATE` | Prepares an action on an open database, checks any supplied arguments and reports the expected parameters without executing the action. |
 | `SIMULATE` | Uses the same executor on an isolated view at revision R. Returns allowed differences, objects involved, and expected events. Leaves data, in-memory history, revisions, mailboxes, and streams untouched. |
 | `EXECUTE` | Re-evaluates permissions, versions, and preconditions in the real transaction. An earlier simulation does not reserve resources. |
 | Actor dictionary | The service provides, in one call, the available actions, keywords, parameters, and examples. |
@@ -310,12 +629,12 @@ observer.
 
 ## Registered actions and behavior
 
-**P1 · Persistent catalog.** `DEFINE ACTION` assigns a name, version, and
-signature to a definition. For `transfer_resources` the signature requires a
-source, a destination, and a positive integer quantity. Keep the portable
-definition and rebuild the plan on reopening. `EXECUTE` accepts a name and
-parameters. Replacing an action must invalidate the plans of the previous
-version.
+`DEFINE ACTION inventory.add AS INCREASE $item.qty BY $n` stores the
+action source in the catalog. The engine rebuilds the plan on reopening.
+Call it with `EXECUTE inventory.add` and supply the parameters separately.
+Use double quotes for names with spaces or punctuation, as in
+`DEFINE ACTION "add-item" AS RETURN $n + 1` and `EXECUTE "add-item"`.
+The same parser handles definitions, calls and offline checks.
 
 **P1 · Messages and reactions.** `DEFINE OBJECT` describes fields and
 indexes. `SEND` enqueues a message under its destination policy. A declarative `ON MESSAGE`

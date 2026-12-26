@@ -60,6 +60,9 @@ impl Tok {
 pub struct Token {
     pub tok: Tok,
     pub pos: Pos,
+    /// Intervallo in byte nel sorgente, escluso il separatore successivo.
+    pub start: usize,
+    pub end: usize,
 }
 
 fn syntax(msg: impl Into<String>, pos: Pos) -> Error {
@@ -78,6 +81,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
     let mut out = Vec::new();
     let (mut i, mut line, mut col) = (0usize, 1u32, 1u32);
 
+    let mut offset = 0;
     macro_rules! bump {
         () => {{
             if chars[i] == '\n' {
@@ -86,12 +90,14 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
             } else {
                 col += 1;
             }
+            offset += chars[i].len_utf8();
             i += 1;
         }};
     }
 
     while i < chars.len() {
         let c = chars[i];
+        let token_start = offset;
         let pos = Pos { line, column: col };
         if c.is_whitespace() {
             bump!();
@@ -119,6 +125,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
             out.push(Token {
                 tok: if is_param { Tok::Param(word) } else { Tok::Ident(word) },
                 pos,
+                start: token_start,
+                end: offset,
             });
             continue;
         }
@@ -151,7 +159,12 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
                         Error::new("out_of_range", Phase::Parse, "integer literal out of range").at(pos)
                     })?)
                 };
-            out.push(Token { tok, pos });
+            out.push(Token {
+                tok,
+                pos,
+                start: token_start,
+                end: offset,
+            });
             continue;
         }
         if c == '"' {
@@ -187,7 +200,12 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
             if s.len() > limits::MAX_STRING_BYTES {
                 return Err(Error::new("limit_exceeded", Phase::Parse, "string literal too long").at(pos));
             }
-            out.push(Token { tok: Tok::Str(s), pos });
+            out.push(Token {
+                tok: Tok::Str(s),
+                pos,
+                start: token_start,
+                end: offset,
+            });
             continue;
         }
         let next = chars.get(i + 1).copied();
@@ -209,15 +227,24 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
             ('<', _) => (Tok::Lt, 1),
             ('>', Some('=')) => (Tok::Ge, 2),
             ('>', _) => (Tok::Gt, 1),
+            ('\'', _) => return Err(syntax("strings use double quotes, found `'`", pos)),
+            ('&' | '|', _) => return Err(syntax(format!("use `AND` or `OR`, found `{c}`"), pos)),
             _ => return Err(syntax(format!("unexpected character `{c}`"), pos)),
         };
         for _ in 0..width {
             bump!();
         }
-        out.push(Token { tok, pos });
+        out.push(Token {
+            tok,
+            pos,
+            start: token_start,
+            end: offset,
+        });
     }
     out.push(Token {
         tok: Tok::Eof,
+        start: offset,
+        end: offset,
         pos: Pos { line, column: col },
     });
     Ok(out)

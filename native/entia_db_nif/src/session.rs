@@ -66,7 +66,9 @@ impl<'r> Session<'r> {
 
     /// Il leader del group commit: nessuna attesa del lotto, che è il suo.
     pub(super) fn lead(_env: Env, resource: &'r DbResource) -> Self {
+        resource.writers.fetch_add(1, Ordering::AcqRel);
         let mut db = resource.db.write().unwrap_or_else(|e| e.into_inner());
+        resource.writers.fetch_sub(1, Ordering::AcqRel);
         let mut subs = resource.subs();
         resource.apply_pending_down(&mut db, &mut subs);
         Session {
@@ -118,6 +120,8 @@ pub struct DbResource {
     /// Le azioni si propongono in parallelo sotto il lock di lettura; commit,
     /// sottoscrizioni e comandi prendono quello di scrittura.
     pub(super) db: RwLock<DbSlot>,
+    /// Chi attende il lock di scrittura.
+    pub(super) writers: std::sync::atomic::AtomicUsize,
     pub(super) subs: Mutex<SubState>,
     /// Corsie di consegna, una per sottoscrizione: l'ordine delle revisioni
     /// vale dentro la corsia, corsie diverse si inviano in parallelo.
@@ -149,6 +153,15 @@ pub(super) fn guarded<T>(work: impl FnOnce() -> T) -> Option<T> {
 impl DbResource {
     pub(super) fn read_db(&self) -> RwLockReadGuard<'_, DbSlot> {
         self.db.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Una lettura a fette riprenderebbe il lock prima che uno scrittore in
+    /// attesa si svegli. Il limite evita che scritture continue la fermino.
+    pub(super) fn yield_to_writers(&self) {
+        let started = std::time::Instant::now();
+        while self.writers.load(Ordering::Acquire) > 0 && started.elapsed().as_millis() < 5 {
+            std::thread::yield_now();
+        }
     }
 
     pub(super) fn subs(&self) -> MutexGuard<'_, SubState> {
@@ -339,6 +352,7 @@ pub(super) fn new_resource(
         execute_us: AtomicU64::default(),
         resyncs: AtomicU64::default(),
         pending_down: Mutex::new(Vec::new()),
+        writers: Default::default(),
         delivery: delivery::Pool::new(delivery),
         limits,
         pipeline: Mutex::new(Pipeline::default()),

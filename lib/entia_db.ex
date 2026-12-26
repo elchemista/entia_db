@@ -89,24 +89,25 @@ defmodule EntiaDB do
   volatile data in a separate namespace. The first open of a v1 file upgrades
   it to v2 and removes the old replay log from disk.
   """
-  @spec open(Path.t(), keyword()) :: {:ok, db()} | {:error, Error.t()}
+  @spec open(Path.t(), keyword() | map()) :: {:ok, db()} | {:error, Error.t()}
   def open(path, opts \\ []) do
+    path = absolute_path(path)
     {policies, opts} = pop_option(opts, :persistence)
     {caches, opts} = pop_option(opts, :caches)
     {runtime, opts} = pop_option(opts, :runtime)
 
     with {:ok, runtime} <- checked(fn -> Keyword.validate!(runtime, [:workers, :batch_size]) end),
-         {:ok, db} <- path |> to_string() |> Native.open(opts) |> wrap(),
+         {:ok, db} <- Native.open(path, opts) |> wrap(),
          :ok <- configure_runtime(db, runtime) do
       warn_discarded(db, path)
       config = if policies == [], do: :ok, else: command(db, {:policies, policies})
 
       case config do
         success when success == :ok or elem(success, 0) == :ok ->
-          start_instance(db, caches)
+          start_file(db, path, opts, caches)
 
         error ->
-          Native.close(db)
+          close(db)
           error
       end
     end
@@ -114,9 +115,10 @@ defmodule EntiaDB do
 
   @doc """
   Isolated copy of the current state, in RAM only: objects, groups, indexes,
-  rules, actions and actors at the current revision. Actions on the fork leave
-  `db` alone and write nothing to disk. Use it like any database and discard it
-  with `close/1`, for example to compare strategies before running one for real.
+  rules, actions and actors at the current revision. It is a separate database
+  with its own processes: neither affects the other. Commits on `db` continue
+  during the copy. Use it like any database and discard it with `close/1`, for
+  example to compare strategies before running one for real.
 
       {:ok, trial} = EntiaDB.fork(db)
       {:ok, _, _} = EntiaDB.execute(trial, :attack, ship: ship)
@@ -130,6 +132,43 @@ defmodule EntiaDB do
       start_instance(forked)
     end
   end
+
+  @doc """
+  Creates a named fork and returns its database, like `FORK name` in EAL.
+
+  The fork is a separate database owned by its own process. It starts from a
+  snapshot of `db` and never sees later changes. By default it lives in RAM until
+  `drop_fork/2` or until `db` is closed. With `persist: true` it is saved in
+  `PATH.forks/name.redb` or in a subdirectory for the selected namespace.
+  Closing a saved fork leaves it available for reopening with `get_fork/2`.
+  A saved fork excludes `:memory` objects. Drop saved children before dropping
+  their parent.
+
+      {:ok, trial} = EntiaDB.fork(db, :trial, persist: true)
+      {:ok, _, _} = EntiaDB.execute(db, "IN FORK trial DELETE order SCAN WHERE total < 25")
+      {:ok, [%{name: "trial", mode: :persistent}]} = EntiaDB.forks(db)
+      :ok = EntiaDB.drop_fork(db, :trial)
+  """
+  @spec fork(db(), atom() | String.t(), keyword()) :: {:ok, db()} | {:error, Error.t()}
+  def fork(db, name, opts \\ []) do
+    with {:ok, opts} <- checked(fn -> Keyword.validate!(opts, persist: false) end),
+         do: EntiaDB.Fork.create(db, name, opts)
+  end
+
+  @doc "The database of a named fork. A saved fork is opened on first use."
+  @spec get_fork(db(), atom() | String.t()) :: {:ok, db()} | {:error, Error.t()}
+  defdelegate get_fork(db, name), to: EntiaDB.Fork, as: :get
+
+  @doc """
+  Named forks, open or saved: `name`, `mode` (`:memory` or `:persistent`),
+  `open`, and for open ones `objects` and `revision`.
+  """
+  @spec forks(db()) :: {:ok, [map()]} | {:error, Error.t()}
+  defdelegate forks(db), to: EntiaDB.Fork, as: :list
+
+  @doc "Closes a named fork and deletes its file, if it has one."
+  @spec drop_fork(db(), atom() | String.t()) :: :ok | {:error, Error.t()}
+  defdelegate drop_fork(db, name), to: EntiaDB.Fork, as: :drop
 
   defp warn_discarded(db, path) do
     with {:ok, %{wal_discarded_bytes: bytes}} when bytes > 0 <- metrics(db) do
@@ -155,11 +194,20 @@ defmodule EntiaDB do
   """
   @spec close(db()) :: :ok | {:error, Error.t()}
   def close(db) do
-    EntiaDB.Service.forget(db)
+    case EntiaDB.Runtime.lookup(db, :fork_owner) do
+      pid when is_pid(pid) and pid != self() -> EntiaDB.Fork.close(pid)
+      _ -> close_instance(db)
+    end
+  end
 
-    case Native.close(db) do
-      :ok -> EntiaDB.Runtime.close(db)
-      error -> wrap(error)
+  defp close_instance(db) do
+    with :ok <- EntiaDB.Fork.close_all(db) do
+      EntiaDB.Service.forget(db)
+
+      case Native.close(db) do
+        :ok -> EntiaDB.Runtime.close(db)
+        error -> wrap(error)
+      end
     end
   end
 
@@ -211,8 +259,30 @@ defmodule EntiaDB do
   """
   @spec restore(Path.t(), Path.t(), keyword() | map()) :: {:ok, db()} | {:error, Error.t()}
   def restore(backup_path, path, opts \\ []) do
+    path = absolute_path(path)
+
     with {:ok, db} <- Native.open({:restore, backup_path, path}, opts) |> wrap() do
-      start_instance(db)
+      start_file(db, path, opts, [])
+    end
+  end
+
+  # Resolve relative names once, before the NIF opens the file.
+  defp absolute_path(path) do
+    case to_string(path) do
+      "" -> ""
+      path -> Path.absname(path)
+    end
+  end
+
+  defp start_file(db, path, opts, caches) do
+    case Native.execute(db, :namespace, nil) |> wrap() do
+      {:ok, namespace} ->
+        EntiaDB.Runtime.remember(db, path, namespace, opts)
+        start_instance(db, caches)
+
+      error ->
+        close(db)
+        error
     end
   end
 
@@ -348,9 +418,74 @@ defmodule EntiaDB do
   @spec object(String.t() | atom(), key()) :: identity()
   def object(type, id), do: {:object, to_string(type), id}
 
+  @doc """
+  Checks the syntax of one complete EAL input without opening a database.
+  Includes `WATCH`, catalog commands, queries and multi-step blocks.
+  Reports the first error with a one-based line and column when available.
+
+      :ok = EntiaDB.check_syntax("GET task WHERE state = $state PAGE 20")
+
+  Use `validate/1` for the additional checks made when preparing an action.
+  """
+  @spec check_syntax(String.t()) :: :ok | {:error, Error.t()}
+  def check_syntax(source), do: check_eal(source, false)
+
+  @doc """
+  Checks EAL text or a structured action AST without running it. Includes
+  syntax, parameter usage, query constraints and rule bindings. The check
+  cannot resolve registered names, inspect indexes or bind parameter values.
+
+      :ok = EntiaDB.validate("ATOMIC SET $task.done TO true RETURN $task.id END")
+      {:error, %EntiaDB.Error{phase: :validate}} = EntiaDB.validate("GET task PAGE 0")
+
+  Use `prepare/2` when you also need a reusable plan on an open database.
+  """
+  @spec validate(String.t() | tuple()) :: :ok | {:error, Error.t()}
+  def validate(source) when is_tuple(source), do: check_eal(normalize(source), true)
+  def validate(source), do: check_eal(source, true)
+
+  defp check_eal(source, validate) do
+    case Native.check_eal(source, validate) do
+      :ok -> :ok
+      {:error, details} -> {:error, Error.from_native(details)}
+    end
+  end
+
   @doc "Checks an action once and returns a plan reusable on the same instance."
   @spec prepare(db(), String.t() | tuple()) :: {:ok, plan()} | {:error, Error.t()}
   def prepare(db, action), do: db |> Native.prepare(normalize(action)) |> wrap()
+
+  @doc """
+  Returns `{:ok, %{rows: rows, next: next}}` for one page of a `GET` query.
+  Pass `next` as `:after` to continue. It is `nil` on the last page.
+
+  Pass a single executable `GET` without `LIMIT`, `PAGE` or `AFTER`. The default
+  `:size` is 50. An ordered index can resume directly at the saved position.
+  Further filters may require examining many candidates to fill a page.
+  Any process can use `next` for the same query, even after a restart.
+
+      {:ok, page} = EntiaDB.page(db, "GET task WHERE state = $s ORDER BY priority", %{s: "open"})
+      {:ok, page} = EntiaDB.page(db, query, %{s: "open"}, size: 50, after: page.next)
+  """
+  @spec page(db(), String.t(), map() | keyword(), keyword()) ::
+          {:ok, %{rows: [map()], next: String.t() | nil}} | {:error, Error.t()}
+  defdelegate page(db, query, params \\ %{}, opts \\ []), to: EntiaDB.Page
+
+  @doc """
+  Lazy stream of the rows of a `GET` query. Reads one page at a time.
+  A `SCAN` without an ordered index may sort all matches for every page.
+
+  `query` is as in `page/4`. Options: `:size` of a page (default 500) and `:after`
+  to resume. Raises `EntiaDB.Error` if a page fails. The stream reads the current
+  state page by page. For a list that does not change, stream a `fork/3`.
+
+      db
+      |> EntiaDB.stream("GET task WHERE state = $s ORDER BY priority", s: "open")
+      |> Stream.map(& &1["title"])
+      |> Enum.take(1_000)
+  """
+  @spec stream(db(), String.t(), map() | keyword(), keyword()) :: Enumerable.t()
+  defdelegate stream(db, query, params \\ %{}, opts \\ []), to: EntiaDB.Page
 
   @doc """
   Runs an action atomically and returns `{:ok, result, revision}`.
@@ -368,7 +503,8 @@ defmodule EntiaDB do
   references.
 
   `revision` is the revision of the commit, or the current one if the action
-  changed nothing. `VALIDATE` and `SIMULATE` never commit.
+  changed nothing. `VALIDATE` and `SIMULATE` never commit. `SIMULATE DO ... END`
+  tries several steps in memory and returns the result and changes of each.
 
   `ATOMIC` means `ATOMIC STRONGEST`: the most durable policy applies to every
   persistent change, while `MEMORY` objects stay in RAM. With `ATOMIC RELAXED`
@@ -384,24 +520,7 @@ defmodule EntiaDB do
   @spec execute(db(), action(), map() | keyword()) ::
           {:ok, result(), revision()} | {:error, Error.t()}
   def execute(db, action, params \\ %{}) do
-    case action do
-      <<"DEFINE ACTION ", rest::binary>> when params == %{} or params == [] ->
-        case String.split(rest, ~r/\s+AS\s+/i, parts: 2) do
-          [name, source] ->
-            define_action(db, String.trim(name), source)
-
-          _ ->
-            {:error,
-             %Error{
-               code: :syntax_error,
-               phase: :parse,
-               message: "expected DEFINE ACTION name AS action"
-             }}
-        end
-
-      _ ->
-        run_action(db, action, params)
-    end
+    run_action(db, action, params)
   end
 
   @doc """
@@ -431,6 +550,9 @@ defmodule EntiaDB do
   depth, events, queued messages and the number of subscriptions that would be
   notified. Pass `basis` to run the action only if the state it read is
   unchanged: `execute(db, action, params, expect: basis)`.
+
+  For several steps pass `"DO ... END"`. Every step sees the previous ones and
+  the map also has `steps`. There is no `basis`.
 
   `action` is EAL text or the name of a registered action.
   """
@@ -466,6 +588,9 @@ defmodule EntiaDB do
 
       {:ok, result, revision} ->
         {:ok, result, revision}
+
+      {:fork, command} ->
+        EntiaDB.Fork.command(db, command, params)
 
       other ->
         wrap(other)
@@ -1391,16 +1516,10 @@ defmodule EntiaDB do
   @spec rules(db()) :: {:ok, [String.t()]} | {:error, Error.t()}
   def rules(db), do: read(db, {:rules})
 
-  defp normalize(<<"EXECUTE ", name::binary>>), do: {:registered, String.trim(name), :execute}
-
-  defp normalize(<<"SIMULATE EXECUTE ", name::binary>>),
-    do: {:registered, String.trim(name), :simulate}
-
-  defp normalize(<<"VALIDATE EXECUTE ", name::binary>>),
-    do: {:registered, String.trim(name), :validate}
-
+  defp normalize(action) when is_binary(action), do: action
   defp normalize(action) when is_atom(action), do: {:registered, action, :execute}
-  defp normalize(action) when is_binary(action) or is_reference(action), do: action
+  defp normalize(action) when is_reference(action), do: action
+  defp normalize({:registered, name, :simulate} = call) when is_atom(name), do: call
   defp normalize({:eal, _version, _body} = ast), do: ast
   defp normalize(ast) when is_tuple(ast), do: {:eal, @ast_version, ast}
   defp normalize(other), do: other

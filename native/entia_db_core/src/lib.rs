@@ -11,6 +11,7 @@ pub mod decode;
 pub mod error;
 pub mod exec;
 pub mod lexer;
+mod lint;
 pub mod parser;
 pub mod plan;
 mod relation;

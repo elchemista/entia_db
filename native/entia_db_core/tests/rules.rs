@@ -305,5 +305,5 @@ fn invalid_rules_are_rejected_before_installation() {
 
     assert!(parser::is_catalog("  define rule x ON EVENT \"e\" DO EMIT \"f\" END"));
     assert!(parser::is_catalog("DROP RULE x"));
-    assert!(!parser::is_catalog("DEFINE ACTION x AS SET $s.a TO 1"));
+    assert!(!parser::is_catalog("EXECUTE x"));
 }

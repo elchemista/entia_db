@@ -41,35 +41,6 @@ impl Database {
         ))
     }
 
-    /// Modifiche al catalogo per le pianificazioni di un'azione. `true` se ne
-    /// aggiunge almeno una.
-    pub(super) fn schedule_edits(&self, planned: Vec<crate::exec::Planned>, edits: &mut Edits) -> Result<bool> {
-        use crate::exec::Planned;
-        let mut added = false;
-        for plan in planned {
-            match plan {
-                Planned::Set(decl, params) => {
-                    let (slot, def) = self.schedule_edit(*decl, params)?;
-                    edits.insert(slot, Some(def));
-                    added = true;
-                }
-                Planned::Cancel(key) => {
-                    let slot = Slot::Scheduled(key.clone());
-                    let exists = self
-                        .overlay()
-                        .and_then(|o| o.catalog.get(&slot))
-                        .map_or_else(|| self.schedules.contains_key(&key), Option::is_some);
-                    if exists {
-                        edits.insert(slot, None);
-                    } else {
-                        edits.remove(&slot);
-                    }
-                }
-            }
-        }
-        Ok(added)
-    }
-
     /// Il bersaglio ha una lease attiva: non è un errore dell'azione. Si
     /// riprova fra poco, senza consumare tentativi e senza scrivere su disco.
     fn postpone_schedule(&mut self, key: &str) {
@@ -183,5 +154,36 @@ impl Database {
             relaxed: registered.action.relaxed,
             stmts,
         })
+    }
+}
+
+impl<'a> View<'a> {
+    /// Modifiche al catalogo per le pianificazioni di un'azione. `true` se ne
+    /// aggiunge almeno una.
+    pub(super) fn schedule_edits(&self, planned: Vec<crate::exec::Planned>, edits: &mut Edits) -> Result<bool> {
+        use crate::exec::Planned;
+        let mut added = false;
+        for plan in planned {
+            match plan {
+                Planned::Set(decl, params) => {
+                    let (slot, def) = self.schedule_edit(*decl, params)?;
+                    edits.insert(slot, Some(def));
+                    added = true;
+                }
+                Planned::Cancel(key) => {
+                    let slot = Slot::Scheduled(key.clone());
+                    let exists = self
+                        .overlay
+                        .and_then(|o| o.catalog.get(&slot))
+                        .map_or_else(|| self.schedules.contains_key(&key), Option::is_some);
+                    if exists {
+                        edits.insert(slot, None);
+                    } else {
+                        edits.remove(&slot);
+                    }
+                }
+            }
+        }
+        Ok(added)
     }
 }

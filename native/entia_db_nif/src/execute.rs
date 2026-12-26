@@ -64,6 +64,7 @@ pub(super) fn execute_plan<'a>(env: Env<'a>, plan: &core::Plan, action: Term<'a>
         let kind = match usage {
             core::ParamUse::Value => atoms::value(),
             core::ParamUse::Object => atoms::object(),
+            core::ParamUse::Any => atoms::any(),
         };
         params = params.map_put(name.encode(env), kind.encode(env)).unwrap();
     }
@@ -94,6 +95,10 @@ pub(super) fn execute_db<'a>(
                 return Err(closed());
             }
             return Ok((atoms::ok(), db.instance).encode(env));
+        }
+        if op == atoms::namespace() {
+            let guard = db.read_db();
+            return Ok((atoms::ok(), guard.as_ref().ok_or_else(closed)?.namespace()).encode(env));
         }
         if op == atoms::backup() {
             return backup(env, db, params);
@@ -406,6 +411,83 @@ pub(super) fn define<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, text: &str,
     Ok((atoms::ok(), atoms::ok(), outcome.revision).encode(env))
 }
 
+/// Esegue i passi su un fork virtuale. Il lock di lettura dura poco per volta
+/// e chi attende di scrivere passa sempre prima.
+fn run_fork<'a>(
+    env: Env<'a>,
+    db: &ResourceArc<DbResource>,
+    fork: &mut core::db::Fork,
+    steps: Vec<core::ast::Action>,
+    params: Term<'a>,
+    grants: &core::Grants,
+) -> Res<Term<'a>> {
+    let revision = fork.revision();
+    let output = core::db::run_steps(fork, steps, &to_params(params)?, grants, &mut |work| {
+        db.yield_to_writers();
+        work(db.read_db().as_ref().ok_or_else(closed)?);
+        Ok(())
+    })?;
+    Ok(answer(env, revision, &output))
+}
+
+/// Una lettura lunga cede il passo a chi scrive, come una simulazione.
+fn read(db: &ResourceArc<DbResource>, plan: &core::Plan, params: core::Params) -> Res<core::Outcome> {
+    if core::db::is_long_read(plan) {
+        let mut fork = db.read_db().as_ref().ok_or_else(closed)?.virtual_fork()?;
+        return core::db::read_long(&mut fork, plan, &params, &mut |work| {
+            db.yield_to_writers();
+            work(db.read_db().as_ref().ok_or_else(closed)?);
+            Ok(())
+        });
+    }
+    let guard = db.read_db();
+    match guard
+        .as_ref()
+        .ok_or_else(closed)?
+        .propose(plan, params, &core::Grants::default())?
+    {
+        core::db::Proposal::Done(outcome) => Ok(outcome),
+        core::db::Proposal::Commit(_) => Err(arg_error("expected a query")),
+    }
+}
+
+fn answer<'a>(env: Env<'a>, revision: u64, output: &core::Output) -> Term<'a> {
+    (atoms::ok(), encode_output(env, output), revision).encode(env)
+}
+
+/// La ricerca può cedere il lock. Se una scrittura ne ha cambiato la
+/// revisione, ripeti ricerca e descrizione insieme per garantire il progresso.
+fn show_at_revision(db: &ResourceArc<DbResource>, text: &str, params: core::Params) -> Res<(u64, core::Output)> {
+    let guard = db.read_db();
+    let database = guard.as_ref().ok_or_else(closed)?;
+    let revision = database.revision();
+    let Some(search) = database.show_search(text)? else {
+        return Ok((revision, database.show(text, params)?));
+    };
+    drop(guard);
+    let found = read(db, &search.plan, params.clone())?;
+    let guard = db.read_db();
+    let database = guard.as_ref().ok_or_else(closed)?;
+    if revision == found.revision && revision == database.revision() {
+        return Ok((revision, database.explain(&search, found.output)?));
+    }
+    Ok((database.revision(), database.show(text, params)?))
+}
+
+/// I fork con nome sono database separati, ognuno con i propri processi
+/// Elixir: il comando torna analizzato a chi li gestisce.
+fn fork_command<'a>(env: Env<'a>, text: &str) -> Res<Term<'a>> {
+    use super::core::ast::ForkStmt;
+    let command = match core::parser::parse_fork(text)? {
+        ForkStmt::Create { name, persist } => (atoms::create(), name, persist).encode(env),
+        ForkStmt::Run(name, text) => (atoms::run(), name, text).encode(env),
+        ForkStmt::Steps(name, steps) => (atoms::steps(), name, steps).encode(env),
+        ForkStmt::Drop(name) => (atoms::drop(), name).encode(env),
+        ForkStmt::List => atoms::list().encode(env),
+    };
+    Ok((atoms::fork(), command).encode(env))
+}
+
 pub(super) fn run_action<'a>(
     env: Env<'a>,
     db: &ResourceArc<DbResource>,
@@ -456,12 +538,33 @@ pub(super) fn run_action<'a>(
             _ => {}
         }
     }
-    if grants.0.is_empty() && action.is_binary() {
-        let text: String = action
-            .decode()
-            .map_err(|_| core::Error::new("type_error", core::Phase::Parse, "action text must be valid UTF-8"))?;
-        if core::parser::is_catalog(&text) {
-            return define(env, db, &text, params);
+    let text = action.is_binary().then(|| eal_text(action)).transpose()?;
+    if let Some(text) = text {
+        if grants.0.is_empty() && core::parser::is_catalog(text) {
+            if expected.is_some() {
+                return Err(arg_error("a simulation basis applies to one action"));
+            }
+            return define(env, db, text, params);
+        }
+        let show = core::parser::is_show(text);
+        let simulation = core::parser::is_simulation(text);
+        let fork = core::parser::is_fork(text);
+        if (show || simulation || fork) && expected.is_some() {
+            return Err(arg_error("a simulation basis applies to one action"));
+        }
+        if fork {
+            return fork_command(env, text);
+        }
+        if show {
+            let params = to_params(params)?;
+            let (revision, output) = show_at_revision(db, text, params)?;
+            return Ok(answer(env, revision, &output));
+        }
+        if simulation {
+            let steps = core::parser::parse_simulation(text)?;
+            advance_if_due(env, db)?;
+            let mut fork = db.read_db().as_ref().ok_or_else(closed)?.virtual_fork()?;
+            return run_fork(env, db, &mut fork, steps, params, &grants);
         }
     }
     let params = to_params(params)?;
@@ -470,6 +573,17 @@ pub(super) fn run_action<'a>(
             Some((param_name(*n)?, param_name(*mode)?))
         }
         _ => None,
+    };
+    let registered = match registered {
+        None => text.and_then(core::parser::parse_registered).map(|(name, mode)| {
+            let mode = match mode {
+                core::ast::Mode::Execute => "execute",
+                core::ast::Mode::Simulate => "simulate",
+                core::ast::Mode::Validate => "validate",
+            };
+            (name, mode.to_string())
+        }),
+        given => given,
     };
     let resource = action.decode::<ResourceArc<PlanResource>>().ok();
     let prepared = if resource.is_none() && registered.is_none() {
@@ -498,6 +612,10 @@ pub(super) fn run_action<'a>(
     } else {
         prepared.as_ref().unwrap()
     };
+    if grants.0.is_empty() && expected.is_none() && core::db::is_long_read(plan) {
+        let outcome = read(db, plan, params)?;
+        return Ok(encode_commit(env, ReplyKind::Action, outcome, false));
+    }
     // Fase parallela: l'azione gira sotto il lock di lettura, insieme alle
     // altre. Solo se ha effetti si prende il lock di scrittura per il commit.
     let proposal = db

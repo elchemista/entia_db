@@ -53,27 +53,89 @@ pub struct Action {
     pub stmts: Vec<Stmt>,
 }
 
+impl Action {
+    /// La ricerca eseguita da una SHOW.
+    pub(crate) fn search(select: Box<Select>) -> Self {
+        Self {
+            mode: Mode::Execute,
+            atomic: false,
+            relaxed: false,
+            stmts: vec![Stmt {
+                kind: StmtKind::Find { select, fields: None },
+                loc: Default::default(),
+            }],
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stmt {
     pub kind: StmtKind,
     pub loc: Loc,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum Target {
     /// `$ship`: un parametro che contiene un'identità o un `ObjectRef`.
     Param(String),
     /// `fleet("F6")` o `fleet($id)`.
     Literal { ty: String, id: Box<Expr> },
+    /// L'oggetto esaminato da una query: `gold` dentro `WHERE` o `SET`.
+    Row,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// I controlli delle clausole avvengono dopo il parsing. Le loro posizioni
+/// non fanno parte dell'impronta usata per riprendere la pagina.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct QueryLoc {
+    pub filter: Loc,
+    pub limit: Loc,
+    pub page: Loc,
+    pub after: Loc,
+}
+
+/// `tipo [IN group g(k)] [SCAN] [WHERE filtro] [ORDER BY campo [DESC]]
+/// [LIMIT n]`: gli oggetti di un tipo scelti da una condizione.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Select {
+    #[serde(skip)]
+    pub loc: QueryLoc,
+    pub ty: String,
+    pub group: Option<GroupRef>,
+    /// Ammette di visitare tutto il tipo se nessun indice serve la query.
+    pub scan: bool,
+    pub filter: Option<Expr>,
+    /// Campo (o `id`) e verso decrescente. Senza, l'ordine è per `id`.
+    pub order: Option<(String, bool)>,
+    pub limit: Option<Expr>,
+    /// `PAGE n [AFTER segnalibro]`: al posto di `LIMIT`.
+    pub page: Option<Expr>,
+    pub after: Option<Expr>,
+}
+
+impl Select {
+    pub fn all(ty: String) -> Select {
+        Select {
+            loc: QueryLoc::default(),
+            ty,
+            group: None,
+            scan: false,
+            filter: None,
+            order: None,
+            limit: None,
+            page: None,
+            after: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct GroupRef {
     pub name: String,
     pub key: Expr,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct FieldRef {
     pub target: Target,
     pub field: String,
@@ -99,11 +161,26 @@ pub enum StmtKind {
         fields: Option<Vec<String>>,
         as_ref: bool,
     },
+    /// `GET tipo … [FIELDS …]`: la lista degli oggetti trovati.
+    Find {
+        select: Box<Select>,
+        fields: Option<Vec<String>>,
+    },
     Update {
         target: Target,
         fields: Assigns,
     },
+    /// Aggiorna i campi indicati oppure crea l'oggetto.
+    Upsert {
+        target: Target,
+        fields: Assigns,
+    },
+    UpdateAll {
+        select: Box<Select>,
+        fields: Assigns,
+    },
     Delete(Target),
+    DeleteAll(Box<Select>),
     Set {
         field: FieldRef,
         value: Expr,
@@ -157,6 +234,12 @@ pub enum StmtKind {
     Schedule(Box<ScheduleStmt>),
     /// `CANCEL SCHEDULE espr`: annulla la pianificazione con quella chiave.
     CancelSchedule(Expr),
+    /// `EXECUTE nome [WITH parametro = valore, …]`: l'azione registrata,
+    /// dentro la stessa transazione.
+    Execute {
+        action: String,
+        args: Vec<(String, Arg)>,
+    },
     /// `FOR EACH [tipo] $x IN group g(k) DO … END`: le istruzioni per ogni
     /// membro del gruppo, in ordine di identità.
     ForEach {
@@ -167,16 +250,25 @@ pub enum StmtKind {
     },
 }
 
+/// Argomento di `EXECUTE`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Arg {
+    Value(Expr),
+    Object(Target),
+    /// `$nome` da solo: valore od oggetto, secondo ciò che contiene.
+    Param(String),
+}
+
 impl StmtKind {
     pub fn produces_result(&self) -> bool {
         matches!(
             self,
-            StmtKind::Get { .. } | StmtKind::Return(_) | StmtKind::ReturnRef { .. }
+            StmtKind::Get { .. } | StmtKind::Find { .. } | StmtKind::Return(_) | StmtKind::ReturnRef { .. }
         )
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum BinOp {
     Eq,
     Ne,
@@ -229,7 +321,7 @@ impl BinOp {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum Expr {
     Lit(Value),
     Param(String),
@@ -248,6 +340,13 @@ pub enum Expr {
         ty: Option<String>,
         field: Option<String>,
         group: Box<GroupRef>,
+    },
+    /// Come `Reduce`, sugli oggetti di una query: `COUNT tipo WHERE …`,
+    /// `SUM tipo.campo WHERE …`.
+    Aggregate {
+        op: String,
+        field: Option<String>,
+        select: Box<Select>,
     },
 }
 
@@ -317,11 +416,88 @@ pub struct RuleDef {
     pub body: Vec<Stmt>,
 }
 
+/// Scheda di un attore: chi è, con chi è in relazione, a cosa risponde.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ActorDoc {
+    pub text: String,
+    pub relations: Vec<Relation>,
+    pub reactions: Vec<Reaction>,
+}
+
+/// `RELATION verbo ONE | MANY altro [BY campo]`. Il campo sta nell'attore con
+/// `ONE`, nell'altro con `MANY`. Senza campo vale `LINK … AS verbo`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Relation {
+    pub verb: String,
+    pub many: bool,
+    pub to: String,
+    pub by: Option<String>,
+}
+
+/// `ON evento EFFECT "…" [THEN evento [TO attore], …]`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Reaction {
+    pub event: String,
+    pub effect: String,
+    pub then: Vec<(String, Option<String>)>,
+}
+
+/// Ciò che si può chiedere con `SHOW` e `TRACE`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Show {
+    Types,
+    Events,
+    Actions,
+    Rules,
+    Groups,
+    Actors,
+    Actor(String),
+    /// `SHOW tipo(id)` e `SHOW ACTOR nome(id)`: la query che lo trova.
+    Object(Box<Select>),
+    /// `SHOW tipo WHERE …`, con le clausole di `GET`.
+    /// Il testo, senza `AFTER`, serve per il comando della pagina dopo.
+    Found(Box<Select>, String),
+    Trace(String),
+}
+
+/// Comandi sui fork con nome, che sono database separati: li esegue chi
+/// possiede le istanze.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ForkStmt {
+    /// `FORK nome [MEMORY | PERSIST]`.
+    Create {
+        name: String,
+        persist: bool,
+    },
+    /// `IN FORK nome <testo EAL>`.
+    Run(String, String),
+    /// `IN FORK nome DO … END`: il testo di ogni passo.
+    Steps(String, Vec<String>),
+    Drop(String),
+    /// `SHOW FORKS`.
+    List,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EventStmt {
+    Define(String, crate::db::EventFields),
+    Drop(String),
+    Strict(bool),
+}
+
 /// Istruzioni di catalogo scritte in EAL.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CatalogStmt {
+    DefineAction {
+        name: String,
+        source: String,
+        action: Action,
+    },
     DefineRule(Box<RuleDef>),
     DropRule(String),
+    Event(EventStmt),
+    /// `DESCRIBE ACTOR nome …` o, senza scheda, `DROP DESCRIPTION nome`.
+    Describe(String, Option<ActorDoc>),
     /// `DEFINE TYPE … PERSIST`, `DEFINE GROUP … PERSIST` e
     /// `DEFINE GROUP … BY campo FOR tipi`, in un solo blocco.
     Declarations {

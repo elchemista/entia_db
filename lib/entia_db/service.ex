@@ -104,7 +104,7 @@ defmodule EntiaDB.Service do
 
   # Solo gli atomi del linguaggio hanno bisogno di sopravvivere come tali.
   # I nomi dell'applicazione restano stringhe, anche su una BEAM nuova.
-  @tags ~w(eal atomic validate simulate require create get update delete set remove increase decrease join leave move link unlink send emit return return_ref as param object field group lit id not neg is exists in == != < <= > >= + - * / and or)a
+  @tags ~w(eal execute atomic validate simulate require create get update upsert delete query count sum min max avg set remove increase decrease join leave move link unlink send emit return return_ref as param object field group lit id not neg is exists in == != < <= > >= + - * / and or)a
   defp portable(x) when x in [true, false, nil] or x in @tags, do: x
   defp portable(x) when is_atom(x), do: Atom.to_string(x)
 
@@ -350,7 +350,7 @@ defmodule EntiaDB.Service do
             inspect(params |> Map.keys() |> Enum.sort())
         )
 
-      Enum.any?(slot_params, &(params[&1] != :value)) ->
+      Enum.any?(slot_params, &(params[&1] == :object)) ->
         error(:invalid_service, "action `#{id}`: slots can only fill value parameters")
 
       true ->
