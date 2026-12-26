@@ -84,40 +84,37 @@ pub fn is_simulation(src: &str) -> bool {
 pub fn parse_simulation(src: &str) -> Result<Vec<Action>> {
     let mut p = Parser::new(src, CURRENT)?;
     p.expect_kw("SIMULATE")?;
-    p.expect_kw("DO")?;
-    let mut steps = Vec::new();
-    p.skip_semis();
-    while !p.at_kw("END") {
-        if p.peek() == &Tok::Eof {
-            return Err(p.err("expected `END` to close `SIMULATE DO`"));
-        }
-        if p.at_kw("SIMULATE") || p.at_kw("VALIDATE") {
-            return Err(p.err("every step of `SIMULATE DO` is already simulated"));
-        }
-        if p.at_kw("DEFINE") || p.at_kw("DROP") {
-            return Err(p.err("definitions cannot be simulated: try them on DB.fork"));
-        }
-        if steps.len() == limits::MAX_STEPS {
-            return Err(Error::new(
-                "limit_exceeded",
-                Phase::Parse,
-                format!("a simulation is limited to {} steps", limits::MAX_STEPS),
-            )
-            .at(p.pos()));
-        }
-        steps.push(p.action(Mode::Execute)?);
-        p.skip_semis();
-    }
-    if steps.is_empty() {
-        return Err(p.err("expected at least one step"));
-    }
-    p.expect_kw("END")?;
+    let steps = p.steps()?;
     p.skip_semis();
     p.expect_eof()?;
     Ok(steps)
 }
 
-const CATALOG_VIEWS: &[&str] = &["TYPES", "EVENTS", "ACTIONS", "RULES", "ACTORS", "GROUPS"];
+pub fn is_fork(src: &str) -> bool {
+    let (verb, next) = leading(src);
+    verb.eq_ignore_ascii_case("FORK")
+        || (next.eq_ignore_ascii_case("FORK") && (verb.eq_ignore_ascii_case("IN") || verb.eq_ignore_ascii_case("DROP")))
+}
+
+/// `FORK nome`, `IN FORK nome DO … END` o `DROP FORK nome`.
+pub fn parse_fork(src: &str) -> Result<ForkStmt> {
+    let mut p = Parser::new(src, CURRENT)?;
+    let (run, drop) = (p.eat_kw("IN"), p.eat_kw("DROP"));
+    p.expect_kw("FORK")?;
+    let name = p.name("a fork name")?;
+    let stmt = if run {
+        ForkStmt::Run(name, p.steps()?)
+    } else if drop {
+        ForkStmt::Drop(name)
+    } else {
+        ForkStmt::Create(name)
+    };
+    p.skip_semis();
+    p.expect_eof()?;
+    Ok(stmt)
+}
+
+const CATALOG_VIEWS: &[&str] = &["TYPES", "EVENTS", "ACTIONS", "RULES", "ACTORS", "GROUPS", "FORKS"];
 
 pub fn is_show(src: &str) -> bool {
     leading(src).0.eq_ignore_ascii_case("SHOW")
@@ -1336,6 +1333,39 @@ impl Parser {
                 return Ok(select);
             }
         }
+    }
+
+    /// `DO azione; azione; … END`.
+    fn steps(&mut self) -> Result<Vec<Action>> {
+        self.expect_kw("DO")?;
+        let mut steps = Vec::new();
+        self.skip_semis();
+        while !self.at_kw("END") {
+            if self.peek() == &Tok::Eof {
+                return Err(self.err("expected `END` to close `DO`"));
+            }
+            if self.at_kw("SIMULATE") || self.at_kw("VALIDATE") {
+                return Err(self.err("every step is already simulated"));
+            }
+            if ["DEFINE", "DROP", "FORK", "SHOW"].iter().any(|kw| self.at_kw(kw)) {
+                return Err(self.err("only actions can be simulated: try definitions on DB.fork"));
+            }
+            if steps.len() == limits::MAX_STEPS {
+                return Err(Error::new(
+                    "limit_exceeded",
+                    Phase::Parse,
+                    format!("a simulation is limited to {} steps", limits::MAX_STEPS),
+                )
+                .at(self.pos()));
+            }
+            steps.push(self.action(Mode::Execute)?);
+            self.skip_semis();
+        }
+        if steps.is_empty() {
+            return Err(self.err("expected at least one step"));
+        }
+        self.expect_kw("END")?;
+        Ok(steps)
     }
 
     /// `ATOMIC … END` o una singola istruzione.

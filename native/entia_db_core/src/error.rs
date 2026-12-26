@@ -75,6 +75,8 @@ pub const CODES: &[&str] = &[
     "unsupported_format",
     "index_required",
     "unknown_event",
+    // Interna: un fork cede il passo a chi scrive e poi riprende.
+    "interrupted",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

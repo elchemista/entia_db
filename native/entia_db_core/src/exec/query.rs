@@ -24,6 +24,98 @@ struct Bounds {
     upper: Option<(Value, bool)>,
 }
 
+/// Punto di una scansione: chiave dell'indice e oggetto già esaminato.
+pub type Cursor = (Vec<Scalar>, Identity);
+
+/// Lettura di una query sullo stato confermato, sospesa o conclusa.
+#[derive(Debug, Clone)]
+struct Scan {
+    query: Query,
+    order: Option<(String, bool)>,
+    limit: Option<usize>,
+    rows: Arc<Vec<Arc<Row>>>,
+    count: usize,
+    last: Option<Key>,
+    cursor: Option<Cursor>,
+    work: usize,
+    complete: bool,
+    done: bool,
+    arranged: bool,
+}
+
+/// Scansioni di un'azione su un fork, nell'ordine in cui le esegue. Il fork
+/// vede uno stato fermo: un'azione interrotta ricomincia, ritrova qui le
+/// letture già fatte e continua l'ultima da dove era arrivata.
+#[derive(Debug, Default)]
+pub(crate) struct Scans {
+    done: Vec<Scan>,
+    deadline: Option<std::time::Instant>,
+}
+
+impl Scans {
+    /// Tempo per cui un'azione trattiene il database prima di cedere il passo.
+    const SLICE: std::time::Duration = std::time::Duration::from_micros(500);
+
+    pub(crate) fn start(&mut self) {
+        self.deadline = Some(std::time::Instant::now() + Self::SLICE);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.done.clear();
+    }
+
+    /// Ordina i risultati lunghi mentre il database è libero.
+    pub(crate) fn arrange(&mut self) {
+        for scan in self.done.iter_mut().filter(|s| s.done && !s.arranged) {
+            arrange(Arc::make_mut(&mut scan.rows), scan.order.as_ref(), scan.limit);
+            scan.arranged = true;
+        }
+    }
+
+    fn expired(&self) -> bool {
+        self.deadline.is_some_and(|at| std::time::Instant::now() >= at)
+    }
+
+    /// Una lettura conclusa resta per le prossime riprese, una sospesa si
+    /// sposta: copiare le righe tratterrebbe il database.
+    fn resume(&mut self, nth: usize, query: &Query) -> Option<Scan> {
+        let saved = self.done.get(nth).filter(|scan| scan.query == *query)?;
+        if saved.done {
+            return Some(saved.clone());
+        }
+        self.done.truncate(nth + 1);
+        self.done.pop()
+    }
+
+    fn save(&mut self, nth: usize, scan: Scan) {
+        self.done.truncate(nth);
+        self.done.push(scan);
+    }
+}
+
+/// Ordine richiesto, a parità la chiave nello stesso verso, poi il limite.
+fn arrange(rows: &mut Vec<Arc<Row>>, by: Option<&(String, bool)>, limit: Option<usize>) {
+    let field = by.filter(|(field, _)| field != "id");
+    // Al contrario, per ritrovare già ordinato ciò che lo era.
+    let descending = by.is_some_and(|(_, descending)| *descending);
+    rows.sort_by(|a, b| {
+        let by_field = match field {
+            Some((f, _)) => match (a.fields.get(f), b.fields.get(f)) {
+                (Some(a), Some(b)) => order(a, b),
+                _ => std::cmp::Ordering::Equal,
+            },
+            None => std::cmp::Ordering::Equal,
+        };
+        let ord = by_field.then_with(|| a.id.cmp(&b.id));
+        if descending {
+            ord.reverse()
+        } else {
+            ord
+        }
+    });
+    rows.truncate(limit.unwrap_or(usize::MAX));
+}
+
 struct Access {
     query: Query,
     /// Il percorso segue già l'ordine richiesto: ci si può fermare al limite.
@@ -337,9 +429,77 @@ impl<S: ReadState> Tx<'_, S> {
         Ok(())
     }
 
+    /// Legge lo stato confermato lungo il percorso scelto. Su un fork si ferma
+    /// quando scade il tempo e riprende alla prossima esecuzione.
+    fn scan(&self, select: &Select, access: Access, nth: usize, stop: usize, limit: Option<usize>) -> Result<Scan> {
+        /// Righe fra un controllo dell'orologio e il successivo.
+        const CHECK: usize = 64;
+        /// Oltre, conviene ordinare senza trattenere il database.
+        const LONG: usize = 1024;
+        let saved = self
+            .scans
+            .and_then(|scans| scans.borrow_mut().resume(nth, &access.query));
+        let mut scan = saved.unwrap_or(Scan {
+            query: access.query,
+            order: select.order.clone(),
+            limit,
+            rows: Arc::default(),
+            count: 0,
+            last: None,
+            cursor: None,
+            work: 0,
+            complete: true,
+            done: false,
+            arranged: false,
+        });
+        self.charge(scan.work)?;
+        if scan.done {
+            return Ok(scan);
+        }
+        let started = self.work.get() - scan.work;
+        let mut rows = Arc::unwrap_or_clone(std::mem::take(&mut scan.rows));
+        let mut interrupted = false;
+        {
+            let cursor = scan.cursor.take();
+            let mut entries = self.base.entries(&select.ty, &scan.query, cursor.as_ref())?;
+            let mut seen = 0;
+            loop {
+                if access.ordered && rows.len() >= stop {
+                    scan.complete = false;
+                    break;
+                }
+                let Some((id, record)) = entries.next() else { break };
+                seen += 1;
+                scan.last = Some(id.id.clone());
+                if self.writes.contains_key(id) {
+                    self.charge(1)?;
+                } else {
+                    self.offer(select, id, record, &mut rows)?;
+                }
+                if seen % CHECK == 0 && self.scans.is_some_and(|scans| scans.borrow().expired()) {
+                    scan.cursor = scan.query.entry(id, record).map(|key| (key, id.clone()));
+                    interrupted = true;
+                    break;
+                }
+            }
+            scan.count += seen;
+        }
+        scan.work = self.work.get() - started;
+        scan.done = !interrupted;
+        interrupted |= rows.len() > LONG;
+        scan.rows = Arc::new(rows);
+        if let Some(scans) = self.scans {
+            scans.borrow_mut().save(nth, scan.clone());
+            if interrupted {
+                return Err(exec_err("interrupted", "the action yields to other processes"));
+            }
+        }
+        Ok(scan)
+    }
+
     /// Oggetti scelti dalla query, comprese le scritture della transazione.
     /// Più di `cap` oggetti sono un errore, mai un risultato troncato.
-    pub(super) fn select(&self, select: &Select, cap: usize) -> Result<Vec<Arc<Row>>> {
+    pub(super) fn select(&self, select: &Select, cap: usize) -> Result<Arc<Vec<Arc<Row>>>> {
         let limit = match &select.limit {
             None => None,
             Some(e) => match self.eval(e)? {
@@ -351,64 +511,41 @@ impl<S: ReadState> Tx<'_, S> {
             self.check_schema(&select.ty, filter)?;
         }
         let Some(bounds) = self.bounds(select.filter.as_ref())? else {
-            return Ok(Vec::new());
+            return Ok(Arc::default());
         };
-        let mut rows = Vec::new();
+        let mut rows: Arc<Vec<Arc<Row>>> = Arc::default();
+        let mut arranged = false;
+        let mut own = Vec::new();
         if let Some(group) = &select.group {
             for id in self.members(&self.group(group)?, Some(&select.ty))? {
                 if let Some(record) = self.read(&id) {
-                    self.offer(select, &id, record, &mut rows)?;
+                    self.offer(select, &id, record, &mut own)?;
                 }
             }
         } else {
             let access = self.access(select, &bounds, limit.is_some())?;
             let stop = limit.unwrap_or(usize::MAX).min(cap.saturating_add(1));
-            let (mut count, mut last, mut complete) = (0, None, true);
-            {
-                let mut entries = self.base.entries(&select.ty, &access.query)?;
-                loop {
-                    if access.ordered && rows.len() >= stop {
-                        complete = false;
-                        break;
-                    }
-                    let Some((id, record)) = entries.next() else { break };
-                    count += 1;
-                    last = Some(&id.id);
-                    if self.writes.contains_key(id) {
-                        self.charge(1)?;
-                    } else {
-                        self.offer(select, id, record, &mut rows)?;
-                    }
-                }
-            }
+            let nth = self.selects.replace(self.selects.get() + 1);
+            let scan = self.scan(select, access, nth, stop, limit)?;
             self.queries.borrow_mut().push(MemberCheck {
                 ty: select.ty.clone(),
-                count,
-                prefix: (!complete).then(|| (count, last.cloned())),
+                count: scan.count,
+                prefix: (!scan.complete).then_some((scan.count, scan.last)),
                 since: self.base.revision(),
-                query: access.query,
+                query: scan.query,
             });
+            (rows, arranged) = (scan.rows, scan.arranged);
             for (id, record) in &self.writes {
                 if let (true, Some(record)) = (id.ty == select.ty, record) {
-                    self.offer(select, id, record, &mut rows)?;
+                    self.offer(select, id, record, &mut own)?;
                 }
             }
         }
-        let field = select.order.as_ref().filter(|(field, _)| field != "id");
-        rows.sort_by(|a, b| {
-            let by_field = match field {
-                Some((f, _)) => match (a.fields.get(f), b.fields.get(f)) {
-                    (Some(a), Some(b)) => order(a, b),
-                    _ => std::cmp::Ordering::Equal,
-                },
-                None => std::cmp::Ordering::Equal,
-            };
-            by_field.then_with(|| a.id.cmp(&b.id))
-        });
-        if matches!(select.order, Some((_, true))) {
-            rows.reverse();
+        if !arranged || !own.is_empty() {
+            let rows = Arc::make_mut(&mut rows);
+            rows.append(&mut own);
+            arrange(rows, select.order.as_ref(), limit);
         }
-        rows.truncate(limit.unwrap_or(usize::MAX));
         if rows.len() > cap {
             return Err(exec_err(
                 "limit_exceeded",

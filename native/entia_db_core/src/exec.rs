@@ -4,6 +4,8 @@
 //! restano nella transazione fino al commit: un errore le scarta tutte.
 
 mod query;
+pub use query::Cursor;
+pub(crate) use query::Scans;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -89,8 +91,8 @@ pub trait ReadState {
     fn indexes(&self, _ty: &str) -> Vec<&[String]> {
         Vec::new()
     }
-    /// Oggetti confermati trovati da una lettura, nel suo ordine.
-    fn entries<'q>(&'q self, _ty: &'q str, _query: &'q Query) -> Result<Entries<'q>> {
+    /// Oggetti confermati trovati da una lettura, nel suo ordine, dopo `cursor`.
+    fn entries<'q>(&'q self, _ty: &'q str, _query: &'q Query, _cursor: Option<&'q Cursor>) -> Result<Entries<'q>> {
         Ok(Box::new(std::iter::empty()))
     }
     /// Revisione dello stato confermato.
@@ -185,8 +187,8 @@ impl ReadState for Committed<'_> {
         self.views.indexes(ty)
     }
 
-    fn entries<'q>(&'q self, ty: &'q str, query: &'q Query) -> Result<Entries<'q>> {
-        self.matching(ty, query)
+    fn entries<'q>(&'q self, ty: &'q str, query: &'q Query, cursor: Option<&'q Cursor>) -> Result<Entries<'q>> {
+        self.matching(ty, query, cursor)
     }
 
     fn revision(&self) -> u64 {
@@ -241,6 +243,9 @@ pub struct Tx<'a, S: ReadState> {
     group_reads: RefCell<BTreeMap<Group, Vec<Identity>>>,
     /// Query eseguite, validate come i gruppi visitati.
     queries: RefCell<Vec<MemberCheck>>,
+    /// Query già eseguite dall'azione e, su un fork, le loro letture.
+    selects: std::cell::Cell<usize>,
+    pub(crate) scans: Option<&'a RefCell<Scans>>,
     /// Oggetto esaminato da una query e regole di confronto del suo filtro.
     row: RefCell<Option<Arc<query::Row>>>,
     lenient: std::cell::Cell<bool>,
@@ -279,6 +284,8 @@ impl<'a, S: ReadState> Tx<'a, S> {
             reads: RefCell::new(BTreeMap::new()),
             group_reads: RefCell::new(BTreeMap::new()),
             queries: RefCell::new(Vec::new()),
+            selects: std::cell::Cell::new(0),
+            scans: None,
             row: RefCell::new(None),
             lenient: std::cell::Cell::new(false),
             visits: std::cell::Cell::new(0),
@@ -843,10 +850,10 @@ impl<'a, S: ReadState> Tx<'a, S> {
                 // non dipende dall'ordine degli oggetti.
                 let rows = self.select(select, limits::MAX_QUERY_ROWS)?;
                 let updates = rows
-                    .into_iter()
+                    .iter()
                     .map(|row| {
                         let id = row.id.clone();
-                        Ok((id, self.with_row(Some(row), false, |tx| tx.values(fields))?))
+                        Ok((id, self.with_row(Some(Arc::clone(row)), false, |tx| tx.values(fields))?))
                     })
                     .collect::<Result<Vec<_>>>()?;
                 updates

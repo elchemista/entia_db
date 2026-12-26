@@ -364,14 +364,37 @@ END
 
 The answer holds the `result`, `changes`, `events`, fired rules, `mail` and
 `schedules` of every step, the `failed` asynchronous rules, and the net
-`changes` of the whole sequence. Then everything is undone: no revision, file
-write, notification, message or job remains. Only the touched objects are kept
-in memory, and the rest is read from the database. An error names its step.
+`changes` of the whole sequence. Then everything is discarded: no revision, file write, notification, message or
+job remains. An error names its step.
 
-A simulation holds the database like a write. It is limited to 64 steps and
-stops with `limit_exceeded` when it exceeds two seconds. Messages are listed but no
-handler processes them, and scheduled actions do not run. `DEFINE` and `DROP`
-are not allowed: use `DB.fork/1` to try definitions or to keep a copy open.
+The simulation is a *virtual fork*. It keeps in memory only the objects it
+changes and reads the others from the database. Other processes keep reading and
+committing: a long query pauses every half millisecond, lets waiting writers go
+first and resumes where it stopped. When a commit replaces an object, open forks receive its previous
+value, so a fork always sees the database as it was when it started. Rules,
+indexes, registered actions and leases are those of the live database.
+
+Messages are listed but no handler processes them, and scheduled actions do not
+run. A sequence is limited to 64 steps and 10 seconds. `DEFINE` and `DROP` are
+not allowed: use `DB.fork/1`, a full copy, to try definitions.
+
+### Keep a fork open
+
+```text
+FORK trial
+IN FORK trial DO DELETE order SCAN WHERE total < 25 END
+IN FORK trial DO GET order SCAN END
+SHOW FORKS
+DROP FORK trial
+```
+
+A named fork keeps its changes between calls, so an agent can work on it in
+several turns. The answer is the same as `SIMULATE DO`, and its `changes` cover
+everything the fork has changed since it was created. If a step fails, the
+steps before it stay in the fork. Calls on the same fork wait for each other. An
+open fork also keeps the previous value of every object that later commits
+replace, so drop it when done. Up to 32 can be open. A fork closes after 15
+minutes without use, and all of them end when the database closes.
 
 ### Call a registered action
 
@@ -390,8 +413,8 @@ match. Value types are `integer`, `float`, `number`, `string`, `boolean` and
 undeclared names with `unknown_event`. `DEFINE EVENTS OPEN` lifts it and
 `DROP EVENT name` removes a declaration.
 
-`SHOW TYPES`, `SHOW EVENTS`, `SHOW ACTIONS`, `SHOW RULES`, `SHOW ACTORS` and
-`SHOW GROUPS` return lists of maps, so an agent can find what it may use:
+`SHOW TYPES`, `SHOW EVENTS`, `SHOW ACTIONS`, `SHOW RULES`, `SHOW ACTORS`,
+`SHOW GROUPS` and `SHOW FORKS` return lists of maps, so an agent can find what it may use:
 event fields and the rules they start, action parameters, message names. Fields
 of a type without a schema are deduced from its first 100 objects.
 

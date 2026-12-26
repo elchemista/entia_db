@@ -407,22 +407,48 @@ pub(super) fn define<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, text: &str,
     Ok((atoms::ok(), atoms::ok(), outcome.revision).encode(env))
 }
 
-/// `SIMULATE DO`: i passi girano in un lotto privato, poi annullato.
-fn simulate<'a>(
+/// Esegue i passi su un fork virtuale. Il lock di lettura dura poco per volta
+/// e chi attende di scrivere passa sempre prima.
+fn run_fork<'a>(
+    env: Env<'a>,
+    db: &ResourceArc<DbResource>,
+    fork: &mut core::db::Fork,
+    steps: Vec<core::ast::Action>,
+    params: Term<'a>,
+    grants: &core::Grants,
+) -> Res<Term<'a>> {
+    let output = core::db::run_steps(fork, steps, &to_params(params)?, grants, &mut |work| {
+        db.yield_to_writers();
+        work(db.read_db().as_ref().ok_or_else(closed)?);
+        Ok(())
+    })?;
+    answer(env, db, &output)
+}
+
+fn answer<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, output: &core::Output) -> Res<Term<'a>> {
+    let revision = db.read_db().as_ref().ok_or_else(closed)?.revision();
+    Ok((atoms::ok(), encode_output(env, output), revision).encode(env))
+}
+
+fn fork_command<'a>(
     env: Env<'a>,
     db: &ResourceArc<DbResource>,
     text: &str,
-    params: &core::Params,
+    params: Term<'a>,
     grants: &core::Grants,
 ) -> Res<Term<'a>> {
-    let steps = core::parser::parse_simulation(text)?;
-    let mut state = Session::new(env, db);
-    advance(env, db, &mut state)?;
-    let database = state.parts().0.as_mut().ok_or_else(closed)?;
-    let output = database.simulate(steps, params, grants)?;
-    let revision = database.revision();
-    drop(state);
-    Ok((atoms::ok(), encode_output(env, &output), revision).encode(env))
+    use super::core::ast::ForkStmt;
+    match core::parser::parse_fork(text)? {
+        ForkStmt::Create(name) => db.read_db().as_ref().ok_or_else(closed)?.create_fork(&name)?,
+        ForkStmt::Drop(name) => db.read_db().as_ref().ok_or_else(closed)?.drop_fork(&name)?,
+        ForkStmt::Run(name, steps) => {
+            let fork = db.read_db().as_ref().ok_or_else(closed)?.named_fork(&name)?;
+            let mut fork = fork.lock().unwrap_or_else(|e| e.into_inner());
+            return run_fork(env, db, &mut fork, steps, params, grants);
+        }
+    }
+    let revision = db.read_db().as_ref().ok_or_else(closed)?.revision();
+    Ok((atoms::ok(), atoms::ok(), revision).encode(env))
 }
 
 pub(super) fn run_action<'a>(
@@ -488,17 +514,23 @@ pub(super) fn run_action<'a>(
             .decode()
             .map_err(|_| core::Error::new("type_error", core::Phase::Parse, "action text must be valid UTF-8"))?;
         let show = core::parser::is_show(&text);
-        if (show || core::parser::is_simulation(&text)) && expected.is_some() {
+        let simulation = core::parser::is_simulation(&text);
+        let fork = core::parser::is_fork(&text);
+        if (show || simulation || fork) && expected.is_some() {
             return Err(arg_error("a simulation basis applies to one action"));
         }
         if show {
-            let guard = db.read_db();
-            let database = guard.as_ref().ok_or_else(closed)?;
-            let output = database.show(&text)?;
-            return Ok((atoms::ok(), encode_output(env, &output), database.revision()).encode(env));
+            let output = db.read_db().as_ref().ok_or_else(closed)?.show(&text)?;
+            return answer(env, db, &output);
         }
-        if core::parser::is_simulation(&text) {
-            return simulate(env, db, &text, &to_params(params)?, &grants);
+        if fork {
+            return fork_command(env, db, &text, params, &grants);
+        }
+        if simulation {
+            let steps = core::parser::parse_simulation(&text)?;
+            advance_if_due(env, db)?;
+            let mut fork = db.read_db().as_ref().ok_or_else(closed)?.virtual_fork()?;
+            return run_fork(env, db, &mut fork, steps, params, &grants);
         }
     }
     let params = to_params(params)?;

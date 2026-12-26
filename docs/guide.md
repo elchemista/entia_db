@@ -240,7 +240,10 @@ sim.changes  # each object before the first and after the last step
 sim.result   # result of the last step
 ```
 
-Nothing is saved, and only the touched objects take memory.
+Nothing is saved, only the touched objects take memory, and other processes keep
+reading and writing. To continue over several calls, open a named fork with
+`FORK trial`, use it with `IN FORK trial DO ... END` and close it with
+`DROP FORK trial`.
 `DB.explain(db, "DO ... END")` returns the same steps in a more readable form. See
 [Try several steps](actions.md#try-several-steps).
 

@@ -18,40 +18,6 @@ pub struct JobInfo {
 }
 
 impl Database {
-    pub(super) fn schedule_jobs(&self, jobs: Vec<Job>, edits: &mut Edits) -> Result<()> {
-        if jobs.is_empty() {
-            return Ok(());
-        }
-        let revision = self
-            .working_revision()
-            .checked_add(1)
-            .ok_or_else(|| fail("overflow", "revision exhausted"))?;
-        let parent = edits.keys().find_map(|s| match s {
-            Slot::Job(r, i) => self.jobs.get(&(*r, *i)),
-            _ => None,
-        });
-        let (origin, depth) = parent.map_or((revision, 1), |j| (j.origin, j.depth + 1));
-        // Ogni figlio eredita una frazione del budget residuo. Anche una
-        // regola che emette molti eventi non può generare una coda illimitata.
-        let budget = parent.map_or(MAX_FIRINGS, |p| p.budget);
-        if jobs.len() > budget {
-            return Err(fail("limit_exceeded", "AFTER COMMIT activation budget exhausted"));
-        }
-        let remaining = (budget - jobs.len()) / jobs.len();
-        if depth > MAX_CASCADE {
-            return Err(fail("limit_exceeded", "AFTER COMMIT cascade limit reached"));
-        }
-        let due = actors::now();
-        for (i, mut job) in jobs.into_iter().enumerate() {
-            job.due = due;
-            job.origin = origin;
-            job.depth = depth;
-            job.budget = remaining;
-            edits.insert(Slot::Job(revision, i as u32), Some(Definition::Job(Box::new(job))));
-        }
-        Ok(())
-    }
-
     pub(super) fn job_info(&self) -> Vec<JobInfo> {
         self.jobs
             .iter()
@@ -70,13 +36,18 @@ impl Database {
         self.ready_jobs.first().copied()
     }
 
-    pub(super) fn execute_job(&mut self, slot: Slot, job: &Job) -> Result<Outcome> {
+    /// Piano del corpo salvato con il lavoro.
+    pub(super) fn job_body(&self, job: &Job) -> Result<Plan> {
         let CatalogStmt::DefineRule(def) = parser::parse_stored_catalog(&job.source)? else {
             return Err(Error::storage("invalid job source"));
         };
-        let rule = self.compile_rule(&def, &job.source)?;
+        Ok(self.compile_rule(&def, &job.source)?.body)
+    }
+
+    fn execute_job(&mut self, slot: Slot, job: &Job) -> Result<Outcome> {
+        let body = self.job_body(job)?;
         self.run_with(
-            &rule.body,
+            &body,
             job.bindings.clone(),
             &Grants::default(),
             Edits::from([(slot, None)]),
@@ -117,5 +88,44 @@ impl Database {
             }
         };
         Ok((Reply::Pending(self.action_delay()), out.notifications))
+    }
+}
+
+impl<'a> View<'a> {
+    pub(super) fn schedule_jobs(&self, jobs: Vec<Job>, edits: &mut Edits) -> Result<()> {
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let revision = self
+            .working_revision()
+            .checked_add(1)
+            .ok_or_else(|| fail("overflow", "revision exhausted"))?;
+        let parent = edits.keys().find_map(|s| match s {
+            Slot::Job(r, i) => match self.overlay.and_then(|o| o.catalog.get(s)) {
+                Some(Some(Definition::Job(job))) => Some(job),
+                _ => self.jobs.get(&(*r, *i)),
+            },
+            _ => None,
+        });
+        let (origin, depth) = parent.map_or((revision, 1), |j| (j.origin, j.depth + 1));
+        // Ogni figlio eredita una frazione del budget residuo. Anche una
+        // regola che emette molti eventi non può generare una coda illimitata.
+        let budget = parent.map_or(MAX_FIRINGS, |p| p.budget);
+        if jobs.len() > budget {
+            return Err(fail("limit_exceeded", "AFTER COMMIT activation budget exhausted"));
+        }
+        let remaining = (budget - jobs.len()) / jobs.len();
+        if depth > MAX_CASCADE {
+            return Err(fail("limit_exceeded", "AFTER COMMIT cascade limit reached"));
+        }
+        let due = actors::now();
+        for (i, mut job) in jobs.into_iter().enumerate() {
+            job.due = due;
+            job.origin = origin;
+            job.depth = depth;
+            job.budget = remaining;
+            edits.insert(Slot::Job(revision, i as u32), Some(Definition::Job(Box::new(job))));
+        }
+        Ok(())
     }
 }

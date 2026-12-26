@@ -659,7 +659,7 @@ impl Database {
             }
             writes.insert(id.clone(), None);
         }
-        self.cleanup_deleted(&deleted, &mut edits);
+        self.view().cleanup_deleted(&deleted, &mut edits);
         // Elimina anche gli archi dei vicini, nella stessa revisione.
         for id in deleted.iter().filter(|id| ownership::actor_name(id).is_none()) {
             for group in &self.objects[id].groups {

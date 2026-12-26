@@ -97,7 +97,7 @@ fn describe_trigger(t: &Trigger) -> String {
 }
 
 impl Database {
-    /// `SHOW TYPES | EVENTS | ACTIONS | RULES | ACTORS | GROUPS`.
+    /// `SHOW TYPES | EVENTS | ACTIONS | RULES | ACTORS | GROUPS | FORKS`.
     pub fn show(&self, text: &str) -> Result<Output> {
         let rows = match parser::parse_show(text)? {
             "TYPES" => self.show_types(),
@@ -105,6 +105,7 @@ impl Database {
             "ACTIONS" => self.show_actions(),
             "RULES" => self.show_rules(),
             "ACTORS" => self.show_actors(),
+            "FORKS" => self.show_forks(),
             _ => self.show_groups(),
         };
         Ok(Output::Catalog(rows))

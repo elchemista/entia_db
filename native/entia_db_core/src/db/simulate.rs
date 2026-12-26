@@ -1,14 +1,27 @@
-//! `SIMULATE DO … END`: più passi eseguiti in memoria e poi annullati.
+//! Fork virtuali: `SIMULATE DO … END`, `FORK nome` e `IN FORK nome DO … END`.
 //!
-//! I passi usano lo stesso lotto privato del group commit, che si chiude
-//! senza scrivere né pubblicare. Il costo dipende dagli oggetti toccati, non
-//! dalla dimensione del database.
+//! Un fork tiene in memoria solo gli oggetti che modifica e legge gli altri
+//! dal database con accesso condiviso, a piccole fette: chi scrive passa fra
+//! una e l'altra. Vede sempre lo stato di quando è nato: ogni commit consegna ai
+//! fork aperti il valore precedente degli oggetti che cambia ([`Past`]).
 use super::*;
-use crate::exec::{Fired, Planned};
+use crate::exec::{Fired, Planned, Scans};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicI64, AtomicUsize};
+use std::sync::{Mutex, MutexGuard, Weak};
+use std::time::{Duration, Instant};
 
-/// Oltre questo tempo la simulazione si interrompe: trattiene il database
-/// come una scrittura.
-const MAX_TIME: std::time::Duration = std::time::Duration::from_secs(2);
+/// Oltre questo tempo una sequenza si interrompe.
+const MAX_TIME: Duration = Duration::from_secs(10);
+/// Fork con nome aperti insieme.
+const MAX_FORKS: usize = 32;
+/// Un fork con nome dimenticato si chiude da solo.
+const IDLE_MS: i64 = 15 * 60_000;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Effetti di un passo, comprese le regole `AFTER COMMIT` che ha attivato.
 #[derive(Debug, Clone, PartialEq)]
@@ -50,151 +63,343 @@ impl PlannedSchedule {
     }
 }
 
-/// Differenza fra il primo e l'ultimo stato di ogni oggetto.
-fn net<'a>(changes: impl Iterator<Item = &'a Change>) -> Vec<Change> {
-    let mut out: BTreeMap<&Identity, (&Option<Record>, &Option<Record>)> = BTreeMap::new();
-    for ch in changes {
-        out.entry(&ch.identity)
-            .and_modify(|(_, after)| *after = &ch.after)
-            .or_insert((&ch.before, &ch.after));
+/// Primo e ultimo stato di ogni oggetto modificato.
+#[derive(Default)]
+struct Net(BTreeMap<Identity, (Option<Record>, Option<Record>)>);
+
+impl Net {
+    fn add(&mut self, changes: &[Change]) {
+        for ch in changes {
+            self.0
+                .entry(ch.identity.clone())
+                .and_modify(|(_, after)| *after = ch.after.clone())
+                .or_insert_with(|| (ch.before.clone(), ch.after.clone()));
+        }
     }
-    out.into_iter()
-        .filter(|(_, (before, after))| match (before, after) {
-            (Some(b), Some(a)) => !b.same_content(a),
-            (None, None) => false,
-            _ => true,
-        })
-        .map(|(id, (before, after))| Change {
-            identity: id.clone(),
-            before: before.clone(),
-            after: after.clone(),
-        })
-        .collect()
+
+    fn changes(&self) -> Vec<Change> {
+        self.0
+            .iter()
+            .filter(|(_, pair)| match pair {
+                (Some(before), Some(after)) => !before.same_content(after),
+                (None, None) => false,
+                _ => true,
+            })
+            .map(|(id, (before, after))| Change {
+                identity: id.clone(),
+                before: before.clone(),
+                after: after.clone(),
+            })
+            .collect()
+    }
 }
 
-impl Database {
-    /// Esegue `f` sulla vista privata del lotto aperto, che comprende le
-    /// revisioni già preparate. Nessun lettore esterno la vede.
-    pub(super) fn in_batch<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
-        for staged in &self.staged[self.overlay.indexed..] {
-            self.overlay.extend(staged, &self.views);
-        }
-        self.overlay.active = true;
-        let out = f(self);
-        self.overlay.active = false;
-        out
-    }
+type Replaced = (Option<Record>, BTreeSet<Group>);
 
-    /// Esegue i passi uno dopo l'altro e scarta ogni modifica.
-    pub fn simulate(&mut self, steps: Vec<Action>, params: &Params, grants: &Grants) -> Result<Output> {
-        self.check_storage()?;
-        if self.persistence.grouping() {
-            return Err(fail("invalid_param", "cannot simulate inside an open batch"));
-        }
-        let label = |i: usize| {
-            move |e: Error| Error {
-                message: format!("step {}: {}", i + 1, e.message),
-                ..e
+/// Ciò che i commit veri hanno sostituito dall'ultimo passo del fork: il
+/// valore precedente di ogni oggetto e i gruppi in cui è entrato o uscito.
+#[derive(Default)]
+struct Past {
+    changed: Mutex<HashMap<Identity, Replaced>>,
+    used: AtomicI64,
+    objects: AtomicUsize,
+}
+
+impl Past {
+    fn record(&self, changes: &[Change]) {
+        let mut changed = lock(&self.changed);
+        for ch in changes {
+            let (_, groups) = changed
+                .entry(ch.identity.clone())
+                .or_insert_with(|| (ch.before.clone(), BTreeSet::new()));
+            for row in ch.before.iter().chain(&ch.after) {
+                groups.extend(row.groups.iter().cloned());
             }
-        };
-        let mut plans = Vec::with_capacity(steps.len());
-        for (i, action) in steps.into_iter().enumerate() {
-            plans.push(self.prepare(action).map_err(label(i))?);
         }
-        if let Some(name) = params
-            .keys()
-            .find(|name| !plans.iter().any(|p| p.params.contains_key(*name)))
-        {
-            return Err(Error::new(
-                "unknown_param",
-                Phase::Validate,
-                format!("parameter `${name}` is not used by any step"),
-            ));
-        }
-        let wake = self.persistence.wake;
-        self.begin_group();
-        let started = std::time::Instant::now();
-        let steps = plans
-            .iter()
-            .enumerate()
-            .map(|(i, plan)| {
-                if started.elapsed() > MAX_TIME {
-                    return Err(label(i)(fail("limit_exceeded", "the simulation takes too long")));
+    }
+}
+
+pub struct Fork {
+    instance: u64,
+    overlay: BatchOverlay,
+    revision: u64,
+    net: Net,
+    past: Arc<Past>,
+    scans: RefCell<Scans>,
+}
+
+impl Fork {
+    /// Riporta nel livello privato il passato consegnato dai commit veri.
+    fn catch_up(&mut self, db: &Database) {
+        let changed = std::mem::take(&mut *lock(&self.past.changed));
+        for (id, (before, mut groups)) in changed {
+            if !self.overlay.objects.contains_key(&id) {
+                if let Some(row) = &before {
+                    db.views.keep_keys(&id, row, &mut self.overlay.unique);
                 }
-                self.simulate_step(plan, params, grants).map_err(label(i))
-            })
-            .collect::<Result<Vec<_>>>();
-        let changes = net(self.staged.iter().flat_map(|s| &s.entry.changes[..s.object_count]));
-        self.end_group(false);
-        self.persistence.wake = wake;
-        Ok(Output::Steps { steps: steps?, changes })
+                self.overlay.objects.insert(id.clone(), before);
+            }
+            let row = self.overlay.objects[&id].as_ref();
+            groups.extend(row.into_iter().flat_map(|r| r.groups.iter().cloned()));
+            for group in groups {
+                let member = row.is_some_and(|r| r.groups.contains(&group));
+                self.overlay.groups.entry(group).or_default().insert(id.clone(), member);
+            }
+        }
     }
 
-    fn simulate_step(&mut self, plan: &Plan, params: &Params, grants: &Grants) -> Result<Step> {
-        let first = self.staged.len();
+    fn accept(&mut self, db: &Database, preview: &Preview) {
+        if preview.changes.is_empty() && preview.events.is_empty() && preview.edits.is_empty() {
+            return;
+        }
+        self.revision += 1;
+        self.overlay
+            .extend(&preview.changes, &preview.edits, preview.deleted.iter(), &db.views);
+        self.net.add(&preview.changes);
+        self.past.objects.store(self.net.0.len(), Ordering::Relaxed);
+    }
+}
+
+struct Named {
+    past: Arc<Past>,
+    fork: Arc<Mutex<Fork>>,
+}
+
+#[derive(Default)]
+pub(super) struct Forks {
+    open: Vec<Weak<Past>>,
+    named: BTreeMap<String, Named>,
+}
+
+impl Forks {
+    fn sweep(&mut self) {
+        let oldest = actors::now() - IDLE_MS;
+        self.named
+            .retain(|_, fork| Arc::strong_count(&fork.fork) > 1 || fork.past.used.load(Ordering::Relaxed) >= oldest);
+        self.open.retain(|past| past.strong_count() > 0);
+    }
+
+    /// Prima della pubblicazione: senza fork aperti non costa nulla.
+    pub(super) fn record(&mut self, changes: &[Change]) {
+        if self.open.is_empty() {
+            return;
+        }
+        self.sweep();
+        for past in self.open.iter().filter_map(Weak::upgrade) {
+            past.record(changes);
+        }
+    }
+}
+
+/// Presta il database per il tempo di una chiamata, con accesso condiviso.
+pub type Lend<'a> = &'a mut dyn FnMut(&mut dyn FnMut(&Database)) -> Result<()>;
+
+/// Lavoro da eseguire in una transazione del fork.
+enum Unit<'a> {
+    Action(&'a Plan, &'a Params, &'a Grants),
+    Job(Slot, Box<catalog::Job>),
+}
+
+/// Esegue un'unità. Una lettura lunga si interrompe spesso: fra una ripresa e
+/// l'altra il database è libero per chi scrive.
+fn run_unit(fork: &mut Fork, unit: &Unit<'_>, started: Instant, lend: Lend<'_>) -> Result<Preview> {
+    loop {
+        if started.elapsed() > MAX_TIME {
+            return Err(fail("limit_exceeded", "the simulation takes too long"));
+        }
+        let mut out = None;
+        lend(&mut |db| out = Some(db.fork_unit(fork, unit)))?;
+        match out {
+            Some(Err(e)) if e.code == "interrupted" => fork.scans.get_mut().arrange(),
+            Some(done) => {
+                fork.scans.get_mut().clear();
+                return done;
+            }
+            None => return Err(fail("closed", "the database is closed")),
+        }
+    }
+}
+
+fn run_step(fork: &mut Fork, unit: Unit<'_>, started: Instant, lend: Lend<'_>) -> Result<Step> {
+    let preview = run_unit(fork, &unit, started, lend)?;
+    let mut changes = Net::default();
+    changes.add(&preview.changes);
+    let mut events = preview.events;
+    let mut jobs = queued(&preview.edits);
+    let mut failed = Vec::new();
+    // Le regole `AFTER COMMIT` partono subito, senza ritentare.
+    while let Some(job) = jobs.pop_front() {
+        let Unit::Job(_, saved) = &job else { continue };
+        match run_unit(fork, &job, started, lend) {
+            Ok(preview) => {
+                changes.add(&preview.changes);
+                jobs.extend(queued(&preview.edits));
+                events.extend(preview.events);
+            }
+            Err(e) if e.phase == Phase::Storage || started.elapsed() > MAX_TIME => return Err(e),
+            Err(e) => failed.push((saved.name.clone(), e.to_string())),
+        }
+    }
+    Ok(Step {
+        result: preview.output,
+        changes: changes.changes(),
+        events,
+        fired: preview.fired,
+        mail: preview.mail,
+        schedules: preview.schedules,
+        failed,
+    })
+}
+
+/// Esegue i passi su un fork, uno dopo l'altro.
+pub fn run_steps(
+    fork: &mut Fork,
+    steps: Vec<Action>,
+    params: &Params,
+    grants: &Grants,
+    lend: Lend<'_>,
+) -> Result<Output> {
+    let label = |i: usize| {
+        move |e: Error| Error {
+            message: format!("step {}: {}", i + 1, e.message),
+            ..e
+        }
+    };
+    let plans = steps
+        .into_iter()
+        .enumerate()
+        .map(|(i, action)| plan::validate(action, fork.instance).map_err(label(i)))
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(name) = params
+        .keys()
+        .find(|name| !plans.iter().any(|p| p.params.contains_key(*name)))
+    {
+        return Err(Error::new(
+            "unknown_param",
+            Phase::Validate,
+            format!("parameter `${name}` is not used by any step"),
+        ));
+    }
+    let started = Instant::now();
+    let mut steps = Vec::with_capacity(plans.len());
+    for (i, plan) in plans.iter().enumerate() {
         let params: Params = params
             .iter()
             .filter(|(name, _)| plan.params.contains_key(*name))
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect();
-        let mut preview = plan.clone();
-        preview.action.mode = Mode::Simulate;
-        let seen = self.in_batch(|db| db.propose(&preview, params.clone(), grants))?;
-        let Proposal::Done(Outcome {
-            output:
-                Output::Simulation {
-                    result,
-                    fired,
-                    mail,
-                    schedules,
-                    ..
-                },
-            ..
-        }) = seen
-        else {
-            return Err(fail("invalid_param", "expected an action"));
-        };
-        self.in_batch(|db| db.run(plan, params, grants))?;
-        let failed = self.simulate_jobs(first)?;
-        let staged = &self.staged[first..];
-        Ok(Step {
-            result: *result,
-            changes: net(staged.iter().flat_map(|s| &s.entry.changes[..s.object_count])),
-            events: staged.iter().flat_map(|s| s.entry.events.clone()).collect(),
-            fired,
-            mail,
-            schedules,
-            failed,
+        steps.push(run_step(fork, Unit::Action(plan, &params, grants), started, lend).map_err(label(i))?);
+    }
+    Ok(Output::Steps {
+        steps,
+        changes: fork.net.changes(),
+    })
+}
+
+impl Database {
+    fn forks(&self) -> MutexGuard<'_, Forks> {
+        lock(&self.forks)
+    }
+
+    /// Un fork vuoto sullo stato corrente. Non copia nulla.
+    pub fn virtual_fork(&self) -> Result<Fork> {
+        self.check_storage()?;
+        let past = Arc::new(Past::default());
+        past.used.store(actors::now(), Ordering::Relaxed);
+        let mut forks = self.forks();
+        forks.sweep();
+        forks.open.push(Arc::downgrade(&past));
+        Ok(Fork {
+            instance: self.instance,
+            overlay: BatchOverlay::default(),
+            revision: self.revision,
+            net: Net::default(),
+            past,
+            scans: RefCell::default(),
         })
     }
 
-    /// Esegue subito le regole `AFTER COMMIT` accodate dal passo, e quelle
-    /// che esse accodano. Un errore si riporta senza ritentare.
-    fn simulate_jobs(&mut self, first: usize) -> Result<Vec<(String, String)>> {
-        let mut failed = Vec::new();
-        let mut at = first;
-        while at < self.staged.len() {
-            let jobs: Vec<_> = self.staged[at]
-                .edits
-                .iter()
-                .filter_map(|(slot, def)| match (slot, def) {
-                    (Slot::Job(rev, i), Some(Definition::Job(job))) => Some(((*rev, *i), job.clone())),
-                    _ => None,
-                })
-                .collect();
-            for (id, job) in jobs {
-                // I lavori figli ereditano profondità e budget da questa voce.
-                self.jobs.insert(id, job.clone());
-                let out = self.in_batch(|db| db.execute_job(Slot::Job(id.0, id.1), &job));
-                self.jobs.remove(&id);
-                match out {
-                    Ok(_) => {}
-                    Err(e) if e.phase == Phase::Storage => return Err(e),
-                    Err(e) => failed.push((job.name.clone(), e.to_string())),
-                }
-            }
-            at += 1;
+    pub fn create_fork(&self, name: &str) -> Result<()> {
+        let fork = self.virtual_fork()?;
+        let mut forks = self.forks();
+        if forks.named.contains_key(name) {
+            return Err(fail("already_exists", format!("fork `{name}` already exists")));
         }
-        Ok(failed)
+        if forks.named.len() == MAX_FORKS {
+            return Err(fail(
+                "limit_exceeded",
+                format!("at most {MAX_FORKS} forks can be open: use DROP FORK"),
+            ));
+        }
+        forks.named.insert(
+            name.to_string(),
+            Named {
+                past: Arc::clone(&fork.past),
+                fork: Arc::new(Mutex::new(fork)),
+            },
+        );
+        Ok(())
     }
+
+    pub fn drop_fork(&self, name: &str) -> Result<()> {
+        match self.forks().named.remove(name) {
+            Some(_) => Ok(()),
+            None => Err(unknown_fork(name)),
+        }
+    }
+
+    /// Il fork con questo nome, da usare fuori dal lock del database.
+    pub fn named_fork(&self, name: &str) -> Result<Arc<Mutex<Fork>>> {
+        let forks = self.forks();
+        let named = forks.named.get(name).ok_or_else(|| unknown_fork(name))?;
+        named.past.used.store(actors::now(), Ordering::Relaxed);
+        Ok(Arc::clone(&named.fork))
+    }
+
+    pub(super) fn show_forks(&self) -> Vec<Vec<(&'static str, Info)>> {
+        let mut forks = self.forks();
+        forks.sweep();
+        forks
+            .named
+            .iter()
+            .map(|(name, fork)| {
+                let objects = fork.past.objects.load(Ordering::Relaxed) as u64;
+                vec![("name", Info::Text(name.clone())), ("changed", Info::Number(objects))]
+            })
+            .collect()
+    }
+
+    fn fork_unit(&self, fork: &mut Fork, unit: &Unit<'_>) -> Result<Preview> {
+        self.check_storage()?;
+        fork.catch_up(self);
+        fork.scans.get_mut().start();
+        let view = View::new(self, &fork.overlay, fork.revision, &fork.scans);
+        let preview = match unit {
+            Unit::Action(plan, params, grants) => view.preview(plan, (*params).clone(), grants, &Edits::new())?,
+            Unit::Job(slot, job) => {
+                let body = self.job_body(job)?;
+                let done = Edits::from([(slot.clone(), None)]);
+                view.preview(&body, job.bindings.clone(), &Grants::default(), &done)?
+            }
+        };
+        fork.accept(self, &preview);
+        Ok(preview)
+    }
+}
+
+fn unknown_fork(name: &str) -> Error {
+    fail(
+        "not_found",
+        format!("fork `{name}` does not exist or was closed after 15 idle minutes"),
+    )
+}
+
+fn queued(edits: &Edits) -> VecDeque<Unit<'static>> {
+    edits
+        .iter()
+        .filter_map(|(slot, def)| match def {
+            Some(Definition::Job(job)) => Some(Unit::Job(slot.clone(), job.clone())),
+            _ => None,
+        })
+        .collect()
 }

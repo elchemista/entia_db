@@ -135,4 +135,42 @@ defmodule EntiaDB.SimulateTest do
 
     assert {:ok, 200, _} = DB.execute(db, "RETURN counter(1).n")
   end
+
+  test "a named fork lives across calls and ignores later commits", %{db: db} do
+    assert {:ok, :ok, _} = DB.execute(db, "FORK trial")
+    {:ok, _, _} = DB.execute(db, "IN FORK trial DO SET order(1).total TO 99 END")
+    {:ok, _, _} = DB.execute(db, "DELETE order(2)")
+
+    assert {:ok, %{result: [%{"total" => 99}, %{"id" => 2}], changes: [_]}, _} =
+             DB.execute(db, "IN FORK trial DO GET order SCAN END")
+
+    assert {:ok, [%{"id" => 1, "total" => 10}], _} = DB.execute(db, "GET order SCAN")
+    assert {:ok, [%{"name" => "trial", "changed" => 1}], _} = DB.execute(db, "SHOW FORKS")
+    assert {:ok, :ok, _} = DB.execute(db, "DROP FORK trial")
+
+    assert {:error, %Error{code: :not_found}} =
+             DB.execute(db, "IN FORK trial DO GET order SCAN END")
+  end
+
+  test "forks keep a consistent state while others write", %{db: db} do
+    {:ok, _, _} =
+      DB.execute(db, "ATOMIC CREATE acc(1) WITH n = 500 CREATE acc(2) WITH n = 500 END")
+
+    move = "ATOMIC DECREASE acc(1).n BY 1 INCREASE acc(2).n BY 1 END"
+
+    writers =
+      for _ <- 1..4,
+          do: Task.async(fn -> for _ <- 1..100, do: {:ok, _, _} = DB.execute(db, move) end)
+
+    for i <- 1..100 do
+      steps = String.duplicate("RETURN acc(1).n RETURN acc(2).n ", 10)
+      {:ok, sim, _} = DB.execute(db, "SIMULATE DO #{steps} END")
+      totals = sim.steps |> Enum.map(& &1.result) |> Enum.chunk_every(2)
+      assert [[a, b]] = Enum.uniq(totals)
+      assert a + b == 1000, "simulation #{i}"
+    end
+
+    Task.await_many(writers)
+    assert {:ok, 100, _} = DB.execute(db, "RETURN acc(1).n")
+  end
 end

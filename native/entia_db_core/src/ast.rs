@@ -383,6 +383,14 @@ pub struct RuleDef {
     pub body: Vec<Stmt>,
 }
 
+/// `FORK nome`, `IN FORK nome DO … END`, `DROP FORK nome`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ForkStmt {
+    Create(String),
+    Run(String, Vec<Action>),
+    Drop(String),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum EventStmt {
     Define(String, crate::db::EventFields),

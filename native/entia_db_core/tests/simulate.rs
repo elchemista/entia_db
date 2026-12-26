@@ -338,6 +338,12 @@ fn parameters_and_syntax() {
         ("SIMULATE DO DEFINE TYPE a PERSIST DURABLE END", "DB.fork"),
         ("SIMULATE DO GET item(1) END GET item(1)", "expected end of input"),
         ("VALIDATE DO GET item(1) END", "cannot be prepared"),
+        ("SIMULATE DO FORK a END", "only actions"),
+        ("IN FORK a GET item(1)", "expected `DO`"),
+        ("FORK", "fork name"),
+        ("FORK a b", "end of input"),
+        ("IN FORK nobody DO GET item(1) END", "does not exist"),
+        ("DROP FORK nobody", "does not exist"),
     ] {
         let e = db.execute_text(text, Params::new()).unwrap_err();
         assert!(e.message.contains(hint), "{text}: {e}");
@@ -368,4 +374,185 @@ fn a_simulation_respects_leases() {
         .unwrap_err();
     assert_eq!(e.code, "lease_busy");
     assert!(db.object(&id).is_some());
+}
+
+/// Un fork con nome vede sempre lo stato di quando è nato, più le proprie
+/// modifiche: gruppi a chiave, relazioni, chiavi univoche e regole comprese.
+#[test]
+fn a_named_fork_is_isolated_from_later_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = shop(&dir);
+    db.command(&Term::tuple(vec![
+        Term::atom("index"),
+        Term::str("item"),
+        Term::str("code"),
+        Term::Bool(true),
+    ]))
+    .unwrap();
+    run(
+        &mut db,
+        "ATOMIC SET item(1).code TO \"A\" SET item(2).code TO \"B\" JOIN item(1) TO group shelf(1) END",
+    );
+    run(&mut db, "FORK trial");
+    assert_eq!(
+        db.execute_text("FORK trial", Params::new()).unwrap_err().code,
+        "already_exists"
+    );
+
+    run(&mut db, "IN FORK trial DO SET item(1).stock TO 100 END");
+    // Il database vero va avanti: sposta, cancella, riusa un codice univoco.
+    for text in [
+        "SET item(1).stock TO 0",
+        "SET item(2).store TO 5",
+        "SET item(2).code TO \"C\"",
+        "CREATE item(7) WITH stock = 1, store = 1, code = \"B\"",
+        "LEAVE item(1) FROM group shelf(1)",
+        "DELETE note(1)",
+        "UPDATE desk SCAN SET busy = true",
+    ] {
+        run(&mut db, text);
+    }
+    let (steps, changes) = steps(run(
+        &mut db,
+        "IN FORK trial DO
+            GET item SCAN FIELDS stock, code
+            RETURN COUNT item IN group store(1)
+            RETURN COUNT item IN group shelf(1)
+            GET note(1)
+            RETURN COUNT desk SCAN WHERE busy
+            GET item WHERE code = \"B\" FIELDS store
+        END",
+    ));
+    let text = format!("{:?}", steps[0].result);
+    assert!(text.contains("100") && !text.contains("Int(7)"), "{text}");
+    assert_eq!(steps[1].result, Output::Value(Value::Int(2)));
+    assert_eq!(steps[2].result, Output::Value(Value::Int(1)));
+    assert!(matches!(steps[3].result, Output::Map(_)));
+    assert_eq!(steps[4].result, Output::Value(Value::Int(0)));
+    let text = format!("{:?}", steps[5].result);
+    assert!(text.contains("Int(2)") && text.contains("Int(1)"), "{text}");
+    // Solo le modifiche del fork, non quelle vere.
+    assert_eq!(changes.len(), 1);
+    // Nel fork "B" è ancora di item(2), "C" è libero.
+    let e = db
+        .execute_text("IN FORK trial DO SET item(1).code TO \"B\" END", Params::new())
+        .unwrap_err();
+    assert_eq!(e.code, "unique_conflict");
+    run(&mut db, "IN FORK trial DO SET item(1).code TO \"C\" END");
+
+    assert_eq!(value(&run(&mut db, "RETURN item(1).stock")), Value::Int(0));
+    let Output::Catalog(forks) = run(&mut db, "SHOW FORKS").output else {
+        panic!("expected a catalog")
+    };
+    assert_eq!(
+        forks[0],
+        [
+            ("name", db::Info::Text("trial".into())),
+            ("changed", db::Info::Number(1))
+        ]
+    );
+    run(&mut db, "DROP FORK trial");
+    assert_eq!(run(&mut db, "SHOW FORKS").output, Output::Catalog(vec![]));
+}
+
+/// Un passo fallito non ha effetto, quelli prima restano nel fork.
+#[test]
+fn a_fork_keeps_the_steps_before_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = shop(&dir);
+    run(&mut db, "FORK a");
+    let e = db
+        .execute_text(
+            "IN FORK a DO CREATE x(1) ATOMIC CREATE x(2) REQUIRE x(1).n = 1 END END",
+            Params::new(),
+        )
+        .unwrap_err();
+    assert!(e.message.starts_with("step 2"), "{e}");
+    let (steps, _) = steps(run(&mut db, "IN FORK a DO RETURN COUNT x SCAN END"));
+    assert_eq!(steps[0].result, Output::Value(Value::Int(1)));
+    for i in 0..31 {
+        run(&mut db, &format!("FORK f{i}"));
+    }
+    assert_eq!(
+        db.execute_text("FORK more", Params::new()).unwrap_err().code,
+        "limit_exceeded"
+    );
+}
+
+/// Una scansione lunga si interrompe, lascia passare commit che cambiano
+/// proprio ciò che sta leggendo, e dà il risultato di una copia ferma.
+#[test]
+fn a_long_scan_yields_and_stays_consistent() {
+    const ROWS: i64 = 12_000;
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = open(&dir);
+    let ops: Vec<_> = (0..ROWS)
+        .map(|i| {
+            let fields = [("a", Value::Int(i % 5)), ("b", Value::Int((i * 7919) % 10_007))];
+            db::WriteOp::Put(Identity::new("t", Key::Int(i)), fields.into_iter().collect())
+        })
+        .collect();
+    source.write(&ops).unwrap();
+    for field in ["a", "b"] {
+        source
+            .command(&Term::tuple(vec![
+                Term::atom("index"),
+                Term::str("t"),
+                Term::str(field),
+                Term::Bool(false),
+            ]))
+            .unwrap();
+    }
+    run(
+        &mut source,
+        "DEFINE RULE sum ON EVENT \"sum\" AFTER COMMIT DO UPSERT total(1) WITH n = SUM t.b SCAN WHERE a != 3 END",
+    );
+    for text in [
+        "RETURN SUM t.b SCAN WHERE a = 1 OR b > 5000",
+        "RETURN COUNT t WHERE a = 2",
+        "RETURN SUM t.b WHERE b >= 100 AND a != 4",
+        "GET t SCAN WHERE a != 0 ORDER BY b DESC LIMIT 50",
+        "GET t WHERE a = 3 ORDER BY id DESC LIMIT 2000",
+        "GET t SCAN ORDER BY id DESC LIMIT 3000 WHERE b < 9000",
+        "ATOMIC SET t(5).a TO 1 RETURN (COUNT t WHERE a = 1) * 100000 + SUM t.b SCAN WHERE a > 1 END",
+        "ATOMIC UPDATE t WHERE a = 1 SET a = 9 GET t WHERE a = 9 LIMIT 20 END",
+        "EMIT \"sum\"",
+    ] {
+        let script = format!("SIMULATE DO {text} RETURN COUNT t SCAN END");
+        let mut still = source.fork().unwrap();
+        let expected = steps(run(&mut still, &script));
+        let mut db = source.fork().unwrap();
+        let mut fork = db.virtual_fork().unwrap();
+        let mut slices = 0;
+        let script = parser::parse_simulation(&script).unwrap();
+        let out = db::run_steps(&mut fork, script, &Params::new(), &Grants::default(), &mut |work| {
+            work(&db);
+            slices += 1;
+            // Il database vero cambia, cancella e crea fra una fetta e l'altra.
+            let (i, j) = ((slices * 997) % ROWS, (slices * 4001 + 1) % ROWS);
+            for text in [
+                format!("UPSERT t({i}) WITH a = 1, b = {slices}"),
+                format!("DELETE t SCAN WHERE id = {j}"),
+                format!("CREATE t({}) WITH a = 2, b = 9999", ROWS + slices),
+            ] {
+                db.execute_text(&text, Params::new())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let Output::Steps { steps: found, changes } = out else {
+            panic!("expected steps")
+        };
+        assert!(slices > 4, "{text}: only {slices} slices");
+        for (a, b) in found.iter().zip(&expected.0) {
+            assert_eq!(a.result, b.result, "{text}");
+            assert_eq!(a.failed, b.failed, "{text}");
+        }
+        let brief = |list: &[Change]| {
+            list.iter()
+                .map(|c| (c.identity.clone(), c.after.as_ref().map(|r| r.fields.clone())))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(brief(&changes), brief(&expected.1), "{text}");
+    }
 }

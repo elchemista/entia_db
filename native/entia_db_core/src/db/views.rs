@@ -264,6 +264,17 @@ impl Views {
         }
     }
 
+    /// Chiavi univoche di un oggetto che nel frattempo il database ha
+    /// cambiato: per il fork valgono ancora.
+    pub fn keep_keys(&self, id: &Identity, row: &Record, keys: &mut super::overlay::UniqueKeys) {
+        for (fields, index) in self.indexes.get(id.ty.as_str()).into_iter().flatten() {
+            if let (true, Some(value)) = (index.unique, Self::index_key(fields, row)) {
+                keys.entry((id.ty.to_string(), fields.clone(), value))
+                    .or_insert_with(|| id.clone());
+            }
+        }
+    }
+
     pub fn check_overlay(&self, changes: &[Change], overlay: Option<&BatchOverlay>) -> Result<()> {
         if self.indexes.is_empty() {
             return Ok(());
@@ -811,7 +822,7 @@ impl Database {
                 });
             }
         }
-        next.hierarchy.propagate(self, &mut changes, rev)?;
+        next.hierarchy.propagate(&self.view(), &mut changes, rev)?;
         for change in &changes {
             let before = change.before.as_ref().unwrap();
             let after = change.after.as_ref().unwrap();

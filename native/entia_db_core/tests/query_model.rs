@@ -509,6 +509,51 @@ fn group_commit_is_serializable() {
     assert!(staged > 100, "only {staged} staged requests");
 }
 
+/// Un fork virtuale si comporta come una copia intera fatta nello stesso
+/// istante, mentre il database vero continua a cambiare.
+#[test]
+fn virtual_forks_match_full_copies() {
+    let mut rng = Rng(53);
+    for _ in 0..25 {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, indexed, mut live) = world(&mut rng, &dir);
+        let mut db = indexed.fork().unwrap();
+        for _ in 0..rng.below(4) {
+            let text = write(&mut rng, &mut live);
+            run(&mut db, &text);
+        }
+        run(&mut db, "FORK trial");
+        let mut forked = live.clone();
+        for _ in 0..12 {
+            for _ in 0..rng.below(4) {
+                let text = write(&mut rng, &mut live);
+                run(&mut db, &text);
+            }
+            let text = write(&mut rng, &mut forked);
+            let q = query(&mut rng);
+            let read = format!("GET t{}", q.clauses(true));
+            let script = format!("IN FORK trial DO {text}\n{read}\nGET t SCAN END");
+            let Output::Steps { steps, .. } = run(&mut db, &script).output else {
+                panic!("expected steps")
+            };
+            let keys = |o: &Output| match o {
+                Output::Rows(rows) => rows.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
+                other => panic!("expected rows, got {other:?}"),
+            };
+            assert_eq!(keys(&steps[1].result), q.select(&forked), "{script}");
+            let Output::Rows(rows) = &steps[2].result else {
+                panic!("expected rows")
+            };
+            let seen: Model = rows
+                .iter()
+                .map(|(k, f)| (k.clone(), f.iter().map(|(n, v)| (n.to_string(), v.clone())).collect()))
+                .collect();
+            assert_eq!(seen, forked, "{script}");
+        }
+        assert_eq!(state(&mut db), live);
+    }
+}
+
 /// Nessuna sequenza di parole manda in panico il parser, e ogni rifiuto dice
 /// dove si trova l'errore.
 #[test]

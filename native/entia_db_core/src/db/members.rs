@@ -71,7 +71,7 @@ impl<'a> Seen<'a> {
 
 impl Query {
     /// Chiave dell'indice se il record appartiene al risultato.
-    fn entry(&self, id: &Identity, row: &Record) -> Option<Vec<Scalar>> {
+    pub(crate) fn entry(&self, id: &Identity, row: &Record) -> Option<Vec<Scalar>> {
         match self {
             Query::All => Some(Vec::new()),
             Query::Ids { lower, upper, .. } => (lower.as_ref().is_none_or(|k| id.id >= *k)
@@ -94,7 +94,12 @@ type Keyed<'a> = Box<dyn Iterator<Item = (Option<&'a Vec<Scalar>>, &'a Identity)
 
 impl crate::exec::Committed<'_> {
     /// Oggetti dello stato pubblicato che la lettura trova, nel suo ordine.
-    fn published<'q>(&'q self, ty: &'q str, query: &'q Query) -> Result<Keyed<'q>> {
+    fn published<'q>(
+        &'q self,
+        ty: &'q str,
+        query: &'q Query,
+        cursor: Option<&'q crate::exec::Cursor>,
+    ) -> Result<Keyed<'q>> {
         let index = |fields: &[String]| {
             self.views
                 .index_rows(ty, fields)
@@ -108,15 +113,15 @@ impl crate::exec::Committed<'_> {
                 upper,
                 descending,
             } => {
-                use std::ops::Bound::{Included, Unbounded};
+                use std::ops::Bound::{Excluded, Included, Unbounded};
                 let bound = |key: &Option<Key>| key.clone().map(|key| Identity::new(ty, key));
                 let (lower, upper) = (bound(lower), bound(upper));
-                let ids = all.map(|ids| {
-                    ids.range(
-                        lower.as_ref().map_or(Unbounded, Included),
-                        upper.as_ref().map_or(Unbounded, Included),
-                    )
-                });
+                let mut from = lower.as_ref().map_or(Unbounded, Included);
+                let mut to = upper.as_ref().map_or(Unbounded, Included);
+                if let Some((_, id)) = cursor {
+                    *(if *descending { &mut to } else { &mut from }) = Excluded(id);
+                }
+                let ids = all.map(|ids| ids.range(from, to));
                 let ids = ids.into_iter().flatten();
                 if *descending {
                     Box::new(ids.rev().map(|id| (None, id)))
@@ -145,15 +150,31 @@ impl crate::exec::Committed<'_> {
                 if lower > upper || (lower == upper && *inclusive != (true, true)) {
                     return Ok(Box::new(std::iter::empty()));
                 }
-                let from = if inclusive.0 { Included(lower) } else { Excluded(lower) };
-                let to = if inclusive.1 { Included(upper) } else { Excluded(upper) };
+                use std::ops::Bound::Unbounded;
+                let mut from = if inclusive.0 { Included(lower) } else { Excluded(lower) };
+                let mut to = if inclusive.1 { Included(upper) } else { Excluded(upper) };
+                // Il resto degli oggetti con la chiave del cursore, poi le altre.
+                let mut same = None;
+                if let Some((key, id)) = cursor {
+                    let (start, end) = if *descending {
+                        to = Excluded(key);
+                        (Unbounded, Excluded(id))
+                    } else {
+                        from = Excluded(key);
+                        (Excluded(id), Unbounded)
+                    };
+                    same = rows.get(key).map(|ids| (key, ids.range(start, end)));
+                }
+                let same = same
+                    .into_iter()
+                    .flat_map(|(key, ids)| ids.map(move |id| (Some(key), id)));
                 let entries = rows
                     .range::<Vec<Scalar>, _>((from, to))
                     .flat_map(|(key, ids)| ids.iter().map(move |id| (Some(key), id)));
                 if *descending {
-                    Box::new(entries.rev())
+                    Box::new(same.rev().chain(entries.rev()))
                 } else {
-                    Box::new(entries)
+                    Box::new(same.chain(entries))
                 }
             }
         })
@@ -161,9 +182,14 @@ impl crate::exec::Committed<'_> {
 
     /// Come [`Self::published`], con i record. Nel group commit vede anche le
     /// revisioni precedenti del lotto.
-    pub(crate) fn matching<'q>(&'q self, ty: &'q str, query: &'q Query) -> Result<crate::exec::Entries<'q>> {
+    pub(crate) fn matching<'q>(
+        &'q self,
+        ty: &'q str,
+        query: &'q Query,
+        cursor: Option<&'q crate::exec::Cursor>,
+    ) -> Result<crate::exec::Entries<'q>> {
         let base = self
-            .published(ty, query)?
+            .published(ty, query, cursor)?
             .map(|(key, id)| (key.map_or(&[][..], Vec::as_slice), id, &self.objects[id]));
         let overlay = self.overlay.map(|o| &o.objects);
         let changed: Vec<_> = overlay.into_iter().flatten().filter(|(id, _)| id.ty == *ty).collect();
@@ -179,6 +205,16 @@ impl crate::exec::Committed<'_> {
             .filter_map(|(id, row)| {
                 let row = row.as_ref()?;
                 Some((query.entry(id, row)?, id, row))
+            })
+            .filter(|(key, id, _)| {
+                cursor.is_none_or(|(at, last)| {
+                    let order = (key, *id).cmp(&(at, last));
+                    if descending {
+                        order.is_lt()
+                    } else {
+                        order.is_gt()
+                    }
+                })
             })
             .collect();
         staged.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
@@ -210,14 +246,16 @@ impl crate::exec::Committed<'_> {
     }
 }
 
-impl Database {
+impl Database {}
+
+impl<'a> View<'a> {
     /// `revision_conflict` se la lettura darebbe oggi un altro risultato.
     pub(super) fn check_members(&self, check: &MemberCheck) -> Result<()> {
         let limit = check.prefix.as_ref().map_or(usize::MAX, |(limit, _)| *limit);
         let state = self.committed();
         let mut seen = Seen::default();
         let unchanged = state
-            .matching(&check.ty, &check.query)?
+            .matching(&check.ty, &check.query, None)?
             .take(limit)
             .all(|(id, row)| seen.accept(check, id, row));
         let same_end = match &check.prefix {

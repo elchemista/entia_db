@@ -121,7 +121,7 @@ impl Hierarchy {
     /// valori di questo commit. Un ciclo tra istanze è un errore.
     fn instance_depth(
         &self,
-        db: &Database,
+        db: &View<'_>,
         changes: &[Change],
         pending: &HashMap<Identity, usize>,
         id: &Identity,
@@ -178,7 +178,7 @@ impl Hierarchy {
     /// Prima i contenitori, poi i figli: per tipo e, nello stesso tipo, per
     /// profondità dell'istanza. Si parte dal contenuto corrente sotto il lock
     /// di commit, mai da una copia presa durante la proposta.
-    pub fn propagate(&self, db: &Database, changes: &mut Vec<Change>, revision: u64) -> Result<()> {
+    pub fn propagate(&self, db: &View<'_>, changes: &mut Vec<Change>, revision: u64) -> Result<()> {
         if self.children.is_empty() || changes.is_empty() {
             return Ok(());
         }
@@ -240,7 +240,7 @@ impl Hierarchy {
     /// per le famiglie che ancora mancano, dal contenitore dello stesso tipo.
     fn inherit(
         &self,
-        db: &Database,
+        db: &View<'_>,
         changes: &[Change],
         pending: &HashMap<Identity, usize>,
         id: &Identity,
