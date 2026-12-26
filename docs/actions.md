@@ -1,10 +1,14 @@
 # Entia Action Language
 
-**First version** · Entia Action Language (EAL) is the working name of
-EntiaDB's language. The minimal P0 contract is implemented in
-[`entia_db_core`](../native/entia_db_core/src/). The
-[P0 syntax](#p0-syntax) section describes the form accepted today. The parts
-marked P1 and P2 are still proposals.
+Entia Action Language (EAL) runs in the [Rust engine](../native/entia_db_core/src/).
+Use the [agent reference](../llms.txt) for the complete text syntax and
+the [task queue walkthrough](../README.md#queries-and-pagination) for a
+runnable Elixir session.
+
+[Offline checks](#checking-eal-offline) · [Syntax](#syntax) ·
+[Queries and pagination](#queries) · [Simulation](#try-several-steps) ·
+[Forks](#work-on-a-fork) · [Agent discovery](#describe-actors-and-follow-events) ·
+[Rules](rules.md)
 
 ## Moving a fleet with one call
 
@@ -105,29 +109,15 @@ Without `--eal`, the doctor checks [migrations](migrations.md).
 
 ## Language capabilities
 
-The seven verbs describe the engine's capabilities. Each verb groups
-concrete statements that can share the same plan.
-
-| Capability | Planned statements |
+| Capability | Statements |
 | --- | --- |
-| `EXIST` · Identity | `CREATE`, `GET`, `DELETE` |
-| `CHANGE` · State | `UPDATE`, `SET`, `INCREASE`, `DECREASE`, `REMOVE` |
-| `BELONG` · Membership | `JOIN`, `LEAVE`, `MOVE` |
-| `RELATE` · Relations | `LINK`, `UNLINK`, `GET … RELATED TO` |
-| `OBSERVE` · Observation | `WATCH` on objects, groups, and later relations, aggregates, and regions |
-| `REACT` · Reactions | `DEFINE RULE … ON … DO … END`, `ON MESSAGE`, `EMIT`. See [EAL rules](rules.md). |
-| `SEND` · Communication | `SEND` to an object or to the members of a group |
-
-## Minimal P0 contract
-
-| Operations | Semantics |
-| --- | --- |
-| `CREATE`, `GET`, `UPDATE`, `DELETE` | Identity by type and ID. `RETURN` limits the result. A read can ask for a reference to the projection. |
-| `SET`, `REMOVE`, `INCREASE`, `DECREASE` | Targeted changes. Missing numeric fields, wrong types, and overflow abort the action. |
-| `JOIN`, `LEAVE`, `MOVE` | Multiple memberships. `JOIN` and `LEAVE` are idempotent. `MOVE` checks the source. |
-| `ATOMIC`, `REQUIRE`, `EMIT`, `RETURN` | Statements see the earlier writes of the block. An error discards the whole block. The result is delivered only after success. |
-| `WATCH`, `WHERE`, `RETURN`, `ON` | Selection by identity or group, equality filter on one field, projection, and event kinds. |
-| `VALIDATE`, `SIMULATE` | Plan check and preview without commit. |
+| Identity and state | `CREATE`, `UPSERT`, `GET`, `UPDATE`, `SET`, `INCREASE`, `DECREASE`, `REMOVE`, `DELETE` |
+| Queries | `WHERE`, `IN GROUP`, `SCAN`, `ORDER BY`, `LIMIT`, `PAGE`, `AFTER`, `FIELDS`, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG` |
+| Membership and relations | `JOIN`, `LEAVE`, `MOVE`, `LINK`, `UNLINK`, `FOR EACH` |
+| Transactions | `ATOMIC`, `REQUIRE`, `RETURN`, `DEFINE ACTION`, `EXECUTE` |
+| Reactions and delivery | `WATCH`, `DEFINE EVENT`, `EMIT`, [`DEFINE RULE`](rules.md), `SEND`, `SCHEDULE ACTION`, `CANCEL SCHEDULE` |
+| Discovery | `DESCRIBE ACTOR`, `SHOW`, `TRACE` |
+| Trials | `VALIDATE`, `SIMULATE`, `SIMULATE DO`, `FORK`, `IN FORK`, `DROP FORK` |
 
 Keywords are case-insensitive. Type and field names are case-sensitive.
 Strings use double quotes and preserve spaces and punctuation. `$name`
@@ -135,19 +125,14 @@ denotes a parameter. `sector(12)` after `group` identifies the name and key
 pair. The parser must consume the whole input and reject duplicate
 arguments, unknown operators, and incomplete statements. An error identifies
 the phase, the code, and the position in the text or the path of the AST
-node. The first version uses a hand-written recursive descent parser with no
-dependencies. A comparison with `chumsky` and `winnow` on the same cases is
-still to be done.
+node.
 
-For P0, execution allows finite blocks with limits on bytes, depth,
-statements, objects touched, events, and result size. Actions may use only
-internal data. Network calls, arbitrary code, loops, recursion, and
-application callbacks are excluded from the commit.
-
-## P0 syntax
+## Syntax
 
 An action is an `ATOMIC … END` block or a single statement, which is also
-atomic. `VALIDATE` or `SIMULATE` at the start changes the mode. The `;`
+atomic. Statements see earlier writes. A failed `REQUIRE` or any other
+error rolls back the action. `VALIDATE` or `SIMULATE` at the start changes
+the mode. The `;`
 between statements is optional and `--` starts a comment.
 
 Use a separate catalog command to declare policies. Multiple declarations
@@ -288,13 +273,16 @@ again on the current state. One action visits at most 4,096 members in all.
 GET    <type> [clauses] [FIELDS <field>, …]
 UPDATE <type> [clauses] SET <field> = <expression>, …
 DELETE <type> [clauses]
-COUNT  <type> [IN group g(k)] [SCAN] WHERE …       SUM | MIN | MAX | AVG <type>.<field> …
+COUNT  <type> <scope>
+SUM | MIN | MAX | AVG <type>.<field> <scope>
+scope = [IN group g(k)] [SCAN] [WHERE <condition>]   (use at least one)
 clauses = IN group g(k) | SCAN | WHERE <condition> | ORDER BY <field> [ASC | DESC] | LIMIT <n>
           | PAGE <n> [AFTER <next>]          (GET and SHOW)
 ```
 
-Clauses can appear in any order, each at most once. `COUNT` and the other
-reductions are expressions and take only `IN`, `SCAN` and `WHERE`. A type
+List query clauses can appear in any order, each at most once. `COUNT` and the
+other reductions are expressions. Their clauses follow the order shown in
+`scope`. For example, use `RETURN COUNT task SCAN` to count all tasks. A type
 followed by `(` is still a single object: `GET fleet("F6")`.
 
 **Fields.** Inside `WHERE` and `SET` a bare name is a field of the object being
@@ -325,21 +313,21 @@ index never changes the result. A composite index leaves out objects that lack
 one of its fields. It is used only when the query constrains or sorts by all of
 them: an index on `[guild, gold]` serves `guild = 1 AND gold > 5`, not
 `guild = 1`. `OR`, `NOT`, `!=` and `= null` do not use an index. Without an index, a
-group, a condition on `id`, or a `LIMIT` in key or index order, the query fails
-with `index_required` unless it says `SCAN`.
+group, a condition on `id`, or an unfiltered `LIMIT` or `PAGE` in key or index
+order, the query fails with `index_required` unless it says `SCAN`.
 
 **Order.** The default order is by key. `ORDER BY field` returns only the
 objects that have the field, as an index does. Equal values follow the key, in
 the same direction.
 
-**Limits.** A query returns or changes at most 4,096 objects, and `IN group`
-visits at most 4,096 members. A larger result is an error, never a truncated
-list. A `LIMIT` in index order stops reading as soon as it is satisfied. Every
+**Limits.** A query returns or changes at most 4,096 objects. A larger
+result returns an error. For large groups, page in ID order. A `LIMIT` in
+index order stops reading as soon as it is satisfied. Every
 visited object counts toward the work budget below.
 
-**Pages.** `PAGE <n>` in place of `LIMIT` returns `rows` and `next`, a
-string that marks where the page ended. `AFTER` continues from there, and `next`
-is `nil` on the last page.
+**Pages.** Use `PAGE <n>` with 1 to 4,096 rows in place of `LIMIT`.
+The result contains `rows` and `next`. Pass the token in `next` to `AFTER`
+to continue. The last page has `next: nil`.
 
 ```text
 GET task WHERE state = "open" ORDER BY priority DESC PAGE 50
@@ -367,7 +355,8 @@ changes can appear twice or be missed. Page a fork when the list must stand stil
 `SHOW … PAGE n` includes the command for the next page when one exists.
 If the command exceeds the text limit, use `GET … PAGE n AFTER $next` instead.
 From Elixir use `DB.page/4` and `DB.stream/4`, or `EntiaDB.Ecto.page/5` and `EntiaDB.Ecto.stream/5`
-for structs.
+for structs. Pass the helpers a query without `LIMIT`, `PAGE` or `AFTER`.
+Stop at `next: nil` since a null cursor starts again at the first page.
 
 **Long reads.** A read that may visit many objects, such as `SCAN` or a `COUNT`
 over an index, sees the state from when it started, pauses every half
@@ -380,11 +369,8 @@ left or changed there, the action runs again on the current state. Queries
 cannot be nested. Joins and grouping belong to groups, relations and
 `DEFINE AGGREGATE`.
 
-EAL describes data and simple reactions. Behaviour, simulations and
-algorithms belong in the application (Elixir): iteration and reductions are
-for small, bounded operations.
-Integer division truncates. An ordering comparison between different types
-produces `type_error`.
+Integer division truncates. Outside a query filter, ordering incompatible
+values produces `type_error`. Integers and floats compare numerically.
 
 An action produces at most one result, with `GET` or `RETURN`. A single
 unnamed `RETURN` returns the value. Several values, or a value with `AS`,
@@ -399,12 +385,13 @@ WATCH IN group empire("A") RETURN fuel
 WATCH EVENTS "fleet_departed"
 ```
 
-`WATCH` accepts only literals. `WHERE` compares a field with a value.
-`RETURN` chooses the delivered fields, while `id` is always part of the row.
-`ON` limits the event kinds.
+Open a `WATCH` with [`DB.subscribe`](guide.md#subscriptions-and-replay).
+It accepts only literals. `WHERE` compares a field with a value.
+`RETURN` chooses fields and `ON` limits the event kinds. `WATCH EVENTS`
+takes only an optional quoted event name.
 
 In the structured AST a query is `{:query, type, clauses}`, with the clauses
-`where:`, `in:`, `order: {name, :asc | :desc}`, `limit:` and `scan: true`, and
+`where:`, `in:`, `order: {name, :asc | :desc}`, `limit:`, `page:`, `after:` and `scan: true`, and
 `{:field, name}` is a field of the examined object. For example
 `{:get, {:query, "fleet", where: {:==, {:field, "status"}, "idle"}}, fields: ["fuel"]}`,
 `{:delete, query}`, `{:count, query}` or `{:sum, query, "fuel"}`.
@@ -607,7 +594,7 @@ blocks and rule bodies and commit with the action. The registered action runs
 at the deadline with `$self` set to the object (see the README). `DEFINE SPATIAL GROUP <name> FOR <types> USING <x>,
 <y> CELL <size>` keeps objects in the group of their cell, `<name>("cx:cy")`.
 
-**P0 limits.** 64 KB of text, 256 statements, depth 32 (including nested
+**Limits.** 64 KiB of text, 256 statements, depth 32 (including nested
 `FOR EACH`), 256 nested binary operators per expression (long
 `AND` and `OR` chains are balanced and do not count), names up to
 255 bytes, strings up to 1 MB, 1,024 fields per object, 4,096 modified
@@ -622,10 +609,10 @@ objects, and 256 events per action.
 | `EXECUTE` | Re-evaluates permissions, versions, and preconditions in the real transaction. An earlier simulation does not reserve resources. |
 | Actor dictionary | The service provides, in one call, the available actions, keywords, parameters, and examples. |
 
-A concurrency test simulates a transfer of 500 resources, then spends part
-of the balance from another transaction. The actual execution must fail if
-the remaining balance is insufficient. No simulated event may reach an
-observer.
+A single simulation or `DB.explain/3` returns a `basis`. Pass it to
+[`DB.execute/4`](../README.md#simulate-and-commit) with the same action and
+arguments to reject a stale preview. A multi-step simulation has no such
+token.
 
 ## Registered actions and behavior
 
@@ -636,20 +623,18 @@ Use double quotes for names with spaces or punctuation, as in
 `DEFINE ACTION "add-item" AS RETURN $n + 1` and `EXECUTE "add-item"`.
 The same parser handles definitions, calls and offline checks.
 
-**P1 · Messages and reactions.** `DEFINE OBJECT` describes fields and
-indexes. `SEND` enqueues a message under its destination policy. A declarative `ON MESSAGE`
-handler or an OTP process holding the lease processes each message with an
-atomic update and acknowledgment. For a group, pin the recipients to a
-revision and track delivery to each one separately. An error on one fleet
-does not undo the work already committed by the others.
+Register schemas and indexes with the [Elixir API](guide.md#fields-schemas-and-indexes).
+`SEND` enqueues a message under its destination policy. Register a handler
+with [`DB.on_message`](guide.md#register-behavior). The process holding the
+lease can run it and acknowledge the message in the same commit with
+`DB.handle/1`.
 
 Synchronous rules use the transaction's budget and rollback.
 [`AFTER COMMIT` rules](rules.md#asynchronous-rules) use a durable queue
 separate from the replay history.
 
-**P2 · Time.** `AFTER`, `AT`, and `EVERY` record persistent deadlines, the
-action identity, and the version. Verify recovery after restart, deduplicate
-by occurrence, and define a policy for missed recurrences.
+Use [`SCHEDULE ACTION`](guide.md#scheduled-actions) to run a registered
+action after a delay. Use `CANCEL SCHEDULE` with its key to remove it.
 
 ## Integration with Kinetic
 

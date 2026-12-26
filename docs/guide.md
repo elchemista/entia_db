@@ -7,6 +7,8 @@ storage options. The quick start follows a vehicle between delivery hubs.
 Later sections include independent examples. Run commands from the repository root.
 
 [Quick start](#quick-start) · [Actions](#actions-and-transactions) ·
+[Agent reference](../llms.txt) · [Pagination](#query-objects-with-eal) ·
+[Simulations](#try-several-steps-in-memory) · [Forks](#try-actions-on-a-fork) ·
 [Worlds](#worlds) · [Views](#groups-relations-and-views) · [Subscriptions](#subscriptions-and-replay) · [ETS](#stream-a-view-into-ets) ·
 [Rules](#rules) · [Concurrency](#concurrency) · [Actors](#mailboxes-and-leases) · [Time](#time-dependent-fields-and-expiration) ·
 [Dictionaries](#service-dictionaries) ·
@@ -221,7 +223,10 @@ messages it queues, and how many subscriptions would be notified. Its `basis`
 runs the action later only if the state it read is still the same.
 
 ```elixir
-{:ok, plan} = DB.explain(db, "ATOMIC DECREASE ship(1).fuel BY 4 SET ship(1).sector_id TO 2 END")
+{:ok, _, _} = DB.execute(db, "DEFINE GROUP sector BY sector_id FOR ship")
+{:ok, _, _} = DB.execute(db, "CREATE ship(1) WITH fuel = 10, sector_id = 1")
+action = "ATOMIC DECREASE ship(1).fuel BY 4 SET ship(1).sector_id TO 2 END"
+{:ok, plan} = DB.explain(db, action)
 [%{action: :update, fields: %{"fuel" => {10, 6}}, entered: [{:group, "sector", 2}]}] = plan.changes
 
 case DB.execute(db, action, %{}, expect: plan.basis) do
@@ -294,7 +299,9 @@ A named fork can also be used from EAL, and saved to disk:
 object key under `"id"`. An empty result is `[]`.
 
 ```elixir
+{:ok, :ok, _} = DB.index(db, :player, :guild)
 {:ok, :ok, _} = DB.index(db, :player, [:guild, :gold])
+{:ok, nil, _} = DB.execute(db, ~s|UPSERT player(2) WITH guild = 1, gold = 300, name = "Ada"|)
 
 {:ok, [%{"id" => 2, "gold" => 300, "name" => "Ada"} | _], _} =
   DB.execute(db, """
@@ -306,7 +313,7 @@ object key under `"id"`. An empty result is `[]`.
 ```
 
 A query must be served by an index, by `IN group g(k)`, by a condition on `id`,
-or be a plain `LIMIT` in key or index order. Otherwise it fails with
+or use an unfiltered `LIMIT` or `PAGE` in key or index order. Otherwise it fails with
 `index_required`. Add `SCAN` to visit every object of the type:
 `GET player SCAN WHERE name = "Ada"`. See
 [Queries](actions.md#queries) for the rules on indexes, missing fields and limits.
@@ -322,7 +329,9 @@ start at the saved position. Extra filters can increase the work per page.
 ```elixir
 query = "GET player WHERE guild = $guild ORDER BY gold DESC"
 {:ok, %{rows: rows, next: next}} = DB.page(db, query, %{guild: 1}, size: 50)
-{:ok, %{rows: more}} = DB.page(db, query, %{guild: 1}, size: 50, after: next)
+if next != nil do
+  DB.page(db, query, %{guild: 1}, size: 50, after: next)
+end
 
 # Or let a stream follow the pages.
 db |> DB.stream(query, %{guild: 1}) |> Stream.map(& &1["name"]) |> Enum.take(200)
@@ -331,10 +340,12 @@ db |> DB.stream(query, %{guild: 1}) |> Stream.map(& &1["name"]) |> Enum.take(200
 {:ok, page} = DB.Ecto.page(db, Player, "WHERE guild = $guild ORDER BY gold DESC", %{guild: 1})
 ```
 
-See [Pages](actions.md#queries) for the index they need.
+Stop at `next: nil`. For a [two-page example](../README.md#queries-and-pagination),
+see the README. The [index rules](actions.md#queries) explain why the queries
+below use a separate index on `guild`.
 
-`UPDATE` and `DELETE` accept the same clauses. Bare names in `SET` are fields of
-the object being changed:
+Bulk `UPDATE` and `DELETE` accept `IN GROUP`, `SCAN`, `WHERE`, `ORDER BY` and
+`LIMIT`. Bare names in `SET` read fields of the object being changed.
 
 ```elixir
 {:ok, nil, _} = DB.execute(db, "UPDATE player WHERE guild = 1 SET gold = gold + 5")

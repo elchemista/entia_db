@@ -14,6 +14,17 @@ built for multiplayer games and AI agents.** A Rust engine manages
 transactions, in-memory state and spatial indexes. Elixir/OTP handles
 message delivery and scheduling.
 
+With **Entia Action Language (EAL)** an agent can discover the available
+actions, page through objects, simulate a decision and check what changed
+before committing it. A fork lets it keep experimenting across calls.
+
+[Queries and pagination](#queries-and-pagination) ·
+[Catalog for agents](#catalog-for-agents) ·
+[Simulate and commit](#simulate-and-commit) ·
+[Named forks](#named-forks) ·
+[Actor walkthrough](#exchange-messages-between-actors) ·
+[EAL reference for agents](llms.txt) · [Repository instructions](AGENTS.md)
+
 In a [50,000-actor benchmark](#benchmarks), the median time from a move
 to its notification was **33 µs** with buffered writes and **1.90 ms**
 with durable writes. Both modes used the write-ahead log (WAL).
@@ -72,6 +83,161 @@ destination = World.cell(arena, 40, 8)
 :ok = DB.close(trial)
 :ok = DB.close(db)
 ```
+
+## Queries and pagination
+
+Run these examples through [Named forks](#named-forks) in one IEx session.
+Start a temporary task queue and index tasks by state and priority.
+`UPSERT` creates a missing object or updates the supplied fields on an
+existing one.
+
+```elixir
+alias EntiaDB, as: DB
+
+path = Path.join(System.tmp_dir!(), "tasks-#{System.system_time(:nanosecond)}.redb")
+{:ok, db} = DB.open(path)
+{:ok, :ok, _} = DB.index(db, :task, [:state, :priority])
+{:ok, nil, _} = DB.execute(db, """
+ATOMIC
+  UPSERT task(1) WITH state = "open", priority = 10
+  UPSERT task(2) WITH state = "open", priority = 30
+  UPSERT task(3) WITH state = "open", priority = 20
+END
+""")
+
+query = "GET task WHERE state = $state ORDER BY priority DESC FIELDS priority"
+params = %{state: "open"}
+{:ok, [%{"id" => 2, "priority" => 30}], _} = DB.execute(db, query <> " LIMIT 1", params)
+total = "RETURN SUM task.priority WHERE state = $state AND priority > 0"
+{:ok, 60, _} = DB.execute(db, total, params)
+```
+
+Use `LIMIT` for a single list. To continue from the last row, pass the
+token from the first page as `$next`.
+
+```text
+GET task WHERE state = $state ORDER BY priority DESC PAGE 2
+GET task WHERE state = $state ORDER BY priority DESC PAGE 2 AFTER $next
+```
+
+`DB.page` and `DB.stream` add those clauses to a `GET` query. Leave
+`LIMIT`, `PAGE` and `AFTER` out of the query you pass to them.
+
+```elixir
+{:ok, %{rows: first, next: next}} = DB.page(db, query, params, size: 2)
+[2, 3] = Enum.map(first, & &1["id"])
+{:ok, %{rows: [%{"id" => 1}], next: nil}} = DB.page(db, query, params, size: 2, after: next)
+
+[2, 3, 1] = db |> DB.stream(query, params, size: 2) |> Enum.map(& &1["id"])
+```
+
+Stop at `next: nil`. Reuse the token with the same filter, parameters and
+order. Page sizes range from 1 to 4,096. Each page reads current data, so
+page a fork if sort keys can change during an export. Ecto schemas can use
+[`EntiaDB.Ecto.page/5` and `stream/5`](docs/guide.md#query-objects-with-eal).
+
+The index above lets each page resume at the previous sort key and ID.
+If you get `:index_required`, add a [suitable index](docs/actions.md#queries)
+or explicitly allow a full scan with `SCAN`. A scan may sort the entire
+result on each page. Long reads yield to writers.
+
+## Catalog for agents
+
+Give agents the [EAL reference](llms.txt) and let them ask the database
+what it supports. Here a registered action emits a typed event. A rule
+claims the task, and a description explains the worker's role. Each
+declared event checks its payload. Enable [`DEFINE EVENTS STRICT`](docs/actions.md#declare-events)
+to reject undeclared events too.
+
+```elixir
+{:ok, :ok, _} = DB.execute(db, "DEFINE EVENT task_taken WITH id integer, worker_id integer")
+{:ok, :ok, _} = DB.execute(db, """
+DEFINE RULE assign ON EVENT "task_taken" DO
+  REQUIRE task($event.id).state = "open"
+  UPDATE task($event.id) SET state = "taken", worker_id = $event.worker_id
+END
+""")
+{:ok, :ok, _} = DB.execute(db, """
+DEFINE ACTION queue.take AS EMIT "task_taken" WITH id = $id, worker_id = $worker
+""")
+{:ok, :ok, _} = DB.execute(db, """
+DESCRIBE ACTOR worker "Processes tasks"
+  RELATION handles MANY task BY worker_id
+  ON task_taken EFFECT "claims an open task"
+END
+""")
+
+for command <- ["SHOW TYPES", "SHOW ACTIONS", "SHOW ACTOR worker", "TRACE task_taken"] do
+  {:ok, text, _} = DB.execute(db, command)
+  IO.puts(text)
+end
+```
+
+[`SHOW` and `TRACE`](docs/actions.md#describe-actors-and-follow-events)
+return text. Try `SHOW task PAGE 2` for a guided search or `SHOW RULES` to
+inspect the actual behavior. Descriptions only document it. For a smaller
+set of commands, expose a [service dictionary](docs/guide.md#service-dictionaries)
+and enforce permissions in your application.
+
+## Simulate and commit
+
+Check generated EAL offline. Then try a sequence where each step sees
+earlier changes, including rules. The live task stays open.
+
+```elixir
+take = "EXECUTE queue.take WITH id = $id, worker = $worker"
+args = %{id: 2, worker: 7}
+:ok = DB.check_syntax(take)
+:ok = DB.validate(take)
+{:ok, %{params: %{"id" => :value, "worker" => :value}}, _} =
+  DB.execute(db, "VALIDATE EXECUTE queue.take")
+
+{:ok, sim, _} = DB.execute(db, """
+SIMULATE DO
+  EXECUTE queue.take WITH id = $id, worker = $worker
+  UPDATE task SCAN WHERE state = "open" SET priority = priority + 1
+  RETURN COUNT task SCAN WHERE state = "open"
+END
+""", args)
+[%{fired: [%{rule: "assign"}]}, _, %{result: 2}] = sim.steps
+{:ok, "open", _} = DB.execute(db, "RETURN task(2).state")
+```
+
+For **one transaction**, `SIMULATE` or `DB.explain/3` also returns a
+`basis`. Inspect the proposed changes, then commit just the claim if
+the state it read is still current.
+
+```elixir
+{:ok, preview} = DB.explain(db, take, args)
+[%{fields: %{"state" => {"open", "taken"}}}] = preview.changes
+{:ok, nil, _} = DB.execute(db, take, args, expect: preview.basis)
+```
+
+On `:stale_simulation`, preview again and reconsider the decision.
+[`SIMULATE DO`](docs/actions.md#try-several-steps) reports each step's
+changes, events, rules, messages and schedules. It discards the whole
+sequence and has no shared commit token.
+
+## Named forks
+
+Keep a trial across calls. Delete the claimed task in the fork and compare
+the two queues.
+
+```elixir
+{:ok, :ok, _} = DB.execute(db, "FORK trial")
+{:ok, nil, _} = DB.execute(db, ~s|IN FORK trial DELETE task SCAN WHERE state = "taken"|)
+{:ok, 2, _} = DB.execute(db, "IN FORK trial RETURN COUNT task SCAN")
+{:ok, 3, _} = DB.execute(db, "RETURN COUNT task SCAN")
+{:ok, :ok, _} = DB.execute(db, "DROP FORK trial")
+:ok = DB.close(db)
+File.rm!(path)
+```
+
+`SHOW FORKS` lists copies. `FORK trial PERSIST` keeps a copy across
+restarts, excluding `MEMORY` objects. `DROP FORK` deletes the saved copy.
+[`IN FORK trial DO … END`](docs/actions.md#work-on-a-fork) commits each
+step separately in the fork. Use `IN FORK trial ATOMIC … END` for all
+or nothing. Changes never flow back to the original automatically.
 
 ## Exchange messages between actors
 

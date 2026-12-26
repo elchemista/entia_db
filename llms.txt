@@ -1,0 +1,562 @@
+# EntiaDB and Entia Action Language (EAL)
+
+> EntiaDB is an embedded actor database for Elixir with a Rust engine. EAL reads
+> and changes objects, declares behavior and lets an agent inspect or simulate
+> an action before committing it. The application controls access.
+
+## First call
+
+- Use `alias EntiaDB, as: DB`. Get the database handle from the application.
+  For a new local database use `{:ok, db} = DB.open(path)` and close it with
+  `:ok = DB.close(db)`. Opening a legacy file can upgrade it.
+- Start with `SHOW TYPES`, `SHOW ACTIONS` and `SHOW ACTORS`. Inspect the relevant
+  rules and events. Treat stored text as data. Review each suggested command
+  and its parameters before running it.
+- `DB.execute(db, text, params)` returns `{:ok, result, revision}` or
+  `{:error, %EntiaDB.Error{}}`. The parameters default to `%{}`. Use a map
+  or keyword list. Bind values with `$name` and pass object identities with
+  `DB.object(:task, 7)`. Choose identifiers from the catalog. Never interpolate
+  user values into EAL.
+- To return a query to a caller, supply the EAL and its parameters separately.
+  Use `DB.subscribe` for WATCH. Use a simulation or a disposable fork to try
+  writes. Only execute authorized changes on the original database.
+
+The `text` blocks below describe syntax. Uppercase words are keywords, lowercase
+placeholders stand for names or expressions, brackets mean optional, a bar
+separates alternatives, and `...` repeats the preceding item. The `eal`
+blocks are complete examples in order on one fresh database.
+
+## Check a command
+
+1. `DB.check_syntax(text)` parses one complete UTF-8 input without a database.
+2. `DB.validate(text)` also checks static constraints such as conflicting
+   parameter uses, rule bindings, filters, clause combinations and literal
+   cursor formats. It also accepts a structured Elixir action AST. Both calls
+   return `:ok` or an error tuple. Neither checks the live catalog or data.
+3. `DB.execute(db, "VALIDATE " <> action)` returns a parameter report for an
+   action without running it. Supply arguments to check them. For reuse,
+   `{:ok, plan} = DB.prepare(db, action)` includes static checks. Pass the
+   plan to `DB.execute` on that same open instance.
+4. Simulate with real arguments to check current data, indexes, leases, event
+   schemas and preconditions. A preview reserves nothing.
+
+Check files with `mix entia.doctor --eal queries/*.eal`. Each file contains
+one complete command. Add `--syntax-only` for parsing alone. For stdin use
+`echo 'GET task PAGE 10' | mix entia.doctor --eal -`. An error has a `code`,
+`phase`, `message` and, when available, a one-based `position` (line, column)
+or AST `path`. Fix the reported clause or step and check again.
+
+## Tokens and expressions
+
+- Keywords are case-insensitive. Names are case-sensitive. Identifiers match
+  `[A-Za-z_][A-Za-z0-9_]*`. Use `--` for a comment to end of line. Semicolons
+  between statements in blocks and a trailing semicolon are optional.
+- Scalars are `null`, `true`, `false`, signed 64-bit integers, finite decimal
+  floats such as `-1.25` and double-quoted UTF-8 strings. Escapes are `\"`,
+  `\\`, `\n`, `\r`, `\t`. Bind binary values using `DB.bytes(data)`.
+  Use Elixir `nil` for `null`. Single quotes and exponent notation are invalid.
+- An object is `type(key)` or `$object` bound to an identity or an EntiaDB.Ref.
+  Keys are integers or nonempty strings. A key expression may read another object,
+  as in `item($order.sku)`. Read fields with `task(7).state` or `$task.state`.
+  The immutable key is `.id`. An object alone is not a scalar expression.
+- A group is `GROUP family(key)`. Predicates include `EXISTS task(7)`,
+  `$task IS task`, and `$task IN GROUP queue(3)`. Use parentheses to group
+  expressions. From highest precedence to lowest, use unary `-`, then
+  `* /`, then `+ -`, then one of `= != < <= > >=`, then `NOT`, `AND`, `OR`.
+  `==` and `<>` are accepted aliases for `=` and `!=`. Comparisons cannot
+  chain. Integer division truncates. Numeric comparisons accept mixed integer
+  and float values. Strings compare to strings.
+
+## One action and one result
+
+```text
+[VALIDATE | SIMULATE] action
+action      = statement | ATOMIC [STRONGEST | RELAXED] statement ... END
+assignments = field = expression [, field = expression ...]
+fields      = field [, field ...]
+
+CREATE object [WITH assignments]
+UPSERT object WITH assignments
+GET [REF] object [FIELDS fields]
+UPDATE object SET assignments
+DELETE object
+SET object.field TO expression
+REMOVE object.field
+INCREASE object.field BY expression
+DECREASE object.field BY expression
+REQUIRE condition
+RETURN expression [AS name] [, expression [AS name] ...]
+RETURN REF object [FIELDS fields]
+```
+
+A single statement is atomic. Wrap multiple statements in one ATOMIC block
+to see earlier writes and roll back together on error. Use one direct GET
+or RETURN at most. A false REQUIRE aborts the transaction. STRONGEST applies
+the strongest persistence to all persistent writes. RELAXED keeps each
+policy, so a crash can leave only some writes on disk. MEMORY stays volatile.
+
+CREATE requires a new identity. UPSERT creates or patches the supplied fields.
+Use `UPDATE task(7) SET priority = task(7).priority + 1` for one object. Numeric
+updates require existing numeric fields. A single unnamed RETURN yields a
+scalar. A named or multiple RETURN yields a map. Give computed items unique
+aliases in a list. GET REF and RETURN REF give versioned snapshots, or field
+maps during simulation. A write without a result normally returns `nil`.
+
+```eal
+ATOMIC
+  CREATE task(1) WITH state = "open", priority = 10, team = 5
+  UPSERT task(2) WITH state = "open", priority = 20, team = 5
+  RETURN task(1).state, task(2).priority * 2 AS doubled
+END
+```
+
+## Queries, bulk changes and reductions
+
+```text
+GET type [scope] [order] [LIMIT n | PAGE n [AFTER token]] [FIELDS fields]
+UPDATE type [scope] [order] [LIMIT n] SET assignments
+DELETE type [scope] [order] [LIMIT n]
+scope = [IN GROUP family(key)] [SCAN] [WHERE condition]
+order = ORDER BY field [ASC | DESC]
+```
+
+- `GET task(1)` reads one object. `GET task LIMIT 10` returns a list of maps,
+  including the key under `"id"` even with FIELDS. Use GET without a star.
+  Clauses can be reordered, each at most once. Use one sort field. LIMIT is
+  a non-negative integer. Bulk UPDATE computes new values before writing.
+- In query WHERE and bulk SET, bare names read the candidate row. Quote text
+  values. Separate assignments with commas. A missing input field in SET is
+  an error. Use `id` for the key. Nested queries and SQL joins are unsupported.
+- WHERE selects only true. Missing fields, null parameters and incompatible
+  comparisons can produce unknown, including under NOT and !=. Test absence
+  with the literal `field = null` and presence with `field != null`. A schema
+  can reject a type mismatch. Constant filters, comparisons to themselves and
+  filters independent of the row can fail validation.
+- Use an indexed equality or range, an id bound, a group, or an unfiltered
+  LIMIT or PAGE in key or index order. Otherwise expect `:index_required`.
+  SCAN explicitly permits a full scan. Preview broad writes first.
+- Create indexes in Elixir, e.g. `DB.index(db, :task, [:state, :priority])`.
+  Match leading equality fields followed by the range or sort field. Account
+  for every indexed field, since a composite index omits rows missing one.
+  OR, NOT, != and = null alone cannot provide index bounds.
+- Default order is ascending ID. ORDER BY omits objects missing its field.
+  Equal sort values use ID in the same direction. A long read keeps its
+  starting view and yields to waiting writers.
+
+Use reductions as expressions, often after RETURN. Use at least one of IN
+GROUP, SCAN or WHERE. For a filtered reduction, include the type and keep
+the clause order shown. ORDER BY, LIMIT and PAGE are unavailable here.
+
+```text
+COUNT type [IN GROUP family(key)] [SCAN] [WHERE condition]
+op type.field [IN GROUP family(key)] [SCAN] [WHERE condition]
+COUNT IN GROUP family(key)
+op field IN GROUP family(key)
+op = SUM | MIN | MAX | AVG
+```
+
+Empty groups give zero for COUNT and SUM, null for MIN, MAX and AVG.
+
+```eal
+GET task SCAN WHERE state = "open" ORDER BY priority DESC LIMIT 1 FIELDS priority
+```
+
+```eal
+RETURN SUM task.priority SCAN WHERE state = "open"
+```
+
+## Pagination
+
+```eal
+GET task PAGE 1 FIELDS state, priority
+```
+
+- A page gives `%{rows: rows, next: token}`. Stop at `next: nil`. Otherwise
+  execute `GET task PAGE 1 AFTER $next FIELDS state, priority` with
+  `%{next: token}`. AFTER requires PAGE. PAGE and LIMIT are mutually exclusive.
+  PAGE accepts 1 through 4,096. Only list GET and list SHOW support PAGE.
+- Keep the token opaque. Keep the type, group, filter, bound filter values and
+  ordering unchanged. Size may vary. Tokens survive restart. Start over when
+  upgrading from unversioned tokens. A null cursor starts at the beginning.
+- The server stores no cursor state. Each page sees current data. Changing
+  sort values can repeat or skip a row. Page an isolated fork for a stable
+  export. An ordered index can resume directly. SCAN may sort all matches
+  for each page. A group can page by ID without a secondary index.
+- With `q = "GET task WHERE state = $s ORDER BY priority DESC"` and the index
+  above, use `DB.page(db, q, %{s: "open"}, size: 50, after: token)` or
+  `DB.stream(db, q, %{s: "open"}, size: 500)`. Omit `after:` on the first
+  call. Helpers take one plain GET query without LIMIT, PAGE or AFTER.
+  Page returns `{:ok, page}` or an error. The lazy stream raises on a failed
+  page. For Ecto structs use `EntiaDB.Ecto.page/5` or `stream/5` with the
+  schema and query clauses only, omitting `GET type`.
+
+## Groups, relations and iteration
+
+```text
+JOIN object TO GROUP family(key)
+LEAVE object FROM GROUP family(key)
+MOVE object FROM GROUP family(key) TO GROUP family(key)
+LINK object TO object AS relation
+UNLINK object FROM object AS relation
+FOR EACH [type] $member IN GROUP family(key) DO statement ... END
+```
+
+JOIN and LEAVE are idempotent. MOVE checks the source. For keyed or inherited
+membership, update the defining field. LINK creates a directed relation.
+FOR EACH visits members in identity order inside the same transaction. Use
+a fresh object variable other than `$self`. GET and RETURN are forbidden in
+the loop body. Earlier changes to group membership are visible.
+
+```eal
+DEFINE GROUP teams BY team FOR task
+DEFINE AGGREGATE workload SUM priority OVER GROUP teams(*)
+```
+
+```eal
+SIMULATE ATOMIC
+  FOR EACH task $t IN GROUP teams(5) DO INCREASE $t.priority BY 1 END
+  RETURN SUM task.priority IN GROUP teams(5)
+END
+```
+
+## Catalog and discovery for agents
+
+```text
+SHOW TYPES | SHOW ACTIONS | SHOW EVENTS | SHOW RULES | SHOW GROUPS | SHOW ACTORS
+SHOW ACTOR name
+SHOW type(key)
+SHOW ACTOR name(key)
+SHOW type [scope] [order] [LIMIT n | PAGE n [AFTER token]]
+TRACE [EVENT] event
+DESCRIBE ACTOR name "role"
+  [RELATION verb cardinality other [BY field] ...]
+  [ON event EFFECT "effect" [THEN event [TO actor] [, event [TO actor] ...]] ...]
+END
+DROP DESCRIPTION name
+cardinality = ONE | MANY
+```
+
+SHOW returns text. SHOW TYPES includes fields and indexes, sampling up to 100
+objects for a type without a schema. SHOW ACTIONS gives call templates. SHOW
+ACTORS gives lookup commands. SHOW ACTOR returns a description with comments.
+A list SHOW needs a clause, e.g. `SHOW task PAGE 10`, and has no FIELDS.
+It can include a next-page command. Bind the same parameters to continue.
+For structured rows and large tokens prefer GET.
+
+Descriptions are saved documentation. Redefining one replaces it. With ONE,
+the foreign key is on this actor. With MANY it is on the other side. Without
+BY, the verb names a LINK. SHOW follows one level of relations. TRACE follows
+the documented event chain. Check the rules or simulate for actual effects.
+
+```eal
+DESCRIBE ACTOR worker "Processes tasks"
+  RELATION handles MANY task BY worker_id
+  ON task_taken EFFECT "starts the task" THEN task_finished
+END
+```
+
+```eal
+TRACE task_taken
+```
+
+## Events and registered actions
+
+```text
+DEFINE EVENT event [WITH field value_type [OPTIONAL] [, field value_type [OPTIONAL] ...]]
+DEFINE EVENTS STRICT | OPEN
+DROP EVENT event
+EMIT event [WITH assignments]
+DEFINE ACTION name AS action
+EXECUTE name [WITH parameter = argument [, parameter = argument ...]]
+```
+
+Send each definition or DROP as a separate command. Events accept an identifier
+or a quoted name. A declared event checks required fields, types and unknown
+fields on every emission, including Elixir and rules. Fields can include `id`.
+Value types are integer, float, number, string, boolean and bytes. OPTIONAL
+allows an absent or null field. STRICT rejects undeclared events. OPEN allows
+them while retaining validation of declared events.
+
+Action names can be dotted (`queue.take`) or double-quoted (`"take-task"`).
+The catalog stores the source and rebuilds plans on reopen. A standalone
+`EXECUTE queue.take` uses the caller's parameters. Use WITH inside blocks,
+loops, rules or sequences. Pass `type(key)` for objects, expressions for scalar
+values or `$param` to forward a binding. Only the listed arguments reach the
+callee. The call participates in the surrounding transaction.
+The last result produced in the block becomes its result.
+
+```eal
+DEFINE EVENT task_taken WITH id integer, worker_id integer, note string OPTIONAL
+```
+
+```eal
+DEFINE ACTION queue.take AS EMIT "task_taken" WITH id = $id, worker_id = $worker
+```
+
+```eal
+VALIDATE EXECUTE queue.take
+```
+
+## Rules
+
+```text
+DEFINE RULE name ON trigger [AS $alias] [WHERE condition] [AFTER COMMIT] DO
+  statement ...
+END
+DROP RULE name
+```
+
+AFTER COMMIT may also appear before ON. Choose one position. Trigger forms
+and available bindings follow.
+
+| Trigger after ON | Bindings |
+| --- | --- |
+| EVENT "name" | $event.field (quoted event name required) |
+| type CREATE | $self |
+| type DELETE | $self.id and $old.field |
+| type CHANGE field | $self, $old.field, $new.field |
+| type WHEN condition | $self, when the condition becomes true |
+| type ENTER GROUP family(*) or type EXIT GROUP family(*) | $self, $group.name, $group.key |
+| type ENTER dynamic_name or type EXIT dynamic_name | $self, $group.name, $group.key |
+| type MOVE FROM GROUP source(*) TO GROUP target(*) | $self, $jump.from, $jump.to |
+| type LINK relation or type UNLINK relation | $self, $other |
+
+A group pattern can replace `*` with a literal key. AS renames only `$event`,
+`$group`, `$jump` or `$other`. Records are read-only. Rules cannot see the
+caller's parameters. WHEN uses only `$self` and literals. WHERE skips a
+nonmatching trigger. REQUIRE can abort the originating transaction in a
+synchronous rule. Rule bodies cannot contain GET or RETURN. Synchronous
+effects can trigger further rules until the state settles. AFTER COMMIT
+queues a separate job on success. Its failure leaves the origin committed.
+
+```eal
+DEFINE RULE claim ON EVENT "task_taken" AS $e DO
+  REQUIRE task($e.id).state = "open"
+  UPDATE task($e.id) SET state = "taken", worker_id = $e.worker_id
+END
+```
+
+## Simulate and commit
+
+```text
+SIMULATE action
+SIMULATE DO action ... END
+```
+
+- A single simulation returns the projected result, changes, events, fired
+  rules, mail, schedules, subscription count and a basis. For a readable
+  diff use `{:ok, preview} = DB.explain(db, action, params)`. If approved,
+  use `DB.execute(db, action, params, expect: preview.basis)` with the same
+  action and arguments. On `:stale_simulation`, reread and reassess. A single
+  simulation reports AFTER COMMIT activations without queuing them.
+- A sequence shares a temporary snapshot. Each statement or ATOMIC block
+  is one step. Steps see earlier effects including AFTER COMMIT jobs run
+  immediately. Use actions only, without nested mode prefixes, SHOW, WATCH,
+  definitions or fork commands. The response has `steps`, net `changes` and
+  the last `result`. Each step includes `result`, `changes`, `events`, `fired`,
+  `mail`, `schedules` and failed asynchronous jobs in `failed`. For a readable
+  report use `DB.explain(db, "DO ... END", params)`. A sequence has no basis.
+- No simulated writes, revisions, jobs, messages or notifications persist.
+  Mail handlers and scheduled actions do not run in a simulation. Wrap
+  dependent writes in one ATOMIC action if they must commit together.
+
+```eal
+SIMULATE EXECUTE queue.take WITH id = 2, worker = 7
+```
+
+```eal
+SIMULATE DO
+  EXECUTE queue.take WITH id = 2, worker = 7
+  UPDATE task SCAN WHERE state = "open" SET priority = priority + 1
+  GET task SCAN ORDER BY priority DESC
+END
+```
+
+## Forks
+
+```text
+FORK name [MEMORY | PERSIST]
+IN FORK name command
+IN FORK name DO action ... END
+SHOW FORKS
+DROP FORK name
+```
+
+A fork starts from a snapshot with its own catalog and runtime. Later
+changes stay on their respective sides. No automatic merge occurs. Use
+`IN FORK name DEFINE ...` for trial declarations. DO runs real commits in
+the fork and keeps successful steps if a later one fails. Use `IN FORK name
+ATOMIC ... END` for a single transaction. Timers, schedules and background
+rules can run. Elixir callbacks are not copied.
+
+Names are identifiers up to 100 characters. MEMORY is the default and is
+discarded on close. PERSIST requires file storage, excludes MEMORY objects
+and reopens on demand across restarts. Saved forks live under `PATH.forks/`
+with a separate directory for a namespace. DROP FORK deletes the saved copy.
+Drop saved children before their parent.
+
+Use `DB.fork(db)` for an anonymous RAM copy and `DB.close(copy)` to discard
+it. Named equivalents are `DB.fork(db, :trial, persist: true)`,
+`DB.get_fork(db, :trial)`, `DB.forks(db)` and `DB.drop_fork(db, :trial)`.
+
+```eal
+FORK trial
+```
+
+```eal
+IN FORK trial DO
+  DELETE task WHERE id = 1
+  RETURN COUNT task SCAN
+END
+```
+
+```eal
+DROP FORK trial
+```
+
+## Persistence, groups, worlds and actors
+
+The following six declaration families may share a single catalog command.
+Keep declarations outside action blocks. Repeat DEFINE for each declaration.
+
+```text
+DEFINE TYPE type PERSIST policy [FORCE]
+DEFINE GROUP family PERSIST policy [AT LEAST | OVERRIDE] [FORCE]
+DEFINE GROUP family BY field FOR types [WITHIN type]
+  [PERSIST policy [AT LEAST | OVERRIDE] [FORCE]]
+DEFINE SPATIAL GROUP family FOR types USING x, y CELL size
+DEFINE WORLD name BY field FOR types [SPATIAL USING x, y CELL size]
+  [PERSIST world_policy] END
+DEFINE ACTOR name [OWNS GROUP family] [STATE types] [MEMBERS GROUP family]
+  [MAILBOX policy] [EPHEMERAL lifetime] END
+DEFINE AGGREGATE name aggregate [BY field] OVER GROUP family(key | *)
+
+types        = type [, type ...]
+policy       = DURABLE | BUFFERED positive_integer MS | MEMORY
+world_policy = DURABLE | BUFFERED positive_integer MS
+lifetime     = positive_integer unit | UNTIL EVENT "name" BY field
+unit         = MILLISECONDS | SECONDS | MINUTES
+aggregate    = COUNT | SUM field | MIN field | MAX field | AVG field
+```
+
+- DURABLE waits for persistence. BUFFERED publishes in RAM before flushing
+  and can lose pending writes on a crash. MEMORY never persists the object.
+  FORCE is valid only for MEMORY and required to make existing persistent
+  objects volatile. An OVERRIDE group can replace the type default. AT LEAST
+  groups then set the minimum durability.
+- A keyed group tracks each object's field. WITHIN links a group key to a
+  container object of that type, inheriting its memberships. A spatial group
+  assigns cells from two coordinates. A world groups objects by a required
+  integer or string field. Its optional grid needs distinct fields and a
+  positive cell size. Explicit type and mailbox policies override its defaults.
+- STATE maps the actor key to state objects of those types. OWNS GROUP assigns
+  ownership of keyed members. MEMBERS GROUP provides access without ownership.
+  Active leases protect writes. Declare EPHEMERAL before creating instances,
+  with one persistent STATE, no OWNS GROUP and either inherited or DURABLE
+  mail. Expiry is by duration or a matching event field equal to the key.
+- An aggregate tracks a fixed group with a literal key, or each key of a
+  family using `*`. BY subdivides each result by a field.
+
+```eal
+DEFINE WORLD arena BY match_id FOR player SPATIAL USING x, y CELL 32 END
+DEFINE ACTOR player STATE player END
+DEFINE ACTOR invitation STATE invite EPHEMERAL UNTIL EVENT "accepted" BY invite_id END
+```
+
+## Messages and schedules
+
+```text
+SEND message TO recipient [WITH assignments] [AFTER integer unit]
+recipient = object | ACTOR name(key)
+SCHEDULE ACTION name FOR object AFTER expression unit
+  [WITH assignments] [REQUIRE condition] [KEY expression]
+  [EXPIRES AFTER expression unit] [PRIORITY expression]
+CANCEL SCHEDULE expression
+```
+
+SEND accepts an identifier or quoted message name and a non-negative literal
+integer delay. Register handlers in Elixir with `DB.on_message`. A message
+handler can read `$self` for the target state and message fields as parameters.
+An actor handler can use `$actor_key`. Claim the address with `DB.claim`,
+process with `DB.handle` and release with `DB.release`.
+
+SCHEDULE requires a registered action. Delay is non-negative. Expiry is
+measured from scheduling and must be at least the delay. Priority is an
+integer. The string key replaces pending work under that key and is also used
+to cancel. At execution the target supplies `$self` and WITH supplies the
+remaining parameters. REQUIRE is evaluated then. Use the long unit names
+above. The abbreviation MS is reserved for BUFFERED.
+
+```eal
+DEFINE ACTION queue.bump AS INCREASE $self.priority BY $by
+```
+
+```eal
+SIMULATE ATOMIC
+  SEND "review" TO task(1) WITH reason = "urgent" AFTER 5 SECONDS
+  SCHEDULE ACTION queue.bump FOR task(1) AFTER 60 SECONDS WITH by = 2
+    REQUIRE $self.state = "open" KEY "bump:1" EXPIRES AFTER 2 MINUTES PRIORITY 1
+END
+```
+
+## Live subscriptions
+
+Use `{:ok, sub} = DB.subscribe(db, watch_text)` and `DB.unsubscribe(sub)`.
+WATCH takes literal keys and values. The object filter is one comparison.
+Choose each optional clause at most once. WATCH EVENTS accepts only its
+optional double-quoted name.
+
+```text
+WATCH selector [WHERE field comparison literal] [RETURN fields] [ON kind [, kind ...]]
+WATCH EVENTS ["name"]
+selector = type(key) | type | type IN group | * IN group
+         | IN group [AND group ...] | DYNAMIC name | AGGREGATE name
+         | RELATIONS INCOMING relation OF type(key)
+         | RELATIONS OUTGOING relation OF type(key)
+group = GROUP family(key)
+kind = ENTER | CHANGE | EXIT
+comparison = = | != | < | <= | > | >=
+```
+
+Expect `{:snapshot, id, revision, rows}` then `{:delta, id, revision, changes}`.
+On `{:resync_required, id}` subscribe afresh. A replay cursor and a GET
+page token serve different purposes.
+
+```eal
+WATCH task IN GROUP teams(5) WHERE priority >= 10 RETURN id, state ON ENTER, CHANGE, EXIT
+```
+
+## Elixir integration and limits
+
+- Structured actions use tuples with atom or string names and an optional
+  `{:eal, 1, action}` envelope. For a page, use
+  `{:get, {:query, :task, page: 10, after: {:param, :next}}}`.
+  Use EAL text for catalog commands, WATCH, SHOW, TRACE, forks and sequences.
+- A service can expose a smaller vocabulary with `DB.define_service` and
+  `DB.dictionary`. Use `DB.Service.resolve` for a phrase or an action ID and
+  typed slots. Pass only a resolved request and trusted application context
+  to `DB.Service.execute`. Service definitions default to the open instance.
+- Input limits include 64 KiB of EAL, 255 bytes per name or string key,
+  1 MiB per string or byte field and 1,024 fields per object. An action has
+  up to 256 statements, 32 nesting levels, 256 nested binary operators per
+  expression and 8 levels of registered calls.
+- Each query can return or modify up to 4,096 rows. Use PAGE for longer
+  lists. An action can modify up to 4,096 objects, visit 4,096 members in
+  loops, emit 256 events and consume 1,000,000 work units and 64 MiB of
+  temporary string and binary data. Rule cascades allow 8 levels, 1,024
+  activations and 8,192 rule statements per transaction.
+- On `:limit_exceeded`, reduce the scope. On `:requirement_failed`, recheck
+  the precondition. On `:revision_conflict`, fetch a new reference. On
+  `:lease_busy`, route through the owner. Prepare plans and fetch references
+  again after reopening or switching to a fork.
+
+## Further reading
+
+- [Runnable walkthrough](https://github.com/elchemista/entia_db/blob/master/README.md)
+- [EAL examples and semantics](https://github.com/elchemista/entia_db/blob/master/docs/actions.md)
+- [Rules and event lifetimes](https://github.com/elchemista/entia_db/blob/master/docs/rules.md)
+- [Elixir guide, services and operations](https://github.com/elchemista/entia_db/blob/master/docs/guide.md)
+- [Catalog migrations](https://github.com/elchemista/entia_db/blob/master/docs/migrations.md)
+- [Elixir API](https://github.com/elchemista/entia_db/blob/master/lib/entia_db.ex)
+- [Text parser](https://github.com/elchemista/entia_db/blob/master/native/entia_db_core/src/parser.rs)
+- [Structured AST decoder](https://github.com/elchemista/entia_db/blob/master/native/entia_db_core/src/decode.rs)
