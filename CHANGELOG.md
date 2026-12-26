@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **[Simulated sequences](docs/actions.md#try-several-steps).** `SIMULATE DO … END`
+  runs several steps in memory, with rules and events, returns the result and
+  changes of each, and undoes everything. Only touched objects take memory.
+  `SIMULATE` and `DB.explain/3` also list `schedules`.
+- **Catalog for agents.** `DEFINE EVENT` declares and checks event fields, and
+  `DEFINE EVENTS STRICT` rejects unknown names. `SHOW` lists types, events,
+  actions, rules, actors and groups. `EXECUTE name WITH …` calls a registered
+  action inside a block, a loop or a rule. A database that uses `DEFINE EVENT`
+  cannot be opened by earlier versions.
 - **[Queries in EAL](docs/actions.md#queries).** `GET player WHERE guild = 1 AND
   gold >= 100 ORDER BY gold DESC LIMIT 10` returns a list. `COUNT`, `SUM`, `MIN`,
   `MAX` and `AVG` accept `WHERE`. `UPSERT`, `UPDATE … WHERE … SET` and

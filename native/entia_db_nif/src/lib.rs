@@ -41,6 +41,7 @@ mod atoms {
         get, fetch, fields, info, read, id, identity, revision, version, projection, instance, db_id,
         log_start, history_capacity, history_count, objects, subscriptions, closed, result, changes, events, before, after,
         params, value, all, unknown, group, groups, mode, validate, simulate, rule, depth, fired,
+        any, steps, schedules, action, target, cancel, failed,
         execute_mode = "execute"
     }
 }

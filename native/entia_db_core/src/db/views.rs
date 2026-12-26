@@ -234,10 +234,6 @@ impl Views {
         self.indexes.get(ty)?.get(fields).map(|index| index.unique)
     }
 
-    pub fn check(&self, changes: &[Change]) -> Result<()> {
-        self.check_overlay(changes, None)
-    }
-
     pub fn overlay_keys(&self, changes: &[Change], keys: &mut super::overlay::UniqueKeys) {
         if self.indexes.is_empty() {
             return;

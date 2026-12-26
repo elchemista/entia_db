@@ -70,7 +70,7 @@ impl Database {
         self.ready_jobs.first().copied()
     }
 
-    fn execute_job(&mut self, slot: Slot, job: &Job) -> Result<Outcome> {
+    pub(super) fn execute_job(&mut self, slot: Slot, job: &Job) -> Result<Outcome> {
         let CatalogStmt::DefineRule(def) = parser::parse_stored_catalog(&job.source)? else {
             return Err(Error::storage("invalid job source"));
         };

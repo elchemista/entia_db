@@ -23,6 +23,8 @@ pub(super) struct Behavior {
     pub introduced: HashMap<String, BTreeMap<String, u64>>,
     pub schemas: HashMap<String, BTreeMap<String, String>>,
     pub rules: BTreeMap<String, Arc<super::rules::CompiledRule>>,
+    pub events: BTreeMap<String, EventFields>,
+    pub strict_events: bool,
 }
 
 pub(super) enum Program {
@@ -100,12 +102,16 @@ impl Database {
         let mut legacy = (BTreeSet::new(), limits::MAX_STATEMENTS);
         let mut run = super::rules::RuleRun::default();
         let mut consumed = 0;
+        // Le regole non cambiano il risultato dell'azione, neppure quando
+        // eseguono un'azione registrata che ne produce uno.
+        let output = std::mem::replace(&mut tx.output, PendingOutput::None);
         loop {
             let reacted = self.react_legacy(tx, &mut legacy)?;
             let ruled = self.fire_rules(tx, &mut run)?;
             let expired = consumed < tx.events.len() && self.expire_events(tx, consumed)?;
             consumed = tx.events.len();
             if !reacted && !ruled && !expired {
+                tx.output = output;
                 return Ok(());
             }
         }

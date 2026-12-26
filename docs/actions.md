@@ -125,6 +125,8 @@ DEFINE ACTOR <name> [OWNS GROUP <keyed family>] [STATE <type>, …] [MEMBERS GRO
 DEFINE ACTOR <name> STATE <type> [MEMBERS GROUP <family>] EPHEMERAL <positive integer> <unit> END
 DEFINE ACTOR <name> STATE <type> [MEMBERS GROUP <family>] EPHEMERAL UNTIL EVENT "<event>" BY <field> END
 <unit> = MILLISECONDS | SECONDS | MINUTES
+DEFINE EVENT <name> [WITH <field> <value type> [OPTIONAL], …]
+DEFINE EVENTS STRICT | OPEN
 DEFINE AGGREGATE <name> COUNT | SUM | MIN | MAX | AVG [<field>] [BY <field>] OVER GROUP <family>(<key> | *)
 <world_policy> = DURABLE | BUFFERED <positive integer> MS
 <policy> = <world_policy> | MEMORY
@@ -221,6 +223,7 @@ accepts `{:atomic, statements}`, `{:atomic, :strongest, statements}` and
 | Result | `RETURN $ship.fuel` · `RETURN $ship.fuel, $ship.id, $cost * 2 AS double` · `RETURN REF $ship FIELDS fuel` |
 | Iteration | `FOR EACH fleet $f IN group union($u) DO SET $f.status TO "regrouped" END` |
 | Message | `SEND "loot" TO ACTOR empire($f.player_id) WITH amount = 10 AFTER 5 SECONDS` |
+| Registered action | `EXECUTE restock WITH item = item(1), n = 4` |
 | Schedule | `SCHEDULE ACTION arrive FOR $ship AFTER $t SECONDS WITH port = $to REQUIRE $self.status = "travelling"` · `CANCEL SCHEDULE $key` |
 
 An object is given by a parameter (`$ship`, holding an identity or an
@@ -342,6 +345,55 @@ envelope `{:eal, 1, action}`. The full grammar is in
   {:return, [{:field, {:param, "ship"}, "fuel"}]}
 ]}
 ```
+
+### Try several steps
+
+`SIMULATE` tries one action, which can be an `ATOMIC` block (one transaction,
+all or nothing). `SIMULATE DO … END` tries a sequence. Each statement or
+`ATOMIC` block is a separate step with its own transaction. A step sees the
+state left by the previous ones, including the effects of rules and of
+`AFTER COMMIT` rules, which run at once.
+
+```text
+SIMULATE DO
+  UPDATE order SCAN WHERE total >= 20 SET total = total + 5
+  EMIT "ship_order" WITH id = 1
+  GET order SCAN
+END
+```
+
+The answer holds the `result`, `changes`, `events`, fired rules, `mail` and
+`schedules` of every step, the `failed` asynchronous rules, and the net
+`changes` of the whole sequence. Then everything is undone: no revision, file
+write, notification, message or job remains. Only the touched objects are kept
+in memory, and the rest is read from the database. An error names its step.
+
+A simulation holds the database like a write. It is limited to 64 steps and
+stops with `limit_exceeded` when it exceeds two seconds. Messages are listed but no
+handler processes them, and scheduled actions do not run. `DEFINE` and `DROP`
+are not allowed: use `DB.fork/1` to try definitions or to keep a copy open.
+
+### Call a registered action
+
+`EXECUTE name WITH parameter = value, …` runs an action registered with
+`DEFINE ACTION` inside the same transaction, also in `FOR EACH` and in rules.
+Pass `type(id)` for an object and an expression for a value. `$name` alone is
+passed as it is. The action receives only the listed parameters. The last result
+of a block is its result. Calls nest up to 8 levels.
+
+### Declare events and discover the catalog
+
+`DEFINE EVENT ship_order WITH id integer, note string OPTIONAL` declares the
+fields of an event. Every `EMIT` of that name, from EAL, rules or Elixir, must
+match. Value types are `integer`, `float`, `number`, `string`, `boolean` and
+`bytes`. Other events stay allowed until `DEFINE EVENTS STRICT`, which rejects
+undeclared names with `unknown_event`. `DEFINE EVENTS OPEN` lifts it and
+`DROP EVENT name` removes a declaration.
+
+`SHOW TYPES`, `SHOW EVENTS`, `SHOW ACTIONS`, `SHOW RULES`, `SHOW ACTORS` and
+`SHOW GROUPS` return lists of maps, so an agent can find what it may use:
+event fields and the rules they start, action parameters, message names. Fields
+of a type without a schema are deduced from its first 100 objects.
 
 **Budgets.** Besides the limits below, one action (with the rules it fires)
 does at most 1,000,000 units of work (statements, evaluated expressions,

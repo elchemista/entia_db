@@ -13,6 +13,7 @@ use std::sync::Arc;
 use crate::ast::*;
 use crate::db::members::{MemberCheck, Query};
 use crate::error::{Error, Phase, Result};
+use crate::plan::ParamUse;
 use crate::snapshot::{project, ObjectSnapshot};
 use crate::subscription::Event;
 use crate::value::{check_value, limits, Fields, Group, Identity, Key, Members, Record, Value};
@@ -73,6 +74,13 @@ pub trait ReadState {
     /// Ricalcola i gruppi a chiave e dinamici di un record scritto dalla
     /// transazione, come farà il commit.
     fn regroup(&self, _id: &Identity, _record: &mut Record) {}
+    /// Azione registrata, per `EXECUTE`.
+    fn action(&self, _name: &str) -> Option<&Arc<crate::plan::Plan>> {
+        None
+    }
+    fn check_event(&self, _event: &Event) -> Result<()> {
+        Ok(())
+    }
     /// Campi dichiarati del tipo, con il tipo di valore.
     fn schema(&self, _ty: &str) -> Option<&BTreeMap<String, String>> {
         None
@@ -113,6 +121,9 @@ pub struct Committed<'a> {
     pub objects: &'a HashMap<Identity, Record>,
     pub(crate) defaults: &'a HashMap<String, Fields>,
     pub(crate) schemas: &'a HashMap<String, BTreeMap<String, String>>,
+    pub(crate) events: &'a BTreeMap<String, crate::db::EventFields>,
+    pub(crate) strict_events: bool,
+    pub(crate) actions: &'a BTreeMap<String, Arc<crate::plan::Plan>>,
     pub(crate) overlay: Option<&'a crate::db::overlay::BatchOverlay>,
     pub groups: &'a HashMap<Group, Members>,
     pub(crate) views: &'a crate::db::views::Views,
@@ -155,6 +166,15 @@ impl ReadState for Committed<'_> {
             .get(group)
             .map(|m| m.iter().cloned().collect())
             .unwrap_or_default()
+    }
+
+    fn action(&self, name: &str) -> Option<&Arc<crate::plan::Plan>> {
+        self.actions.get(name)
+    }
+
+    fn check_event(&self, event: &Event) -> Result<()> {
+        let fields = event.fields.iter().map(|(k, v)| (k.as_str(), v));
+        crate::db::describe::check_event(self.events, self.strict_events, &event.name, fields)
     }
 
     fn schema(&self, ty: &str) -> Option<&BTreeMap<String, String>> {
@@ -226,6 +246,8 @@ pub struct Tx<'a, S: ReadState> {
     lenient: std::cell::Cell<bool>,
     /// Membri visitati da `FOR EACH` e riduzioni in tutta l'azione.
     visits: std::cell::Cell<usize>,
+    /// `EXECUTE` annidati in corso.
+    calls: usize,
     /// Budget dell'azione: lavoro svolto e byte prodotti dalle espressioni.
     work: std::cell::Cell<usize>,
     bytes: std::cell::Cell<usize>,
@@ -260,6 +282,7 @@ impl<'a, S: ReadState> Tx<'a, S> {
             row: RefCell::new(None),
             lenient: std::cell::Cell::new(false),
             visits: std::cell::Cell::new(0),
+            calls: 0,
             work: std::cell::Cell::new(0),
             bytes: std::cell::Cell::new(0),
             fired: Vec::new(),
@@ -607,14 +630,13 @@ impl<'a, S: ReadState> Tx<'a, S> {
             WriteOp::Emit(name, payload) => {
                 self.event_limit()?;
                 check_field_count(payload)?;
-                self.events.push(Event {
+                self.emit(Event {
                     name: name.clone(),
                     fields: payload
                         .iter()
                         .map(|(field, value)| (field.to_string(), value.clone()))
                         .collect(),
-                });
-                Ok(())
+                })
             }
             WriteOp::Send(identity, name, payload, delay) => {
                 // Gli attori non sono oggetti: il database ne verifica la dichiarazione.
@@ -660,6 +682,79 @@ impl<'a, S: ReadState> Tx<'a, S> {
         }
         self.bytes.set(bytes);
         Ok(())
+    }
+
+    fn emit(&mut self, event: Event) -> Result<()> {
+        self.base.check_event(&event)?;
+        self.events.push(event);
+        Ok(())
+    }
+
+    /// Esegue un'azione registrata con i soli parametri indicati. Il suo
+    /// risultato diventa quello del blocco, se nessun altro lo segue.
+    fn call(&mut self, name: &str, args: &[(String, Arg)]) -> Result<()> {
+        const MAX_CALLS: usize = 8;
+        let base = self.base;
+        let plan = base
+            .action(name)
+            .ok_or_else(|| exec_err("not_found", format!("unknown action `{name}`")))?;
+        if self.calls == MAX_CALLS {
+            return Err(exec_err(
+                "limit_exceeded",
+                format!("EXECUTE is nested more than {MAX_CALLS} levels deep"),
+            ));
+        }
+        let mut params = Params::new();
+        for (param, arg) in args {
+            let Some(usage) = plan.params.get(param) else {
+                let known: Vec<String> = plan.params.keys().map(|p| format!("`{p}`")).collect();
+                return Err(exec_err(
+                    "unknown_param",
+                    format!(
+                        "action `{name}` has no parameter `{param}` (expected: {})",
+                        known.join(", ")
+                    ),
+                ));
+            };
+            let value = match arg {
+                Arg::Value(e) => Param::Value(self.eval(e)?),
+                Arg::Object(t) => Param::Object(self.target(t)?),
+                Arg::Param(p) => self.param(p)?.clone(),
+            };
+            let valid = match usage {
+                ParamUse::Any => true,
+                ParamUse::Value => matches!(value, Param::Value(_)),
+                ParamUse::Object => !matches!(value, Param::Value(_)),
+            };
+            if !valid {
+                return Err(exec_err(
+                    "invalid_param",
+                    format!(
+                        "action `{name}` needs an {} for `{param}`",
+                        match usage {
+                            ParamUse::Object => "object such as `type(id)`",
+                            _ => "ordinary value",
+                        }
+                    ),
+                ));
+            }
+            params.insert(param.clone(), value);
+        }
+        if let Some(missing) = plan.params.keys().find(|p| !params.contains_key(*p)) {
+            return Err(exec_err(
+                "missing_param",
+                format!("action `{name}` needs `{missing}`: use `EXECUTE {name} WITH {missing} = …`"),
+            ));
+        }
+        self.calls += 1;
+        let out = self.run_bound(params, &plan.action).map_err(|e| Error {
+            message: format!("action `{name}`: {}", e.message),
+            // La posizione si riferisce al sorgente dell'azione chiamata.
+            position: None,
+            ..e
+        });
+        self.calls -= 1;
+        out
     }
 
     fn values(&self, fields: &Assigns) -> Result<Vec<(String, Value)>> {
@@ -947,6 +1042,7 @@ impl<'a, S: ReadState> Tx<'a, S> {
                 ));
                 Ok(())
             }
+            StmtKind::Execute { action, args } => self.call(action, args),
             StmtKind::CancelSchedule(key) => {
                 let key = match self.eval(key)? {
                     Value::Str(k) => k.to_string(),
@@ -994,11 +1090,10 @@ impl<'a, S: ReadState> Tx<'a, S> {
                     .iter()
                     .map(|(n, e)| Ok((n.clone(), self.eval(e)?)))
                     .collect::<Result<Vec<_>>>()?;
-                self.events.push(Event {
+                self.emit(Event {
                     name: name.clone(),
                     fields,
-                });
-                Ok(())
+                })
             }
             StmtKind::Return(items) => {
                 self.output = if items.len() == 1 && items[0].name.is_none() {

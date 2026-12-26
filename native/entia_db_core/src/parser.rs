@@ -49,39 +49,90 @@ fn action(src: &str, nesting: Nesting) -> Result<Action> {
     } else {
         Mode::Execute
     };
-    let action = if p.eat_kw("ATOMIC") {
-        let relaxed = p.eat_kw("RELAXED");
-        if !relaxed {
-            p.eat_kw("STRONGEST");
-        }
-        let mut stmts = Vec::new();
-        p.skip_semis();
-        while !p.at_kw("END") {
-            if p.peek() == &Tok::Eof {
-                return Err(p.err("expected `END` to close the `ATOMIC` block"));
-            }
-            stmts.push(p.stmt()?);
-            p.skip_semis();
-        }
-        p.expect_kw("END")?;
-        Action {
-            mode,
-            atomic: true,
-            relaxed,
-            stmts,
-        }
-    } else {
-        let stmt = p.stmt()?;
-        Action {
-            mode,
-            atomic: false,
-            relaxed: false,
-            stmts: vec![stmt],
-        }
-    };
+    if p.at_kw("DO") {
+        return Err(p.err("`SIMULATE DO … END` runs directly and cannot be prepared or stored"));
+    }
+    let action = p.action(mode)?;
     p.skip_semis();
     p.expect_eof()?;
     Ok(action)
+}
+
+/// Le prime due parole del testo, senza tokenizzare tutto.
+fn leading(src: &str) -> (&str, &str) {
+    fn word(mut src: &str) -> (&str, &str) {
+        src = src.trim_start();
+        while src.starts_with("--") {
+            src = src.split_once('\n').map_or("", |(_, tail)| tail.trim_start());
+        }
+        let end = src
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(src.len());
+        src.split_at(end)
+    }
+    let (first, rest) = word(src);
+    (first, word(rest).0)
+}
+
+/// `SIMULATE DO …`: una sequenza di passi, non una singola azione.
+pub fn is_simulation(src: &str) -> bool {
+    let (verb, next) = leading(src);
+    verb.eq_ignore_ascii_case("SIMULATE") && next.eq_ignore_ascii_case("DO")
+}
+
+/// `SIMULATE DO azione; azione; … END`.
+pub fn parse_simulation(src: &str) -> Result<Vec<Action>> {
+    let mut p = Parser::new(src, CURRENT)?;
+    p.expect_kw("SIMULATE")?;
+    p.expect_kw("DO")?;
+    let mut steps = Vec::new();
+    p.skip_semis();
+    while !p.at_kw("END") {
+        if p.peek() == &Tok::Eof {
+            return Err(p.err("expected `END` to close `SIMULATE DO`"));
+        }
+        if p.at_kw("SIMULATE") || p.at_kw("VALIDATE") {
+            return Err(p.err("every step of `SIMULATE DO` is already simulated"));
+        }
+        if p.at_kw("DEFINE") || p.at_kw("DROP") {
+            return Err(p.err("definitions cannot be simulated: try them on DB.fork"));
+        }
+        if steps.len() == limits::MAX_STEPS {
+            return Err(Error::new(
+                "limit_exceeded",
+                Phase::Parse,
+                format!("a simulation is limited to {} steps", limits::MAX_STEPS),
+            )
+            .at(p.pos()));
+        }
+        steps.push(p.action(Mode::Execute)?);
+        p.skip_semis();
+    }
+    if steps.is_empty() {
+        return Err(p.err("expected at least one step"));
+    }
+    p.expect_kw("END")?;
+    p.skip_semis();
+    p.expect_eof()?;
+    Ok(steps)
+}
+
+const CATALOG_VIEWS: &[&str] = &["TYPES", "EVENTS", "ACTIONS", "RULES", "ACTORS", "GROUPS"];
+
+pub fn is_show(src: &str) -> bool {
+    leading(src).0.eq_ignore_ascii_case("SHOW")
+}
+
+/// `SHOW TYPES | EVENTS | ACTIONS | RULES | ACTORS | GROUPS`.
+pub fn parse_show(src: &str) -> Result<&'static str> {
+    let mut p = Parser::new(src, CURRENT)?;
+    p.expect_kw("SHOW")?;
+    let Some(view) = CATALOG_VIEWS.iter().find(|view| p.eat_kw(view)) else {
+        return Err(p.err(format!("expected {}", CATALOG_VIEWS.join(", "))));
+    };
+    p.skip_semis();
+    p.expect_eof()?;
+    Ok(view)
 }
 
 /// Analizza una sottoscrizione `WATCH`.
@@ -228,23 +279,14 @@ pub fn parse_watch(src: &str) -> Result<WatchSpec> {
 /// Riconosce il catalogo anche dopo commenti iniziali, senza tokenizzare
 /// ogni azione due volte.
 pub fn is_catalog(src: &str) -> bool {
-    fn word(mut src: &str) -> (&str, &str) {
-        src = src.trim_start();
-        while src.starts_with("--") {
-            src = src.split_once('\n').map_or("", |(_, tail)| tail.trim_start());
-        }
-        let end = src
-            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .unwrap_or(src.len());
-        src.split_at(end)
-    }
-    let (verb, rest) = word(src);
+    let (verb, kind) = leading(src);
     let define = verb.eq_ignore_ascii_case("DEFINE");
     if !define && !verb.eq_ignore_ascii_case("DROP") {
         return false;
     }
-    let (kind, _) = word(rest);
     kind.eq_ignore_ascii_case("RULE")
+        || kind.eq_ignore_ascii_case("EVENT")
+        || (define && kind.eq_ignore_ascii_case("EVENTS"))
         || (define
             && (kind.eq_ignore_ascii_case("TYPE")
                 || kind.eq_ignore_ascii_case("GROUP")
@@ -274,6 +316,12 @@ pub fn parse_catalog(src: &str) -> Result<CatalogStmt> {
 fn catalog(src: &str, nesting: Nesting) -> Result<CatalogStmt> {
     let mut p = Parser::new(src, nesting)?;
     if p.eat_kw("DROP") {
+        if p.eat_kw("EVENT") {
+            let name = p.event_name()?;
+            p.skip_semis();
+            p.expect_eof()?;
+            return Ok(CatalogStmt::Event(EventStmt::Drop(name)));
+        }
         p.expect_kw("RULE")?;
         let name = p.name("a rule name")?;
         p.skip_semis();
@@ -281,6 +329,12 @@ fn catalog(src: &str, nesting: Nesting) -> Result<CatalogStmt> {
         return Ok(CatalogStmt::DropRule(name));
     }
     p.expect_kw("DEFINE")?;
+    if p.at_kw("EVENT") || p.at_kw("EVENTS") {
+        let stmt = p.event()?;
+        p.skip_semis();
+        p.expect_eof()?;
+        return Ok(CatalogStmt::Event(stmt));
+    }
     if ["TYPE", "GROUP", "ACTOR", "AGGREGATE", "SPATIAL", "WORLD"]
         .iter()
         .any(|kw| p.at_kw(kw))
@@ -444,11 +498,11 @@ const CLAUSES: &[&str] = &["WHERE", "ORDER", "LIMIT", "SCAN", "FIELDS", "SET", "
 /// blocco o l'espressione che la contiene.
 const STATEMENTS: &[&str] = &[
     "END", "REQUIRE", "CREATE", "UPSERT", "GET", "UPDATE", "DELETE", "SET", "REMOVE", "INCREASE", "DECREASE", "LINK",
-    "UNLINK", "JOIN", "LEAVE", "MOVE", "SCHEDULE", "CANCEL", "FOR", "SEND", "EMIT", "RETURN", "AS",
+    "UNLINK", "EXECUTE", "JOIN", "LEAVE", "MOVE", "SCHEDULE", "CANCEL", "FOR", "SEND", "EMIT", "RETURN", "AS",
 ];
 
 /// Le due parole differiscono per una lettera o uno scambio?
-fn close(a: &str, b: &str) -> bool {
+pub(crate) fn close(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     let head = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     let (a, b) = (&a[head..], &b[head..]);
@@ -1029,6 +1083,22 @@ impl Parser {
                     to: self.group()?,
                 }
             }
+            "EXECUTE" => {
+                let action = self.name("an action name")?;
+                let mut args = Vec::new();
+                if self.eat_kw("WITH") {
+                    loop {
+                        let name = self.name("a parameter name")?;
+                        self.expect(Tok::Eq)?;
+                        args.push((name, self.arg()?));
+                        if *self.peek() != Tok::Comma {
+                            break;
+                        }
+                        self.next();
+                    }
+                }
+                StmtKind::Execute { action, args }
+            }
             "SCHEDULE" => StmtKind::Schedule(Box::new(self.schedule()?)),
             "CANCEL" => {
                 self.expect_kw("SCHEDULE")?;
@@ -1266,6 +1336,115 @@ impl Parser {
                 return Ok(select);
             }
         }
+    }
+
+    /// `ATOMIC … END` o una singola istruzione.
+    fn action(&mut self, mode: Mode) -> Result<Action> {
+        Ok(if self.eat_kw("ATOMIC") {
+            let relaxed = self.eat_kw("RELAXED");
+            if !relaxed {
+                self.eat_kw("STRONGEST");
+            }
+            let mut stmts = Vec::new();
+            self.skip_semis();
+            while !self.at_kw("END") {
+                if self.peek() == &Tok::Eof {
+                    return Err(self.err("expected `END` to close the `ATOMIC` block"));
+                }
+                stmts.push(self.stmt()?);
+                self.skip_semis();
+            }
+            self.expect_kw("END")?;
+            Action {
+                mode,
+                atomic: true,
+                relaxed,
+                stmts,
+            }
+        } else {
+            let stmt = self.stmt()?;
+            Action {
+                mode,
+                atomic: false,
+                relaxed: false,
+                stmts: vec![stmt],
+            }
+        })
+    }
+
+    /// `tipo(id)` è un oggetto, `$nome` da solo si passa così com'è, il
+    /// resto è un'espressione.
+    fn arg(&mut self) -> Result<Arg> {
+        let start = self.i;
+        if self.at_object() || matches!(self.peek(), Tok::Param(_)) {
+            let target = self.target()?;
+            let ends = match self.peek() {
+                Tok::Comma | Tok::Semi | Tok::Eof => true,
+                Tok::Ident(w) => STATEMENTS.contains(&w.to_ascii_uppercase().as_str()),
+                _ => false,
+            };
+            if ends {
+                return Ok(match target {
+                    Target::Param(name) => Arg::Param(name),
+                    target => Arg::Object(target),
+                });
+            }
+            self.i = start;
+        }
+        Ok(Arg::Value(self.expr()?))
+    }
+
+    fn event_name(&mut self) -> Result<String> {
+        match self.next() {
+            Tok::Str(s) | Tok::Ident(s) => Ok(s),
+            _ => {
+                self.back();
+                Err(self.err("expected an event name"))
+            }
+        }
+    }
+
+    /// `EVENT nome [WITH campo tipo [OPTIONAL], …]` o `EVENTS STRICT | OPEN`.
+    fn event(&mut self) -> Result<EventStmt> {
+        if self.eat_kw("EVENTS") {
+            let strict = self.eat_kw("STRICT");
+            if !strict {
+                self.expect_kw("OPEN")?;
+            }
+            return Ok(EventStmt::Strict(strict));
+        }
+        self.expect_kw("EVENT")?;
+        let pos = self.pos();
+        let event = self.event_name()?;
+        crate::value::check_name_len(&event, "event name").map_err(|e| e.at(pos))?;
+        let mut fields = crate::db::EventFields::new();
+        if self.eat_kw("WITH") {
+            loop {
+                let pos = self.pos();
+                let field = self.name("a field name")?;
+                let ty = match self.peek() {
+                    Tok::Ident(w) => w.to_ascii_lowercase(),
+                    _ => String::new(),
+                };
+                if !crate::db::describe::FIELD_TYPES.contains(&ty.as_str()) {
+                    let types = crate::db::describe::FIELD_TYPES.join(", ");
+                    return Err(self.err(format!("expected the type of `{field}` ({types})")));
+                }
+                self.next();
+                let optional = self.eat_kw("OPTIONAL");
+                if fields.insert(field.clone(), (ty, optional)).is_some() {
+                    return Err(dup(&field, pos));
+                }
+                if fields.len() > limits::MAX_FIELDS_PER_OBJECT {
+                    return Err(Error::new("limit_exceeded", Phase::Parse, "too many fields").at(pos));
+                }
+                if *self.peek() != Tok::Comma {
+                    break;
+                }
+                self.next();
+            }
+        }
+        Ok(EventStmt::Define(event, fields))
     }
 
     fn return_item(&mut self) -> Result<ReturnItem> {

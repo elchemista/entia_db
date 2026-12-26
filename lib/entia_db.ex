@@ -368,7 +368,8 @@ defmodule EntiaDB do
   references.
 
   `revision` is the revision of the commit, or the current one if the action
-  changed nothing. `VALIDATE` and `SIMULATE` never commit.
+  changed nothing. `VALIDATE` and `SIMULATE` never commit. `SIMULATE DO ... END`
+  tries several steps in memory and returns the result and changes of each.
 
   `ATOMIC` means `ATOMIC STRONGEST`: the most durable policy applies to every
   persistent change, while `MEMORY` objects stay in RAM. With `ATOMIC RELAXED`
@@ -431,6 +432,9 @@ defmodule EntiaDB do
   depth, events, queued messages and the number of subscriptions that would be
   notified. Pass `basis` to run the action only if the state it read is
   unchanged: `execute(db, action, params, expect: basis)`.
+
+  For several steps pass `"DO ... END"`. Every step sees the previous ones and
+  the map also has `steps`. There is no `basis`.
 
   `action` is EAL text or the name of a registered action.
   """
@@ -1391,16 +1395,23 @@ defmodule EntiaDB do
   @spec rules(db()) :: {:ok, [String.t()]} | {:error, Error.t()}
   def rules(db), do: read(db, {:rules})
 
-  defp normalize(<<"EXECUTE ", name::binary>>), do: {:registered, String.trim(name), :execute}
+  # `EXECUTE name` alone takes its parameters from the call. With `WITH` it is a
+  # statement like any other.
+  defp normalize(action) when is_binary(action) do
+    case Regex.run(~r/\A\s*(?:(SIMULATE|VALIDATE)\s+)?EXECUTE\s+([^\s;]+)[\s;]*\z/i, action) do
+      [_, "", name] ->
+        {:registered, name, :execute}
 
-  defp normalize(<<"SIMULATE EXECUTE ", name::binary>>),
-    do: {:registered, String.trim(name), :simulate}
+      [_, mode, name] ->
+        {:registered, name, mode |> String.downcase() |> String.to_existing_atom()}
 
-  defp normalize(<<"VALIDATE EXECUTE ", name::binary>>),
-    do: {:registered, String.trim(name), :validate}
+      nil ->
+        action
+    end
+  end
 
   defp normalize(action) when is_atom(action), do: {:registered, action, :execute}
-  defp normalize(action) when is_binary(action) or is_reference(action), do: action
+  defp normalize(action) when is_reference(action), do: action
   defp normalize({:eal, _version, _body} = ast), do: ast
   defp normalize(ast) when is_tuple(ast), do: {:eal, @ast_version, ast}
   defp normalize(other), do: other

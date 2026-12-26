@@ -201,6 +201,12 @@ pub enum StmtKind {
     Schedule(Box<ScheduleStmt>),
     /// `CANCEL SCHEDULE espr`: annulla la pianificazione con quella chiave.
     CancelSchedule(Expr),
+    /// `EXECUTE nome [WITH parametro = valore, …]`: l'azione registrata,
+    /// dentro la stessa transazione.
+    Execute {
+        action: String,
+        args: Vec<(String, Arg)>,
+    },
     /// `FOR EACH [tipo] $x IN group g(k) DO … END`: le istruzioni per ogni
     /// membro del gruppo, in ordine di identità.
     ForEach {
@@ -209,6 +215,15 @@ pub enum StmtKind {
         group: GroupRef,
         body: Vec<Stmt>,
     },
+}
+
+/// Argomento di `EXECUTE`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Arg {
+    Value(Expr),
+    Object(Target),
+    /// `$nome` da solo: valore od oggetto, secondo ciò che contiene.
+    Param(String),
 }
 
 impl StmtKind {
@@ -368,11 +383,19 @@ pub struct RuleDef {
     pub body: Vec<Stmt>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum EventStmt {
+    Define(String, crate::db::EventFields),
+    Drop(String),
+    Strict(bool),
+}
+
 /// Istruzioni di catalogo scritte in EAL.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CatalogStmt {
     DefineRule(Box<RuleDef>),
     DropRule(String),
+    Event(EventStmt),
     /// `DEFINE TYPE … PERSIST`, `DEFINE GROUP … PERSIST` e
     /// `DEFINE GROUP … BY campo FOR tipi`, in un solo blocco.
     Declarations {

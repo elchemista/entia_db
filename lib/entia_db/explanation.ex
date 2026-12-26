@@ -2,16 +2,29 @@ defmodule EntiaDB.Explanation do
   @moduledoc false
   # Turns a `SIMULATE` result into the map returned by `EntiaDB.explain/3`.
 
-  def build(sim, revision) do
+  def build(%{steps: steps} = sim, revision) do
     %{
       result: sim.result,
       revision: revision,
       changes: Enum.map(sim.changes, &explain_change/1),
+      steps: Enum.map(steps, &(&1 |> effects() |> Map.put(:failed, &1.failed)))
+    }
+  end
+
+  def build(sim, revision) do
+    sim
+    |> effects()
+    |> Map.merge(%{revision: revision, subscriptions: sim.subscriptions, basis: sim.basis})
+  end
+
+  defp effects(sim) do
+    %{
+      result: sim.result,
+      changes: Enum.map(sim.changes, &explain_change/1),
       rules: sim.fired,
       events: sim.events,
       mail: Enum.map(sim.mail, fn {to, name, delay} -> %{to: to, name: name, after: delay} end),
-      subscriptions: sim.subscriptions,
-      basis: sim.basis
+      schedules: sim.schedules
     }
   end
 

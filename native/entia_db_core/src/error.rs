@@ -74,6 +74,7 @@ pub const CODES: &[&str] = &[
     "overloaded",
     "unsupported_format",
     "index_required",
+    "unknown_event",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

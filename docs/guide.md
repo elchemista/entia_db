@@ -223,6 +223,27 @@ case DB.execute(db, action, %{}, expect: plan.basis) do
 end
 ```
 
+### Try several steps in memory
+
+```elixir
+{:ok, sim, _} =
+  DB.execute(db, """
+  SIMULATE DO
+    UPDATE order SCAN WHERE total >= 20 SET total = total + 5
+    EMIT "ship_order" WITH id = 1
+    GET order SCAN
+  END
+  """)
+
+sim.steps    # result, changes, events, rules, mail and schedules of each step
+sim.changes  # each object before the first and after the last step
+sim.result   # result of the last step
+```
+
+Nothing is saved, and only the touched objects take memory.
+`DB.explain(db, "DO ... END")` returns the same steps in a more readable form. See
+[Try several steps](actions.md#try-several-steps).
+
 ### Try actions on a fork
 
 `DB.fork/1` returns an isolated copy of the current state, in RAM only, with

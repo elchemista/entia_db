@@ -51,8 +51,12 @@ pub(crate) mod overlay;
 mod persistence;
 use overlay::BatchOverlay;
 use persistence::CommitKind;
+pub mod describe;
 mod rules;
+pub use describe::{EventFields, Info};
+mod simulate;
 pub use rules::{MAX_CASCADE, MAX_FIRINGS, MAX_RULE_STATEMENTS};
+pub use simulate::{PlannedSchedule, Step};
 pub(crate) mod views;
 pub(crate) mod world;
 use catalog::{Definition, Edits, Slot};
@@ -111,6 +115,13 @@ pub enum Output {
     /// Oggetti trovati da una query: chiave e campi.
     Rows(Vec<(crate::Key, Arc<crate::value::Fields>)>),
     Ref(Arc<ObjectSnapshot>),
+    /// Risposta di `SHOW`.
+    Catalog(Vec<Vec<(&'static str, Info)>>),
+    /// Risposta di `SIMULATE DO`: i passi e la differenza finale.
+    Steps {
+        steps: Vec<Step>,
+        changes: Vec<Change>,
+    },
     /// Risposta di `VALIDATE`: parametri richiesti e loro uso.
     Validation {
         params: Vec<(String, ParamUse)>,
@@ -124,6 +135,7 @@ pub enum Output {
         fired: Vec<crate::exec::Fired>,
         /// Messaggi che verrebbero accodati: destinatario, nome, ritardo in ms.
         mail: Vec<(Identity, String, i64)>,
+        schedules: Vec<PlannedSchedule>,
         /// Sottoscrizioni che riceverebbero una notifica.
         subscriptions: usize,
         /// Stato letto dalla simulazione: `execute` con questa base procede
@@ -606,8 +618,24 @@ impl Database {
             }
             return self.catalog_text(text);
         }
+        if parser::is_show(text) {
+            return Ok(self.answer(self.show(text)?));
+        }
+        if parser::is_simulation(text) {
+            let output = self.simulate(parser::parse_simulation(text)?, &params, &Grants::default())?;
+            return Ok(self.answer(output));
+        }
         let plan = self.prepare_text(text)?;
         self.execute(&plan, params)
+    }
+
+    fn answer(&self, output: Output) -> Outcome {
+        Outcome {
+            output,
+            revision: self.revision,
+            committed: false,
+            notifications: Vec::new(),
+        }
     }
 
     pub fn registered(&self, name: &str) -> Result<Arc<Plan>> {
@@ -728,7 +756,7 @@ impl Database {
         // possono essere cambiati da altre transazioni prima di finish().
         if mode == Mode::Simulate && !changes.is_empty() {
             let rev = self
-                .revision
+                .working_revision()
                 .checked_add(1)
                 .ok_or_else(|| fail("overflow", "revision exhausted"))?;
             self.assign_groups(&mut changes, rev)?;
@@ -746,15 +774,16 @@ impl Database {
                 groups: group_reads.clone(),
                 queries: queries.clone(),
             };
+            let schedules = PlannedSchedule::list(&planned);
             self.schedule_edits(planned, &mut edits)?;
             self.build_edits(&changes, &mut deleted, mail, &mut edits, grants)?;
             self.schedule_jobs(jobs, &mut edits)?;
             self.validate_persistence(&changes, &edits)?;
-            self.views.check(&changes)?;
+            self.views.check_overlay(&changes, self.overlay())?;
             self.behavior.check(&changes)?;
             let committed = !edits.is_empty() || !changes.is_empty() || !events.is_empty();
             let new_rev = self
-                .revision
+                .working_revision()
                 .checked_add(u64::from(committed))
                 .ok_or_else(|| fail("overflow", "revision exhausted"))?;
             let output = self.resolve_output(output, &changes, new_rev, true)?;
@@ -774,6 +803,7 @@ impl Database {
                     events: entry.events,
                     fired,
                     mail: sent,
+                    schedules,
                     subscriptions,
                     basis,
                 },
@@ -894,13 +924,8 @@ impl Database {
             return Staging::Done(Err(fail("invalid_param", "no open group for staging")));
         }
         let before = self.staged.len();
-        for staged in &self.staged[self.overlay.indexed..] {
-            self.overlay.extend(staged, &self.views);
-        }
-        self.overlay.active = true;
         let wake = self.persistence.wake;
-        let result = self.stage_inner(request);
-        self.overlay.active = false;
+        let result = self.in_batch(|db| db.stage_inner(request));
         match result {
             Err(e) => {
                 self.persistence.wake = wake;
@@ -1171,6 +1196,9 @@ impl Database {
             objects: &self.objects,
             defaults: &self.behavior.defaults,
             schemas: &self.behavior.schemas,
+            events: &self.behavior.events,
+            strict_events: self.behavior.strict_events,
+            actions: &self.actions,
             overlay: self.overlay(),
             groups: &self.groups,
             views: &self.views,
@@ -1260,6 +1288,12 @@ impl Database {
                     self.behavior.schemas.insert(ty, schema);
                 }
             }
+            Slot::Event(name) => {
+                if let Definition::Event(fields) = definition {
+                    self.behavior.events.insert(name, fields);
+                }
+            }
+            Slot::StrictEvents => self.behavior.strict_events = true,
             // Piano preparato prima del commit.
             Slot::Action(_) | Slot::Handler(..) | Slot::Reaction(..) | Slot::Rule(_) => {}
             Slot::Policy(ty) => {
@@ -1577,10 +1611,12 @@ impl Database {
                     return Err(err("missing_param", format!("parameter `${name}` is missing")))
                 }
                 (_, None) => {}
-                (ParamUse::Value, Some(Param::Value(v))) => check_value(v)?,
-                (ParamUse::Object, Some(Param::Record(_))) => {}
-                (ParamUse::Object, Some(Param::Object(identity))) => check_name_len(&identity.ty, "type name")?,
-                (ParamUse::Object, Some(Param::Ref(snapshot))) => {
+                (ParamUse::Value | ParamUse::Any, Some(Param::Value(v))) => check_value(v)?,
+                (ParamUse::Object | ParamUse::Any, Some(Param::Record(_))) => {}
+                (ParamUse::Object | ParamUse::Any, Some(Param::Object(identity))) => {
+                    check_name_len(&identity.ty, "type name")?
+                }
+                (ParamUse::Object | ParamUse::Any, Some(Param::Ref(snapshot))) => {
                     if snapshot.instance != self.instance {
                         return Err(Error::new(
                             "foreign_reference",

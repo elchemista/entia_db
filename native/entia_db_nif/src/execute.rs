@@ -64,6 +64,7 @@ pub(super) fn execute_plan<'a>(env: Env<'a>, plan: &core::Plan, action: Term<'a>
         let kind = match usage {
             core::ParamUse::Value => atoms::value(),
             core::ParamUse::Object => atoms::object(),
+            core::ParamUse::Any => atoms::any(),
         };
         params = params.map_put(name.encode(env), kind.encode(env)).unwrap();
     }
@@ -406,6 +407,24 @@ pub(super) fn define<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, text: &str,
     Ok((atoms::ok(), atoms::ok(), outcome.revision).encode(env))
 }
 
+/// `SIMULATE DO`: i passi girano in un lotto privato, poi annullato.
+fn simulate<'a>(
+    env: Env<'a>,
+    db: &ResourceArc<DbResource>,
+    text: &str,
+    params: &core::Params,
+    grants: &core::Grants,
+) -> Res<Term<'a>> {
+    let steps = core::parser::parse_simulation(text)?;
+    let mut state = Session::new(env, db);
+    advance(env, db, &mut state)?;
+    let database = state.parts().0.as_mut().ok_or_else(closed)?;
+    let output = database.simulate(steps, params, grants)?;
+    let revision = database.revision();
+    drop(state);
+    Ok((atoms::ok(), encode_output(env, &output), revision).encode(env))
+}
+
 pub(super) fn run_action<'a>(
     env: Env<'a>,
     db: &ResourceArc<DbResource>,
@@ -462,6 +481,24 @@ pub(super) fn run_action<'a>(
             .map_err(|_| core::Error::new("type_error", core::Phase::Parse, "action text must be valid UTF-8"))?;
         if core::parser::is_catalog(&text) {
             return define(env, db, &text, params);
+        }
+    }
+    if action.is_binary() {
+        let text: String = action
+            .decode()
+            .map_err(|_| core::Error::new("type_error", core::Phase::Parse, "action text must be valid UTF-8"))?;
+        let show = core::parser::is_show(&text);
+        if (show || core::parser::is_simulation(&text)) && expected.is_some() {
+            return Err(arg_error("a simulation basis applies to one action"));
+        }
+        if show {
+            let guard = db.read_db();
+            let database = guard.as_ref().ok_or_else(closed)?;
+            let output = database.show(&text)?;
+            return Ok((atoms::ok(), encode_output(env, &output), database.revision()).encode(env));
+        }
+        if core::parser::is_simulation(&text) {
+            return simulate(env, db, &text, &to_params(params)?, &grants);
         }
     }
     let params = to_params(params)?;

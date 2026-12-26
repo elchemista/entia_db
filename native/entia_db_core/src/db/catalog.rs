@@ -41,6 +41,10 @@ pub enum Slot {
     World(String),
     LazyFields(String, u64),
     Migration(u64),
+    /// `DEFINE EVENT nome WITH campo tipo`.
+    Event(String),
+    /// `DEFINE EVENTS STRICT`: si emettono solo eventi dichiarati.
+    StrictEvents,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,6 +146,8 @@ pub enum Definition {
         name: String,
         checksum: String,
     },
+    Event(super::EventFields),
+    StrictEvents,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -244,6 +250,8 @@ impl Definition {
                 | (Slot::LazyFields(..), Self::LazyFields(_))
                 | (Slot::Migration(_), Self::Migration { .. })
                 | (Slot::Rule(_), Self::Rule(_))
+                | (Slot::Event(_), Self::Event(_))
+                | (Slot::StrictEvents, Self::StrictEvents)
                 | (Slot::HistoryMode, Self::HistoryMode)
                 | (Slot::History(_), Self::History(_))
                 | (Slot::ViewSince(_) | Slot::SchemaVersion(_), Self::Version(_))

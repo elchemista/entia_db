@@ -14,6 +14,7 @@
 //!          | {:return, [item]} | {:return_ref, target} | {:return_ref, target, [name]}
 //!          | {:upsert, target, assigns} | {:get, query} | {:get, query, [fields: [name]]}
 //!          | {:update, query, assigns} | {:delete, query}
+//!          | {:execute, name} | {:execute, name, [{name, expr | target}]}
 //! query   := {:query, type, clauses}
 //! clauses := [where: expr, in: group, order: name | {name, :asc | :desc},
 //!             limit: expr, scan: boolean]
@@ -198,6 +199,27 @@ impl Decoder {
         let p = |i: usize| format!("{path}[{i}]");
         let arity = items.len();
         let kind = match (tag, arity) {
+            ("execute", 2 | 3) => StmtKind::Execute {
+                action: name(&items[1], &p(1))?,
+                args: match items.get(2) {
+                    None => Vec::new(),
+                    Some(args) => pairs(args, &p(2))?
+                        .into_iter()
+                        .map(|(k, v)| {
+                            let arg = match v {
+                                Term::Tuple(t) if t.first().is_some_and(|t| t.is_atom("object")) => {
+                                    Arg::Object(self.target(v, &p(2))?)
+                                }
+                                Term::Tuple(t) if t.first().is_some_and(|t| t.is_atom("param")) => {
+                                    Arg::Param(name(&t[t.len() - 1], &p(2))?)
+                                }
+                                _ => Arg::Value(self.expr(v, &p(2))?),
+                            };
+                            Ok((name(k, &p(2))?, arg))
+                        })
+                        .collect::<Result<_>>()?,
+                },
+            },
             ("require", 2) => StmtKind::Require(self.expr(&items[1], &p(1))?),
             ("create", 2) => StmtKind::Create {
                 target: self.target(&items[1], &p(1))?,

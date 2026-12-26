@@ -239,6 +239,8 @@ pub mod limits {
     pub const MAX_FIELDS_PER_OBJECT: usize = 1024;
     pub const MAX_EVENTS: usize = 256;
     pub const MAX_TOUCHED_OBJECTS: usize = 4096;
+    /// Passi di `SIMULATE DO`.
+    pub const MAX_STEPS: usize = 64;
     /// Oggetti restituiti o modificati da una sola query.
     pub const MAX_QUERY_ROWS: usize = 4096;
     /// Explicit bulk writes may import a large, interdependent object graph atomically.

@@ -13,6 +13,18 @@ pub enum ParamUse {
     Value,
     /// Oggetto: identità `{:object, tipo, id}` o `ObjectRef`.
     Object,
+    /// Passato così com'è a un'altra azione con `EXECUTE`.
+    Any,
+}
+
+impl ParamUse {
+    pub fn name(self) -> &'static str {
+        match self {
+            ParamUse::Value => "value",
+            ParamUse::Object => "object",
+            ParamUse::Any => "any",
+        }
+    }
 }
 
 /// Piano verificato e riutilizzabile, legato all'istanza che lo ha preparato.
@@ -106,7 +118,7 @@ impl Validator {
     fn param(&mut self, name: &str, usage: ParamUse) -> Result<()> {
         check_name_len(name, "parameter name")?;
         if self.locals.iter().any(|l| l == name) {
-            return if usage == ParamUse::Object {
+            return if usage != ParamUse::Value {
                 Ok(())
             } else {
                 Err(Error::new(
@@ -117,7 +129,8 @@ impl Validator {
             };
         }
         match self.params.get(name) {
-            Some(prev) if *prev != usage => Err(Error::new(
+            Some(_) if usage == ParamUse::Any => Ok(()),
+            Some(prev) if *prev != usage && *prev != ParamUse::Any => Err(Error::new(
                 "invalid_param",
                 Phase::Validate,
                 format!("parameter `${name}` is used both as an object and as a value"),
@@ -222,6 +235,15 @@ impl Validator {
                 Ok(())
             }
             StmtKind::CancelSchedule(key) => self.expr(key),
+            StmtKind::Execute { action, args } => {
+                check_name_len(action, "action name")?;
+                unique_names(args.iter().map(|(n, _)| n), "parameter")?;
+                args.iter().try_for_each(|(_, arg)| match arg {
+                    Arg::Value(e) => self.expr(e),
+                    Arg::Object(t) => self.target(t),
+                    Arg::Param(p) => self.param(p, ParamUse::Any),
+                })
+            }
             StmtKind::ForEach { ty, var, group, body } => {
                 if let Some(ty) = ty {
                     check_name_len(ty, "type name")?;
