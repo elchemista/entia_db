@@ -516,7 +516,11 @@ pub(super) fn run_action<'a>(
             return fork_command(env, &text);
         }
         if show {
-            let output = db.read_db().as_ref().ok_or_else(closed)?.show(&text)?;
+            let output = db
+                .read_db()
+                .as_ref()
+                .ok_or_else(closed)?
+                .show(&text, to_params(params)?)?;
             return answer(env, db, &output);
         }
         if simulation {

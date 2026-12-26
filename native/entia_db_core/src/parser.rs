@@ -162,7 +162,7 @@ pub fn is_show(src: &str) -> bool {
 }
 
 /// `SHOW TYPES | EVENTS | ACTIONS | RULES | GROUPS | ACTORS`,
-/// `SHOW ACTOR nome[(chiave)]` e `TRACE evento`.
+/// `SHOW ACTOR nome`, `SHOW tipo(id)`, `SHOW tipo WHERE …` e `TRACE evento`.
 pub fn parse_show(src: &str) -> Result<Show> {
     let mut p = Parser::new(src, CURRENT)?;
     let show = if p.eat_kw("TRACE") {
@@ -170,32 +170,7 @@ pub fn parse_show(src: &str) -> Result<Show> {
         Show::Trace(p.event_name()?)
     } else {
         p.expect_kw("SHOW")?;
-        if p.eat_kw("ACTOR") {
-            let name = p.name("an actor name")?;
-            if *p.peek() == Tok::LParen {
-                p.next();
-                let key = p.literal_key()?;
-                p.expect(Tok::RParen)?;
-                Show::Instance(name, key)
-            } else {
-                Show::Actor(name)
-            }
-        } else {
-            let views = [
-                ("ACTORS", Show::Actors),
-                ("EVENTS", Show::Events),
-                ("ACTIONS", Show::Actions),
-                ("TYPES", Show::Types),
-                ("RULES", Show::Rules),
-                ("GROUPS", Show::Groups),
-            ];
-            match views.into_iter().find(|(kw, _)| p.eat_kw(kw)) {
-                Some((_, view)) => view,
-                None => {
-                    return Err(p.err("expected ACTORS, ACTOR name, EVENTS, ACTIONS, TYPES, RULES, GROUPS or FORKS"))
-                }
-            }
-        }
+        p.show()?
     };
     p.skip_semis();
     p.expect_eof()?;
@@ -1516,6 +1491,50 @@ impl Parser {
                 Err(self.err("expected an event name"))
             }
         }
+    }
+
+    fn show(&mut self) -> Result<Show> {
+        let views = [
+            ("ACTORS", Show::Actors),
+            ("EVENTS", Show::Events),
+            ("ACTIONS", Show::Actions),
+            ("TYPES", Show::Types),
+            ("RULES", Show::Rules),
+            ("GROUPS", Show::Groups),
+        ];
+        // Da sola è una parola del catalogo, con altre clausole è un tipo.
+        if matches!(self.peek_at(1), Tok::Eof | Tok::Semi) {
+            if let Some((_, view)) = views.into_iter().find(|(kw, _)| self.eat_kw(kw)) {
+                return Ok(view);
+            }
+        }
+        if self.at_kw("ACTOR") && matches!(self.peek_at(1), Tok::Ident(_)) && *self.peek_at(2) != Tok::LParen {
+            self.next();
+            return Ok(Show::Actor(self.name("an actor name")?));
+        }
+        if self.at_object() {
+            self.eat_kw("ACTOR");
+            let ty = self.name("an object type")?;
+            self.expect(Tok::LParen)?;
+            let id = self.expr()?;
+            self.expect(Tok::RParen)?;
+            let same = Expr::Bin(BinOp::Eq, Box::new(Expr::Id(Target::Row)), Box::new(id));
+            return Ok(Show::Object(Box::new(Select {
+                filter: Some(same),
+                ..Select::all(ty)
+            })));
+        }
+        if self.at_type() {
+            let start = self.i;
+            let select = self.select(&mut None, &mut None, Clauses::Delete)?;
+            // Un nome da solo è quasi sempre un elenco scritto male.
+            if self.i > start + 1 {
+                return Ok(Show::Found(select));
+            }
+            self.i = start;
+        }
+        Err(self
+            .err("expected ACTORS, ACTOR name, EVENTS, ACTIONS, TYPES, RULES, GROUPS, FORKS, type(id) or type WHERE …"))
     }
 
     fn sentence(&mut self, what: &str) -> Result<String> {

@@ -1,6 +1,6 @@
 //! Eventi dichiarati e `SHOW`: ciò che un agente può scoprire e usare.
 use super::*;
-use crate::ast::{ActorDoc, EventStmt, Reaction, Relation, Show, Stmt, StmtKind, Trigger};
+use crate::ast::{ActorDoc, EventStmt, Reaction, Relation, Select, Show, Stmt, StmtKind, Trigger};
 use std::collections::VecDeque;
 
 /// Campi di un evento: tipo del valore e se può mancare.
@@ -146,10 +146,86 @@ fn relation(r: &Relation) -> String {
     format!("RELATION {} {count} {}{by}", r.verb, r.to)
 }
 
+/// Oggetti elencati per ogni parte di una spiegazione.
+const LISTED: usize = 20;
+
+/// Un modo in cui un oggetto è collegato a quelli trovati.
+struct Link {
+    verb: String,
+    to: String,
+    inverse: bool,
+    label: String,
+    found: Vec<crate::Key>,
+}
+
+impl Link {
+    /// `esegue task(12), task(15)` oppure `magazziniere(7) lavora_per azienda`.
+    fn sentence(&self) -> String {
+        const NAMED: usize = 5;
+        let mut found: Vec<String> = self
+            .found
+            .iter()
+            .take(NAMED)
+            .map(|key| format!("{}({})", self.label, key_text(key)))
+            .collect();
+        if self.found.len() > NAMED {
+            found.push(format!("{} in all", self.found.len()));
+        }
+        let found = found.join(", ");
+        if self.inverse {
+            format!("{} {found}", self.verb)
+        } else {
+            format!("{found} {} {}", self.verb, self.to)
+        }
+    }
+}
+
+#[derive(Default)]
+struct Links {
+    related: BTreeMap<(String, crate::Key), Vec<Link>>,
+    /// Collegamenti già detti: due schede possono descrivere lo stesso campo.
+    said: BTreeSet<(String, crate::Key, crate::Key, String)>,
+    queries: Vec<String>,
+    asked: BTreeSet<String>,
+    actors: BTreeSet<String>,
+}
+
+impl Links {
+    fn add(&mut self, name: &str, key: crate::Key, link: Link, field: Option<&String>) {
+        let through = field
+            .cloned()
+            .unwrap_or_else(|| format!("\0{}\0{}", link.verb, link.inverse));
+        if !self
+            .said
+            .insert((name.to_string(), key.clone(), link.found[0].clone(), through))
+        {
+            return;
+        }
+        let links = self.related.entry((name.to_string(), key)).or_default();
+        match links
+            .iter_mut()
+            .find(|l| l.verb == link.verb && l.to == link.to && l.inverse == link.inverse && l.label == link.label)
+        {
+            Some(same) => same.found.extend(link.found),
+            None => links.push(link),
+        }
+    }
+
+    fn query(&mut self, command: String, about: &str) {
+        if self.asked.insert(command.clone()) {
+            self.queries.push(format!("{command}  {about}"));
+        }
+    }
+}
+
 impl Database {
     /// `SHOW …` e `TRACE evento`. La risposta è sempre testo EAL.
-    pub fn show(&self, text: &str) -> Result<Output> {
-        let text = match parser::parse_show(text)? {
+    pub fn show(&self, text: &str, params: Params) -> Result<Output> {
+        let show = parser::parse_show(text)?;
+        if !params.is_empty() && !matches!(show, Show::Object(_) | Show::Found(_)) {
+            return Err(fail("invalid_param", "this SHOW takes no parameters"));
+        }
+        let text = match show {
             Show::Types => self.show_types(),
             Show::Events => self.show_events(),
             Show::Actions => self.show_actions(),
@@ -157,7 +233,11 @@ impl Database {
             Show::Groups => self.show_groups(),
             Show::Actors => self.show_actors(),
             Show::Actor(name) => self.show_actor(&name)?,
-            Show::Instance(name, key) => self.show_instance(&name, key)?,
+            Show::Object(mut select) => {
+                select.ty = self.actor_type(&select.ty).to_string();
+                self.explain(select, params, true)?
+            }
+            Show::Found(select) => self.explain(select, params, false)?,
             Show::Trace(event) => self.trace(&event),
         };
         Ok(Output::Value(Value::Str(text.into())))
@@ -389,77 +469,195 @@ impl Database {
         Ok(lines.join("\n"))
     }
 
-    /// Le relazioni di un attore vero, seguite nei dati.
-    fn show_instance(&self, name: &str, key: crate::Key) -> Result<String> {
-        /// Oltre, si indica la query che li legge tutti.
-        const LISTED: usize = 20;
-        let doc = self
-            .behavior
-            .described
-            .get(name)
-            .ok_or_else(|| fail("not_found", format!("actor `{name}` is not described")))?;
-        // Lo stato può stare in un tipo con un altro nome.
-        let object = |actor: &str, key: crate::Key| {
-            let state = self.views.actors.get(actor).and_then(|def| def.state.first());
-            Identity::new(state.map_or(actor, String::as_str), key)
-        };
-        let me = object(name, key.clone());
-        let row = self
-            .row(&me)
-            .ok_or_else(|| fail("not_found", format!("object {me} does not exist")))?;
-        let literal = key_text(&key);
-        let mut lines = vec![format!("SHOW ACTOR {name}({literal})  {}", note(&doc.text))];
-        for r in &doc.relations {
-            let there = object(&r.to, key.clone()).ty;
-            let (found, all): (Vec<crate::Key>, String) = match &r.by {
-                Some(field) if !r.many => {
-                    let to = row.fields.get(field).and_then(|v| crate::Key::from_value(v).ok());
-                    (to.into_iter().collect(), String::new())
-                }
-                Some(field) => {
-                    let ids = self.views.index_set(there.as_str(), field, &key.to_value());
-                    let Some(ids) = ids else {
-                        lines.push(format!(
-                            "GET {there} SCAN WHERE {field} = {}  {}",
-                            key.to_value(),
-                            note(&format!("{}: no index on {field}", r.verb))
-                        ));
-                        continue;
-                    };
-                    let all = format!("GET {there} WHERE {field} = {literal}");
-                    (ids.into_iter().flatten().map(|id| id.id.clone()).collect(), all)
-                }
-                None => {
-                    // `LINK me TO altro AS verbo`.
-                    let found = row
-                        .groups
-                        .iter()
-                        .filter_map(|g| crate::relation::reverse(g, &me).map(|(other, _)| (g, other)))
-                        .filter(|(g, other)| other.ty == there && **g == crate::relation::edge(other, &r.verb, true))
-                        .map(|(_, other)| other.id)
-                        .collect();
-                    (found, String::new())
-                }
-            };
-            if found.is_empty() {
-                lines.push(note(&format!("{} {}: none", r.verb, r.to)));
+    /// Oggetto che rappresenta un attore: lo stato può avere un altro tipo.
+    fn actor_type<'n>(&'n self, actor: &'n str) -> &'n str {
+        let state = self.views.actors.get(actor).and_then(|def| def.state.first());
+        state.map_or(actor, String::as_str)
+    }
+
+    /// Il comando che apre un oggetto collegato.
+    fn open_command(&self, name: &str, key: &crate::Key) -> String {
+        let id = key_text(key);
+        if self.behavior.described.contains_key(name) {
+            format!("SHOW ACTOR {name}({id})")
+        } else {
+            format!("GET {}({id})", self.actor_type(name))
+        }
+    }
+
+    /// Spiega gli oggetti trovati da una query: a chi sono collegati, un
+    /// livello soltanto, e a cosa rispondono gli attori coinvolti.
+    fn explain(&self, select: Box<Select>, params: Params, single: bool) -> Result<String> {
+        let ty = select.ty.clone();
+        let found = self.find(select, params)?;
+        // Un attore con lo stato in un altro tipo si cerca con quel tipo.
+        let of_type = |name: &str| self.actor_type(name) == ty;
+        if found.is_empty() {
+            if single {
+                return Err(fail("not_found", format!("no such {ty}")));
             }
-            for id in found.iter().take(LISTED) {
-                let id = key_text(id);
-                // Un oggetto senza scheda si legge e basta.
-                let open = if self.behavior.described.contains_key(&r.to) {
-                    format!("SHOW ACTOR {}({id})", r.to)
-                } else {
-                    format!("GET {there}({id})")
-                };
-                lines.push(format!("{open}  {}", note(&r.verb)));
-            }
-            if found.len() > LISTED {
-                let rest = note(&format!("{} {}: {} in all", r.verb, r.to, found.len()));
-                lines.push(if all.is_empty() { rest } else { format!("{all}  {rest}") });
+            return Ok(note(&format!("no {ty} found")));
+        }
+        let mut lines = Vec::new();
+        if !single {
+            lines.push(note(&format!("{} {ty} found", found.len())));
+        }
+        let names: Vec<&String> = self.behavior.described.keys().filter(|name| of_type(name)).collect();
+        let label = names.first().map_or(ty.as_str(), |name| name.as_str());
+        for (id, _) in found.iter().take(LISTED) {
+            lines.push(self.open_command(label, &id.id));
+        }
+
+        let mut links = Links::default();
+        for (actor, doc) in &self.behavior.described {
+            for r in &doc.relations {
+                if of_type(actor) {
+                    self.follow(&found, actor, r, false, &mut links);
+                }
+                if of_type(&r.to) {
+                    self.follow(&found, actor, r, true, &mut links);
+                }
             }
         }
+        if !links.related.is_empty() || !links.queries.is_empty() {
+            lines.push(String::new());
+            lines.push(note("related"));
+        }
+        for ((name, key), about) in links.related.iter().take(LISTED) {
+            let about: Vec<String> = about.iter().map(Link::sentence).collect();
+            let command = self.open_command(name, key);
+            lines.push(format!("{command}  {}", note(&about.join("; "))));
+        }
+        if links.related.len() > LISTED {
+            lines.push(note(&format!("{} related in all", links.related.len())));
+        }
+        let queries = links.queries.len();
+        lines.extend(links.queries.into_iter().take(LISTED));
+        if queries > LISTED {
+            lines.push(note(&format!("{queries} more queries like these in all")));
+        }
+
+        let involved: BTreeSet<&str> = names
+            .iter()
+            .map(|name| name.as_str())
+            .chain(links.actors.iter().map(String::as_str))
+            .collect();
+        let effects: Vec<String> = involved
+            .iter()
+            .filter_map(|name| Some((name, self.behavior.described.get(*name)?)))
+            .flat_map(|(name, doc)| doc.reactions.iter().map(move |r| format!("ACTOR {name} {}", effect(r))))
+            .collect();
+        if !effects.is_empty() {
+            lines.push(String::new());
+            lines.push(note("what can happen"));
+            lines.extend(effects);
+        }
+        if involved.is_empty() {
+            lines.push(String::new());
+            lines.push(note(&format!("no actor describes a relation with {ty}")));
+        }
         Ok(lines.join("\n"))
+    }
+
+    fn find(&self, select: Box<Select>, params: Params) -> Result<Vec<(Identity, Arc<crate::value::Fields>)>> {
+        let ty = select.ty.clone();
+        let plan = self.prepare(Action {
+            mode: Mode::Execute,
+            atomic: false,
+            relaxed: false,
+            stmts: vec![Stmt {
+                kind: StmtKind::Find { select, fields: None },
+                loc: Default::default(),
+            }],
+        })?;
+        match self.propose(&plan, params, &Grants::default())? {
+            Proposal::Done(Outcome {
+                output: Output::Rows(rows),
+                ..
+            }) => Ok(rows
+                .into_iter()
+                .map(|(key, fields)| (Identity::new(ty.as_str(), key), fields))
+                .collect()),
+            _ => Err(fail("invalid_param", "expected a query")),
+        }
+    }
+
+    /// Segue una relazione dagli oggetti trovati. `inverse`: gli oggetti
+    /// sono quelli a cui la relazione punta.
+    fn follow(
+        &self,
+        found: &[(Identity, Arc<crate::value::Fields>)],
+        actor: &str,
+        r: &Relation,
+        inverse: bool,
+        links: &mut Links,
+    ) {
+        let other = if inverse { actor } else { r.to.as_str() };
+        let there = self.actor_type(other);
+        let link = |id: &Identity| Link {
+            verb: r.verb.clone(),
+            to: r.to.clone(),
+            inverse,
+            found: vec![id.id.clone()],
+            label: if inverse { r.to.clone() } else { actor.to_string() },
+        };
+        links.actors.insert(other.to_string());
+        let Some(field) = &r.by else {
+            for (id, _) in found {
+                let Some(row) = self.object(id) else { continue };
+                for group in &row.groups {
+                    let Some((to, _)) = crate::relation::reverse(group, id) else {
+                        continue;
+                    };
+                    if to.ty == *there && *group == crate::relation::edge(&to, &r.verb, !inverse) {
+                        links.add(other, to.id, link(id), None);
+                    }
+                }
+            }
+            return;
+        };
+        // Il campo sta da una parte sola: con `ONE` nell'attore, con `MANY`
+        // nell'altro.
+        if r.many == inverse {
+            for (id, fields) in found {
+                if let Some(key) = fields.get(field).and_then(|v| crate::Key::from_value(v).ok()) {
+                    links.add(other, key, link(id), Some(field));
+                }
+            }
+            return;
+        }
+        let pointing: Vec<_> = found
+            .iter()
+            .map(|(id, _)| (id, self.views.index_set(there, field, &id.id.to_value())))
+            .collect();
+        let total: usize = pointing.iter().filter_map(|(_, ids)| (*ids)?).map(Members::len).sum();
+        for (id, ids) in pointing {
+            let key = key_text(&id.id);
+            let sentence = |count: &str| {
+                let me = format!("{}({key})", if inverse { &r.to } else { actor });
+                note(&if inverse {
+                    format!("{count}{other} {} {me}", r.verb)
+                } else {
+                    format!("{me} {} {count}{other}", r.verb)
+                })
+            };
+            match ids {
+                None => {
+                    let line = format!("GET {there} SCAN WHERE {field} = {key}");
+                    links.query(line, &sentence(""));
+                }
+                Some(None) => {}
+                Some(Some(ids)) if total <= LISTED => {
+                    for to in ids {
+                        links.add(other, to.id.clone(), link(id), Some(field));
+                    }
+                }
+                Some(Some(ids)) => {
+                    let line = format!("GET {there} WHERE {field} = {key}");
+                    links.query(line, &sentence(&format!("{} ", ids.len())));
+                }
+            }
+        }
     }
 
     /// Segue un evento da un attore all'altro. Ogni risposta compare una volta.

@@ -60,7 +60,7 @@ fn define(db: &mut Database, name: &str, source: &str) {
 }
 
 fn ids(db: &Database) -> Vec<Identity> {
-    let Output::Value(Value::Str(types)) = db.show("SHOW TYPES").unwrap() else {
+    let Output::Value(Value::Str(types)) = db.show("SHOW TYPES", Params::new()).unwrap() else {
         panic!("expected text")
     };
     let mut out = Vec::new();

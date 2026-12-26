@@ -419,7 +419,10 @@ pub enum Show {
     Groups,
     Actors,
     Actor(String),
-    Instance(String, crate::value::Key),
+    /// `SHOW tipo(id)` e `SHOW ACTOR nome(id)`: la query che lo trova.
+    Object(Box<Select>),
+    /// `SHOW tipo WHERE …`, con le clausole di `GET`.
+    Found(Box<Select>),
     Trace(String),
 }
 

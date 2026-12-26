@@ -30,7 +30,7 @@ defmodule EntiaDB.Fork do
         with :ok <- drop(db, name), do: done(db, :ok)
 
       :list ->
-        with {:ok, forks} <- list(db), do: done(db, Enum.map(forks, &describe/1))
+        with {:ok, forks} <- list(db), do: done(db, describe(forks))
     end
   end
 
@@ -38,9 +38,18 @@ defmodule EntiaDB.Fork do
     with {:ok, %{revision: revision}} <- DB.info(db), do: {:ok, result, revision}
   end
 
-  defp describe(fork), do: Map.new(fork, fn {k, v} -> {to_string(k), to_string_atom(v)} end)
-  defp to_string_atom(v) when is_boolean(v) or not is_atom(v), do: v
-  defp to_string_atom(v), do: Atom.to_string(v)
+  # Come gli altri `SHOW`: ogni riga è un comando che apre quel fork.
+  defp describe([]), do: "-- no forks"
+
+  defp describe(forks) do
+    width = forks |> Enum.map(&String.length(&1.name)) |> Enum.max()
+
+    Enum.map_join(forks, "\n", fn fork ->
+      about = if fork.open, do: "#{fork.objects} objects", else: "saved, opens on first use"
+      gap = String.duplicate(" ", width - String.length(fork.name))
+      "IN FORK #{fork.name} SHOW TYPES#{gap}  -- #{fork.mode}, #{about}"
+    end)
+  end
 
   # ---- Lifecycle -------------------------------------------------------
 

@@ -610,7 +610,7 @@ impl Database {
             return self.catalog_text(text);
         }
         if parser::is_show(text) {
-            return Ok(self.answer(self.show(text)?));
+            return Ok(self.answer(self.show(text, params)?));
         }
         if parser::is_simulation(text) {
             let mut fork = self.virtual_fork()?;

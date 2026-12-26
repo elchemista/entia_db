@@ -22,7 +22,7 @@ fn fails(db: &mut Database, text: &str, code: &str, hint: &str) {
 }
 
 fn show(db: &Database, what: &str) -> String {
-    match db.show(what).unwrap_or_else(|e| panic!("{what}: {e}")) {
+    match db.show(what, Params::new()).unwrap_or_else(|e| panic!("{what}: {e}")) {
         Output::Value(Value::Str(text)) => text.to_string(),
         other => panic!("expected text, got {other:?}"),
     }
@@ -379,7 +379,7 @@ fn an_agent_walks_from_actor_to_actor() {
     );
     let before = show(&db, "SHOW ACTOR magazziniere(7)");
     assert!(
-        before.contains("GET task SCAN WHERE magazziniere_id = 7  -- esegue: no index"),
+        before.contains("GET task SCAN WHERE magazziniere_id = 7  -- magazziniere(7) esegue task"),
         "{before}"
     );
     for (ty, field) in [("task", "magazziniere_id"), ("magazziniere", "azienda_id")] {
@@ -391,22 +391,35 @@ fn an_agent_walks_from_actor_to_actor() {
         ]))
         .unwrap();
     }
+    let one = show(&db, "SHOW ACTOR magazziniere(7)");
     assert_eq!(
-        show(&db, "SHOW ACTOR magazziniere(7)"),
-        "SHOW ACTOR magazziniere(7)  -- Prepara gli ordini\n\
-         SHOW ACTOR azienda(3)  -- lavora_per\n\
-         GET task(12)  -- esegue\n\
-         GET task(15)  -- esegue\n\
-         GET carrello(1)  -- usa"
+        one,
+        r#"SHOW ACTOR magazziniere(7)
+
+-- related
+SHOW ACTOR azienda(3)  -- impiega magazziniere(7)
+GET carrello(1)  -- magazziniere(7) usa carrello
+GET task(12)  -- magazziniere(7) esegue task
+GET task(15)  -- magazziniere(7) esegue task
+
+-- what can happen
+ACTOR azienda ON ordine_ricevuto EFFECT "crea un task e lo assegna" THEN task_assegnato TO magazziniere
+ACTOR azienda ON task_completato EFFECT "chiude l'ordine"
+ACTOR magazziniere ON task_assegnato EFFECT "prepara la merce" THEN task_completato TO azienda, merce_pronta"#
     );
+    assert_eq!(show(&db, "SHOW magazziniere(7)"), one);
     // Ogni riga è un comando valido.
     for from in [
         "SHOW ACTOR magazziniere(7)",
         "SHOW ACTOR azienda(3)",
+        "SHOW task LIMIT 9",
         "SHOW ACTORS",
         "SHOW TYPES",
     ] {
-        for line in show(&db, from).lines().filter(|l| !l.starts_with("--")) {
+        for line in show(&db, from)
+            .lines()
+            .filter(|l| l.starts_with("SHOW") || l.starts_with("GET"))
+        {
             db.execute_text(line, Params::new())
                 .unwrap_or_else(|e| panic!("{line}: {e}"));
         }
@@ -416,11 +429,9 @@ fn an_agent_walks_from_actor_to_actor() {
         .collect();
     run(&mut db, &format!("ATOMIC {many} END"));
     let card = show(&db, "SHOW ACTOR magazziniere(7)");
-    assert!(
-        card.contains("GET task WHERE magazziniere_id = 7  -- esegue task: 62 in all"),
-        "{card}"
-    );
-    fails(&mut db, "SHOW ACTOR magazziniere(99)", "not_found", "does not exist");
+    let line = "GET task WHERE magazziniere_id = 7  -- magazziniere(7) esegue 62 task";
+    assert!(card.contains(line), "{card}");
+    fails(&mut db, "SHOW ACTOR magazziniere(99)", "not_found", "no such");
 }
 
 #[test]
@@ -458,4 +469,63 @@ fn wrong_descriptions_are_rejected() {
         "DESCRIBE ACTOR a \"dice \\\"s\u{ec}\\\" \\\\ e\\nva\"\n  ON \"due parole\" EFFECT \"\u{1F69A} parte\"\nEND";
     run(&mut db, text);
     assert_eq!(show(&db, "SHOW ACTOR a"), text.to_string());
+}
+
+/// `SHOW` accetta le clausole di `GET` e raggruppa ciò che trova.
+#[test]
+fn a_search_is_explained() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = warehouse(&dir);
+    let tasks: String = (1..=30)
+        .map(|i| {
+            let late = if i % 10 == 0 { "ritardo" } else { "ok" };
+            format!(
+                "CREATE task({i}) WITH magazziniere_id = {}, stato = \"{late}\" ",
+                7 + i % 20 / 10
+            )
+        })
+        .collect();
+    run(
+        &mut db,
+        &format!("ATOMIC {tasks} CREATE task(99) WITH stato = \"solo\" END"),
+    );
+    assert_eq!(
+        show(&db, "SHOW task SCAN WHERE stato = \"ritardo\""),
+        r#"-- 3 task found
+GET task(10)
+GET task(20)
+GET task(30)
+
+-- related
+SHOW ACTOR magazziniere(7)  -- esegue task(20)
+SHOW ACTOR magazziniere(8)  -- esegue task(10), task(30)
+
+-- what can happen
+ACTOR magazziniere ON task_assegnato EFFECT "prepara la merce" THEN task_completato TO azienda, merce_pronta"#
+    );
+    let all = show(&db, "SHOW task LIMIT 30");
+    assert!(all.starts_with("-- 30 task found\n"), "{all}");
+    assert!(all.contains("19 in all") && all.contains("11 in all"), "{all}");
+    assert_eq!(all.lines().filter(|l| l.starts_with("GET task(")).count(), 20);
+    // Con parametri, e gli stessi errori di GET.
+    let text = "SHOW task SCAN WHERE stato = $s";
+    let param = |s: &str| params(vec![("s", Param::Value(Value::str(s)))]);
+    let out = db.execute_text(text, param("ritardo")).unwrap();
+    assert!(matches!(out.output, Output::Value(Value::Str(t)) if t.starts_with("-- 3 task found")));
+    let out = db.execute_text(text, param("mai")).unwrap();
+    assert_eq!(out.output, Output::Value(Value::str("-- no task found")));
+    fails(&mut db, "SHOW task WHERE stato = \"x\"", "index_required", "SCAN");
+    fails(
+        &mut db,
+        "SHOW task WEHRE stato = 1",
+        "syntax_error",
+        "did you mean `WHERE`",
+    );
+    fails(&mut db, "SHOW task", "syntax_error", "type WHERE");
+    let e = db.execute_text("SHOW ACTORS", param("x")).unwrap_err();
+    assert_eq!(e.code, "invalid_param");
+    // Un tipo di cui nessuno parla, e uno che si chiama come un elenco.
+    run(&mut db, "CREATE rules(1) WITH n = 1");
+    assert!(show(&db, "SHOW rules(1)").contains("-- no actor describes a relation with rules"));
+    assert!(show(&db, "SHOW rules WHERE id = 1").starts_with("-- 1 rules found"));
 }

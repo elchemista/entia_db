@@ -165,5 +165,8 @@ defmodule EntiaDB.SimulateTest do
     assert {:ok, :ok, _} = DB.execute(db, shown)
 
     assert {:ok, "ACTOR clerk ON ship_order EFFECT" <> _, _} = DB.execute(db, "TRACE ship_order")
+
+    assert {:ok, "-- 1 order found" <> _, _} =
+             DB.execute(db, "SHOW order SCAN WHERE total > $min", min: 15)
   end
 end

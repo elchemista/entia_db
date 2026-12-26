@@ -465,7 +465,8 @@ a comment tells what each one is.
 | --- | --- |
 | `SHOW ACTORS` | one `SHOW ACTOR name` per actor |
 | `SHOW ACTOR worker` | its `DESCRIBE ACTOR … END`, ready to edit and send back. Comments add what other actors say: who causes each event, their relations with it, and events nobody answers |
-| `SHOW ACTOR worker(7)` | the related actors and objects of that instance, as commands |
+| `SHOW worker(7)` | what that object is related to, and what can happen to it |
+| `SHOW task WHERE …` | the same for everything a search finds |
 | `TRACE order_received` | every answer in order, from actor to actor |
 | `SHOW EVENTS` | `DEFINE EVENT` or `EMIT`, with who answers |
 | `SHOW ACTIONS` | how to call each registered action |
@@ -479,8 +480,28 @@ ACTOR worker ON task_assigned EFFECT "prepares the goods" THEN task_done TO comp
 ACTOR company ON task_done EFFECT "closes the order"
 ```
 
-`SHOW ACTOR worker(7)` lists up to 20 objects per relation, then the query that
-reads them all. Fields of a type without a schema are deduced from its first 100
+`SHOW` accepts a type with the clauses of `GET`. `GET` returns the data, `SHOW`
+explains them: who is related to the objects found, grouped, and the events those
+actors answer.
+
+```text
+> SHOW task WHERE state = "late"
+-- 3 task found
+GET task(10)
+GET task(20)
+GET task(30)
+
+-- related
+SHOW ACTOR worker(7)  -- performs task(20)
+SHOW ACTOR worker(8)  -- performs task(10), task(30)
+
+-- what can happen
+ACTOR worker ON task_assigned EFFECT "prepares the goods" THEN task_done TO company
+```
+
+It follows one level of relations. Run one of the lines to go further. Relations
+come from the descriptions, in both directions, so `task` needs none of its own.
+Each part lists up to 20 lines, then a count or the query that reads them all. Fields of a type without a schema are deduced from its first 100
 objects.
 
 **Budgets.** Besides the limits below, one action (with the rules it fires)

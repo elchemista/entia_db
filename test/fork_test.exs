@@ -43,14 +43,13 @@ defmodule EntiaDB.ForkTest do
   end
 
   test "SHOW FORKS and DB.forks list memory and saved forks", %{db: db} do
-    assert [] == eal!(db, "SHOW FORKS")
+    assert "-- no forks" == eal!(db, "SHOW FORKS")
     eal!(db, "FORK b PERSIST")
     eal!(db, "FORK a")
 
-    assert [
-             %{"name" => "a", "mode" => "memory", "open" => true, "objects" => 2},
-             %{"name" => "b", "mode" => "persistent", "open" => true}
-           ] = eal!(db, "SHOW FORKS")
+    assert eal!(db, "SHOW FORKS") ==
+             "IN FORK a SHOW TYPES  -- memory, 2 objects\n" <>
+               "IN FORK b SHOW TYPES  -- persistent, 2 objects"
 
     assert {:ok, [%{name: "a", mode: :memory}, %{name: "b", mode: :persistent}]} = DB.forks(db)
     assert :already_exists == code(db, "FORK a PERSIST")
