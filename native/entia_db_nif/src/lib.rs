@@ -41,7 +41,7 @@ mod atoms {
         get, fetch, fields, info, read, id, identity, revision, version, projection, instance, db_id,
         log_start, history_capacity, history_count, objects, subscriptions, closed, result, changes, events, before, after,
         params, value, all, unknown, group, groups, mode, validate, simulate, rule, depth, fired,
-        any, steps, schedules, action, target, cancel, failed,
+        any, steps, fork, create, run, drop, list, schedules, action, target, cancel, failed,
         execute_mode = "execute"
     }
 }
@@ -138,9 +138,21 @@ fn open<'a>(env: Env<'a>, path: Term<'a>, opts: Term<'a>) -> Term<'a> {
 #[rustler::nif(schedule = "DirtyCpu")]
 fn fork(env: Env, db: ResourceArc<DbResource>) -> Term {
     let result = (|| {
-        // Il catalogo del fork viene letto da redb. Attendere anche la
-        // pubblicazione in RAM impedisce di mescolare revisioni diverse.
-        let forked = Session::new(env, &db).parts().0.as_ref().ok_or_else(closed)?.fork()?;
+        // Il catalogo si legge da redb a una revisione pubblicata. Gli oggetti
+        // si copiano a fette, senza fermare chi scrive.
+        let mut snapshot = Session::new(env, &db)
+            .parts()
+            .0
+            .as_ref()
+            .ok_or_else(closed)?
+            .begin_fork()?;
+        loop {
+            db.yield_to_writers();
+            if !snapshot.advance(db.read_db().as_ref().ok_or_else(closed)?)? {
+                break;
+            }
+        }
+        let forked = snapshot.finish()?;
         Ok((
             atoms::ok(),
             new_resource(

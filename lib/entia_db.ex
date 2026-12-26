@@ -98,6 +98,7 @@ defmodule EntiaDB do
     with {:ok, runtime} <- checked(fn -> Keyword.validate!(runtime, [:workers, :batch_size]) end),
          {:ok, db} <- path |> to_string() |> Native.open(opts) |> wrap(),
          :ok <- configure_runtime(db, runtime) do
+      EntiaDB.Runtime.remember(db, to_string(path), Enum.to_list(opts) ++ [runtime: runtime])
       warn_discarded(db, path)
       config = if policies == [], do: :ok, else: command(db, {:policies, policies})
 
@@ -114,9 +115,10 @@ defmodule EntiaDB do
 
   @doc """
   Isolated copy of the current state, in RAM only: objects, groups, indexes,
-  rules, actions and actors at the current revision. Actions on the fork leave
-  `db` alone and write nothing to disk. Use it like any database and discard it
-  with `close/1`, for example to compare strategies before running one for real.
+  rules, actions and actors at the current revision. It is a separate database
+  with its own processes: neither affects the other. Commits on `db` continue
+  during the copy. Use it like any database and discard it with `close/1`, for
+  example to compare strategies before running one for real.
 
       {:ok, trial} = EntiaDB.fork(db)
       {:ok, _, _} = EntiaDB.execute(trial, :attack, ship: ship)
@@ -130,6 +132,41 @@ defmodule EntiaDB do
       start_instance(forked)
     end
   end
+
+  @doc """
+  Creates a named fork and returns its database, like `FORK name` in EAL.
+
+  The fork is a separate database owned by its own process. It starts from a
+  snapshot of `db` and never sees later changes. By default it lives in RAM until
+  `drop_fork/2` or until `db` is closed. With `persist: true` it is saved in
+  `PATH.forks/name.redb` and is available again after a restart. A saved fork does
+  not include `:memory` objects.
+
+      {:ok, trial} = EntiaDB.fork(db, :trial, persist: true)
+      {:ok, _, _} = EntiaDB.execute(db, "IN FORK trial DELETE order SCAN WHERE total < 25")
+      {:ok, [%{name: "trial", mode: :persistent}]} = EntiaDB.forks(db)
+      :ok = EntiaDB.drop_fork(db, :trial)
+  """
+  @spec fork(db(), atom() | String.t(), keyword()) :: {:ok, db()} | {:error, Error.t()}
+  def fork(db, name, opts \\ []) do
+    with {:ok, opts} <- checked(fn -> Keyword.validate!(opts, persist: false) end),
+         do: EntiaDB.Fork.create(db, name, opts)
+  end
+
+  @doc "The database of a named fork. A saved fork is opened on first use."
+  @spec get_fork(db(), atom() | String.t()) :: {:ok, db()} | {:error, Error.t()}
+  defdelegate get_fork(db, name), to: EntiaDB.Fork, as: :get
+
+  @doc """
+  Named forks, open or saved: `name`, `mode` (`:memory` or `:persistent`),
+  `open`, and for open ones `objects` and `revision`.
+  """
+  @spec forks(db()) :: {:ok, [map()]} | {:error, Error.t()}
+  defdelegate forks(db), to: EntiaDB.Fork, as: :list
+
+  @doc "Closes a named fork and deletes its file, if it has one."
+  @spec drop_fork(db(), atom() | String.t()) :: :ok | {:error, Error.t()}
+  defdelegate drop_fork(db, name), to: EntiaDB.Fork, as: :drop
 
   defp warn_discarded(db, path) do
     with {:ok, %{wal_discarded_bytes: bytes}} when bytes > 0 <- metrics(db) do
@@ -155,6 +192,9 @@ defmodule EntiaDB do
   """
   @spec close(db()) :: :ok | {:error, Error.t()}
   def close(db) do
+    with {:ok, instance} <- Native.execute(db, :instance, nil),
+         do: EntiaDB.Fork.close_all(instance)
+
     EntiaDB.Service.forget(db)
 
     case Native.close(db) do
@@ -470,6 +510,9 @@ defmodule EntiaDB do
 
       {:ok, result, revision} ->
         {:ok, result, revision}
+
+      {:fork, command} ->
+        EntiaDB.Fork.command(db, command, params)
 
       other ->
         wrap(other)
@@ -1395,21 +1438,7 @@ defmodule EntiaDB do
   @spec rules(db()) :: {:ok, [String.t()]} | {:error, Error.t()}
   def rules(db), do: read(db, {:rules})
 
-  # `EXECUTE name` alone takes its parameters from the call. With `WITH` it is a
-  # statement like any other.
-  defp normalize(action) when is_binary(action) do
-    case Regex.run(~r/\A\s*(?:(SIMULATE|VALIDATE)\s+)?EXECUTE\s+([^\s;]+)[\s;]*\z/i, action) do
-      [_, "", name] ->
-        {:registered, name, :execute}
-
-      [_, mode, name] ->
-        {:registered, name, mode |> String.downcase() |> String.to_existing_atom()}
-
-      nil ->
-        action
-    end
-  end
-
+  defp normalize(action) when is_binary(action), do: action
   defp normalize(action) when is_atom(action), do: {:registered, action, :execute}
   defp normalize(action) when is_reference(action), do: action
   defp normalize({:eal, _version, _body} = ast), do: ast

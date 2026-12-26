@@ -5,8 +5,11 @@
 - **[Simulated sequences](docs/actions.md#try-several-steps).** `SIMULATE DO … END`
   runs several steps in memory, with rules and events, and returns the result and
   changes of each. It is a virtual fork: it stores only touched objects, sees the
-  state from when it started and does not stop writers. `FORK name` keeps one
-  open for `IN FORK name DO … END`, until `DROP FORK name`.
+  state from when it started and does not stop writers.
+- **[Named forks](docs/actions.md#work-on-a-fork).** `FORK name` takes a snapshot
+  into a separate database with its own processes, in RAM or saved with
+  `PERSIST`. Use it with `IN FORK name …`, list with `SHOW FORKS` or `DB.forks/1`,
+  remove with `DROP FORK name`. Snapshots no longer stop writers.
   `SIMULATE` and `DB.explain/3` also list `schedules`.
 - **Catalog for agents.** `DEFINE EVENT` declares and checks event fields, and
   `DEFINE EVENTS STRICT` rejects unknown names. `SHOW` lists types, events,

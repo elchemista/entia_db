@@ -1,6 +1,7 @@
-//! Fork virtuali: `SIMULATE DO … END`, `FORK nome` e `IN FORK nome DO … END`.
+//! Fork virtuali, per `SIMULATE DO … END` e per copiare lo stato in un
+//! database separato.
 //!
-//! Un fork tiene in memoria solo gli oggetti che modifica e legge gli altri
+//! Un fork virtuale tiene in memoria solo gli oggetti che modifica e legge gli altri
 //! dal database con accesso condiviso, a piccole fette: chi scrive passa fra
 //! una e l'altra. Vede sempre lo stato di quando è nato: ogni commit consegna ai
 //! fork aperti il valore precedente degli oggetti che cambia ([`Past`]).
@@ -8,16 +9,8 @@ use super::*;
 use crate::exec::{Fired, Planned, Scans};
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicI64, AtomicUsize};
 use std::sync::{Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
-
-/// Oltre questo tempo una sequenza si interrompe.
-const MAX_TIME: Duration = Duration::from_secs(10);
-/// Fork con nome aperti insieme.
-const MAX_FORKS: usize = 32;
-/// Un fork con nome dimenticato si chiude da solo.
-const IDLE_MS: i64 = 15 * 60_000;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -101,8 +94,6 @@ type Replaced = (Option<Record>, BTreeSet<Group>);
 #[derive(Default)]
 struct Past {
     changed: Mutex<HashMap<Identity, Replaced>>,
-    used: AtomicI64,
-    objects: AtomicUsize,
 }
 
 impl Past {
@@ -156,36 +147,18 @@ impl Fork {
         self.overlay
             .extend(&preview.changes, &preview.edits, preview.deleted.iter(), &db.views);
         self.net.add(&preview.changes);
-        self.past.objects.store(self.net.0.len(), Ordering::Relaxed);
     }
 }
 
-struct Named {
-    past: Arc<Past>,
-    fork: Arc<Mutex<Fork>>,
-}
-
+/// Fork virtuali aperti, a cui consegnare i valori sostituiti.
 #[derive(Default)]
-pub(super) struct Forks {
-    open: Vec<Weak<Past>>,
-    named: BTreeMap<String, Named>,
-}
+pub(super) struct Forks(Vec<Weak<Past>>);
 
 impl Forks {
-    fn sweep(&mut self) {
-        let oldest = actors::now() - IDLE_MS;
-        self.named
-            .retain(|_, fork| Arc::strong_count(&fork.fork) > 1 || fork.past.used.load(Ordering::Relaxed) >= oldest);
-        self.open.retain(|past| past.strong_count() > 0);
-    }
-
     /// Prima della pubblicazione: senza fork aperti non costa nulla.
     pub(super) fn record(&mut self, changes: &[Change]) {
-        if self.open.is_empty() {
-            return;
-        }
-        self.sweep();
-        for past in self.open.iter().filter_map(Weak::upgrade) {
+        self.0.retain(|past| past.strong_count() > 0);
+        for past in self.0.iter().filter_map(Weak::upgrade) {
             past.record(changes);
         }
     }
@@ -202,11 +175,8 @@ enum Unit<'a> {
 
 /// Esegue un'unità. Una lettura lunga si interrompe spesso: fra una ripresa e
 /// l'altra il database è libero per chi scrive.
-fn run_unit(fork: &mut Fork, unit: &Unit<'_>, started: Instant, lend: Lend<'_>) -> Result<Preview> {
+fn run_unit(fork: &mut Fork, unit: &Unit<'_>, lend: Lend<'_>) -> Result<Preview> {
     loop {
-        if started.elapsed() > MAX_TIME {
-            return Err(fail("limit_exceeded", "the simulation takes too long"));
-        }
         let mut out = None;
         lend(&mut |db| out = Some(db.fork_unit(fork, unit)))?;
         match out {
@@ -220,8 +190,8 @@ fn run_unit(fork: &mut Fork, unit: &Unit<'_>, started: Instant, lend: Lend<'_>) 
     }
 }
 
-fn run_step(fork: &mut Fork, unit: Unit<'_>, started: Instant, lend: Lend<'_>) -> Result<Step> {
-    let preview = run_unit(fork, &unit, started, lend)?;
+fn run_step(fork: &mut Fork, unit: Unit<'_>, lend: Lend<'_>) -> Result<Step> {
+    let preview = run_unit(fork, &unit, lend)?;
     let mut changes = Net::default();
     changes.add(&preview.changes);
     let mut events = preview.events;
@@ -230,13 +200,13 @@ fn run_step(fork: &mut Fork, unit: Unit<'_>, started: Instant, lend: Lend<'_>) -
     // Le regole `AFTER COMMIT` partono subito, senza ritentare.
     while let Some(job) = jobs.pop_front() {
         let Unit::Job(_, saved) = &job else { continue };
-        match run_unit(fork, &job, started, lend) {
+        match run_unit(fork, &job, lend) {
             Ok(preview) => {
                 changes.add(&preview.changes);
                 jobs.extend(queued(&preview.edits));
                 events.extend(preview.events);
             }
-            Err(e) if e.phase == Phase::Storage || started.elapsed() > MAX_TIME => return Err(e),
+            Err(e) if e.phase == Phase::Storage => return Err(e),
             Err(e) => failed.push((saved.name.clone(), e.to_string())),
         }
     }
@@ -280,7 +250,6 @@ pub fn run_steps(
             format!("parameter `${name}` is not used by any step"),
         ));
     }
-    let started = Instant::now();
     let mut steps = Vec::with_capacity(plans.len());
     for (i, plan) in plans.iter().enumerate() {
         let params: Params = params
@@ -288,7 +257,7 @@ pub fn run_steps(
             .filter(|(name, _)| plan.params.contains_key(*name))
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect();
-        steps.push(run_step(fork, Unit::Action(plan, &params, grants), started, lend).map_err(label(i))?);
+        steps.push(run_step(fork, Unit::Action(plan, &params, grants), lend).map_err(label(i))?);
     }
     Ok(Output::Steps {
         steps,
@@ -297,18 +266,11 @@ pub fn run_steps(
 }
 
 impl Database {
-    fn forks(&self) -> MutexGuard<'_, Forks> {
-        lock(&self.forks)
-    }
-
     /// Un fork vuoto sullo stato corrente. Non copia nulla.
     pub fn virtual_fork(&self) -> Result<Fork> {
         self.check_storage()?;
         let past = Arc::new(Past::default());
-        past.used.store(actors::now(), Ordering::Relaxed);
-        let mut forks = self.forks();
-        forks.sweep();
-        forks.open.push(Arc::downgrade(&past));
+        lock(&self.forks).0.push(Arc::downgrade(&past));
         Ok(Fork {
             instance: self.instance,
             overlay: BatchOverlay::default(),
@@ -319,54 +281,30 @@ impl Database {
         })
     }
 
-    pub fn create_fork(&self, name: &str) -> Result<()> {
-        let fork = self.virtual_fork()?;
-        let mut forks = self.forks();
-        if forks.named.contains_key(name) {
-            return Err(fail("already_exists", format!("fork `{name}` already exists")));
-        }
-        if forks.named.len() == MAX_FORKS {
-            return Err(fail(
-                "limit_exceeded",
-                format!("at most {MAX_FORKS} forks can be open: use DROP FORK"),
-            ));
-        }
-        forks.named.insert(
-            name.to_string(),
-            Named {
-                past: Arc::clone(&fork.past),
-                fork: Arc::new(Mutex::new(fork)),
+    /// Prepara la copia dello stato in un database separato, solo in RAM.
+    pub fn begin_fork(&self) -> Result<Snapshot> {
+        let types: BTreeSet<String> = self.views.types.keys().cloned().collect();
+        Ok(Snapshot {
+            catalog: self.fork_catalog()?,
+            fork: self.virtual_fork()?,
+            types: types.into_iter().collect(),
+            cursor: None,
+            objects: Vec::with_capacity(self.objects.len()),
+            db_id: self.db_id,
+            options: Options {
+                persistent_history: Some(false),
+                namespace: None,
+                ..self.options.clone()
             },
-        );
-        Ok(())
+        })
     }
 
-    pub fn drop_fork(&self, name: &str) -> Result<()> {
-        match self.forks().named.remove(name) {
-            Some(_) => Ok(()),
-            None => Err(unknown_fork(name)),
-        }
-    }
-
-    /// Il fork con questo nome, da usare fuori dal lock del database.
-    pub fn named_fork(&self, name: &str) -> Result<Arc<Mutex<Fork>>> {
-        let forks = self.forks();
-        let named = forks.named.get(name).ok_or_else(|| unknown_fork(name))?;
-        named.past.used.store(actors::now(), Ordering::Relaxed);
-        Ok(Arc::clone(&named.fork))
-    }
-
-    pub(super) fn show_forks(&self) -> Vec<Vec<(&'static str, Info)>> {
-        let mut forks = self.forks();
-        forks.sweep();
-        forks
-            .named
-            .iter()
-            .map(|(name, fork)| {
-                let objects = fork.past.objects.load(Ordering::Relaxed) as u64;
-                vec![("name", Info::Text(name.clone())), ("changed", Info::Number(objects))]
-            })
-            .collect()
+    /// Copia isolata dello stato corrente: oggetti, gruppi, indici, regole,
+    /// azioni e attori. I due database non condividono più nulla.
+    pub fn fork(&self) -> Result<Database> {
+        let mut snapshot = self.begin_fork()?;
+        while snapshot.advance(self)? {}
+        snapshot.finish()
     }
 
     fn fork_unit(&self, fork: &mut Fork, unit: &Unit<'_>) -> Result<Preview> {
@@ -387,11 +325,50 @@ impl Database {
     }
 }
 
-fn unknown_fork(name: &str) -> Error {
-    fail(
-        "not_found",
-        format!("fork `{name}` does not exist or was closed after 15 idle minutes"),
-    )
+/// Copia in corso. Procede a fette: fra una e l'altra il database accetta
+/// scritture, ma la copia resta quella dell'istante iniziale.
+pub struct Snapshot {
+    fork: Fork,
+    catalog: Vec<(Slot, Definition)>,
+    types: VecDeque<String>,
+    cursor: Option<crate::exec::Cursor>,
+    objects: Vec<(Identity, Record)>,
+    db_id: u128,
+    options: Options,
+}
+
+impl Snapshot {
+    /// Copia una fetta. `false` quando non resta altro.
+    pub fn advance(&mut self, db: &Database) -> Result<bool> {
+        const CHECK: usize = 256;
+        let deadline = Instant::now() + Duration::from_micros(500);
+        self.fork.catch_up(db);
+        let view = View::new(db, &self.fork.overlay, self.fork.revision, &self.fork.scans);
+        let state = view.committed();
+        let query = members::Query::Ids {
+            lower: None,
+            upper: None,
+            descending: false,
+        };
+        while let Some(ty) = self.types.front() {
+            let cursor = self.cursor.take();
+            for (i, (id, row)) in state.matching(ty, &query, cursor.as_ref())?.enumerate() {
+                self.objects.push((id.clone(), row.clone()));
+                if i % CHECK == CHECK - 1 && Instant::now() >= deadline {
+                    self.cursor = Some((Vec::new(), id.clone()));
+                    return Ok(true);
+                }
+            }
+            self.types.pop_front();
+        }
+        Ok(false)
+    }
+
+    /// Costruisce il nuovo database, senza più bisogno dell'originale.
+    pub fn finish(self) -> Result<Database> {
+        let storage = crate::store::MemoryStorage::new(self.db_id, self.fork.revision, self.objects, self.catalog);
+        Database::with_storage(Box::new(storage), self.options)
+    }
 }
 
 fn queued(edits: &Edits) -> VecDeque<Unit<'static>> {

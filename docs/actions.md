@@ -375,26 +375,42 @@ value, so a fork always sees the database as it was when it started. Rules,
 indexes, registered actions and leases are those of the live database.
 
 Messages are listed but no handler processes them, and scheduled actions do not
-run. A sequence is limited to 64 steps and 10 seconds. `DEFINE` and `DROP` are
-not allowed: use `DB.fork/1`, a full copy, to try definitions.
+run. Definitions are not allowed in a sequence: try them in a fork.
 
-### Keep a fork open
+### Work on a fork
 
 ```text
-FORK trial
-IN FORK trial DO DELETE order SCAN WHERE total < 25 END
-IN FORK trial DO GET order SCAN END
+FORK trial                  -- a snapshot in RAM
+FORK archive PERSIST        -- a snapshot saved on disk
+IN FORK trial DELETE order SCAN WHERE total < 25
+IN FORK trial DEFINE RULE audit ON order DELETE DO CREATE log($self.id) END
+IN FORK trial DO
+  EMIT "ship_order" WITH id = 3
+  GET order SCAN
+END
 SHOW FORKS
 DROP FORK trial
 ```
 
-A named fork keeps its changes between calls, so an agent can work on it in
-several turns. The answer is the same as `SIMULATE DO`, and its `changes` cover
-everything the fork has changed since it was created. If a step fails, the
-steps before it stay in the fork. Calls on the same fork wait for each other. An
-open fork also keeps the previous value of every object that later commits
-replace, so drop it when done. Up to 32 can be open. A fork closes after 15
-minutes without use, and all of them end when the database closes.
+A fork is a separate database that starts from a snapshot, with its own lock and
+its own Elixir processes. After the snapshot the two share nothing: changes on
+one never reach the other, and work on one does not slow the other's
+transactions. Commits continue while the snapshot is taken.
+
+| Mode | Where | Lasts until |
+| --- | --- | --- |
+| `MEMORY` (default) | RAM | `DROP FORK` or the database closes |
+| `PERSIST` | `PATH.forks/name.redb` | `DROP FORK`, also across restarts |
+
+`IN FORK name` accepts any EAL text and returns what the same text returns on a
+database. With `DO … END` it runs the steps for real, each in its own
+transaction, and returns the result and changes of each like `SIMULATE DO`. If a
+step fails, the ones before it stay in the fork. `AFTER COMMIT` rules, timers and
+scheduled actions run in the fork on their own, as in any database. Handlers and
+callbacks registered from Elixir are not copied.
+
+A persistent fork does not include `MEMORY` objects. From Elixir use
+`DB.fork/3`, `DB.get_fork/2`, `DB.forks/1` and `DB.drop_fork/2`.
 
 ### Call a registered action
 
@@ -413,8 +429,8 @@ match. Value types are `integer`, `float`, `number`, `string`, `boolean` and
 undeclared names with `unknown_event`. `DEFINE EVENTS OPEN` lifts it and
 `DROP EVENT name` removes a declaration.
 
-`SHOW TYPES`, `SHOW EVENTS`, `SHOW ACTIONS`, `SHOW RULES`, `SHOW ACTORS`,
-`SHOW GROUPS` and `SHOW FORKS` return lists of maps, so an agent can find what it may use:
+`SHOW TYPES`, `SHOW EVENTS`, `SHOW ACTIONS`, `SHOW RULES`, `SHOW ACTORS` and
+`SHOW GROUPS` return lists of maps, so an agent can find what it may use:
 event fields and the rules they start, action parameters, message names. Fields
 of a type without a schema are deduced from its first 100 objects.
 

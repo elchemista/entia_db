@@ -17,6 +17,9 @@ defmodule EntiaDB.Application do
       Supervisor.child_spec(
         {DynamicSupervisor, strategy: :one_for_one, name: EntiaDB.CacheWorkers},
         id: EntiaDB.CacheWorkers
+      ),
+      Supervisor.child_spec({DynamicSupervisor, strategy: :one_for_one, name: EntiaDB.Forks},
+        id: EntiaDB.Forks
       )
     ]
 

@@ -136,23 +136,7 @@ defmodule EntiaDB.SimulateTest do
     assert {:ok, 200, _} = DB.execute(db, "RETURN counter(1).n")
   end
 
-  test "a named fork lives across calls and ignores later commits", %{db: db} do
-    assert {:ok, :ok, _} = DB.execute(db, "FORK trial")
-    {:ok, _, _} = DB.execute(db, "IN FORK trial DO SET order(1).total TO 99 END")
-    {:ok, _, _} = DB.execute(db, "DELETE order(2)")
-
-    assert {:ok, %{result: [%{"total" => 99}, %{"id" => 2}], changes: [_]}, _} =
-             DB.execute(db, "IN FORK trial DO GET order SCAN END")
-
-    assert {:ok, [%{"id" => 1, "total" => 10}], _} = DB.execute(db, "GET order SCAN")
-    assert {:ok, [%{"name" => "trial", "changed" => 1}], _} = DB.execute(db, "SHOW FORKS")
-    assert {:ok, :ok, _} = DB.execute(db, "DROP FORK trial")
-
-    assert {:error, %Error{code: :not_found}} =
-             DB.execute(db, "IN FORK trial DO GET order SCAN END")
-  end
-
-  test "forks keep a consistent state while others write", %{db: db} do
+  test "simulations keep a consistent state while others write", %{db: db} do
     {:ok, _, _} =
       DB.execute(db, "ATOMIC CREATE acc(1) WITH n = 500 CREATE acc(2) WITH n = 500 END")
 

@@ -430,25 +430,18 @@ fn answer<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, output: &core::Output)
     Ok((atoms::ok(), encode_output(env, output), revision).encode(env))
 }
 
-fn fork_command<'a>(
-    env: Env<'a>,
-    db: &ResourceArc<DbResource>,
-    text: &str,
-    params: Term<'a>,
-    grants: &core::Grants,
-) -> Res<Term<'a>> {
+/// I fork con nome sono database separati, ognuno con i propri processi
+/// Elixir: il comando torna analizzato a chi li gestisce.
+fn fork_command<'a>(env: Env<'a>, text: &str) -> Res<Term<'a>> {
     use super::core::ast::ForkStmt;
-    match core::parser::parse_fork(text)? {
-        ForkStmt::Create(name) => db.read_db().as_ref().ok_or_else(closed)?.create_fork(&name)?,
-        ForkStmt::Drop(name) => db.read_db().as_ref().ok_or_else(closed)?.drop_fork(&name)?,
-        ForkStmt::Run(name, steps) => {
-            let fork = db.read_db().as_ref().ok_or_else(closed)?.named_fork(&name)?;
-            let mut fork = fork.lock().unwrap_or_else(|e| e.into_inner());
-            return run_fork(env, db, &mut fork, steps, params, grants);
-        }
-    }
-    let revision = db.read_db().as_ref().ok_or_else(closed)?.revision();
-    Ok((atoms::ok(), atoms::ok(), revision).encode(env))
+    let command = match core::parser::parse_fork(text)? {
+        ForkStmt::Create { name, persist } => (atoms::create(), name, persist).encode(env),
+        ForkStmt::Run(name, text) => (atoms::run(), name, text).encode(env),
+        ForkStmt::Steps(name, steps) => (atoms::steps(), name, steps).encode(env),
+        ForkStmt::Drop(name) => (atoms::drop(), name).encode(env),
+        ForkStmt::List => atoms::list().encode(env),
+    };
+    Ok((atoms::fork(), command).encode(env))
 }
 
 pub(super) fn run_action<'a>(
@@ -519,12 +512,12 @@ pub(super) fn run_action<'a>(
         if (show || simulation || fork) && expected.is_some() {
             return Err(arg_error("a simulation basis applies to one action"));
         }
+        if fork {
+            return fork_command(env, &text);
+        }
         if show {
             let output = db.read_db().as_ref().ok_or_else(closed)?.show(&text)?;
             return answer(env, db, &output);
-        }
-        if fork {
-            return fork_command(env, db, &text, params, &grants);
         }
         if simulation {
             let steps = core::parser::parse_simulation(&text)?;
@@ -539,6 +532,20 @@ pub(super) fn run_action<'a>(
             Some((param_name(*n)?, param_name(*mode)?))
         }
         _ => None,
+    };
+    let registered = match registered {
+        None if action.is_binary() => {
+            let text: String = action.decode().unwrap_or_default();
+            core::parser::parse_registered(&text).map(|(name, mode)| {
+                let mode = match mode {
+                    core::ast::Mode::Execute => "execute",
+                    core::ast::Mode::Simulate => "simulate",
+                    core::ast::Mode::Validate => "validate",
+                };
+                (name, mode.to_string())
+            })
+        }
+        given => given,
     };
     let resource = action.decode::<ResourceArc<PlanResource>>().ok();
     let prepared = if resource.is_none() && registered.is_none() {

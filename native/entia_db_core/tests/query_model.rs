@@ -522,7 +522,9 @@ fn virtual_forks_match_full_copies() {
             let text = write(&mut rng, &mut live);
             run(&mut db, &text);
         }
-        run(&mut db, "FORK trial");
+        let mut trial = db.virtual_fork().unwrap();
+        let mut copy = db.begin_fork().unwrap();
+        let copied = live.clone();
         let mut forked = live.clone();
         for _ in 0..12 {
             for _ in 0..rng.below(4) {
@@ -532,8 +534,8 @@ fn virtual_forks_match_full_copies() {
             let text = write(&mut rng, &mut forked);
             let q = query(&mut rng);
             let read = format!("GET t{}", q.clauses(true));
-            let script = format!("IN FORK trial DO {text}\n{read}\nGET t SCAN END");
-            let Output::Steps { steps, .. } = run(&mut db, &script).output else {
+            let script = format!("SIMULATE DO {text}\n{read}\nGET t SCAN END");
+            let Output::Steps { steps, .. } = in_fork(&db, &mut trial, &script) else {
                 panic!("expected steps")
             };
             let keys = |o: &Output| match o {
@@ -551,6 +553,9 @@ fn virtual_forks_match_full_copies() {
             assert_eq!(seen, forked, "{script}");
         }
         assert_eq!(state(&mut db), live);
+        // La copia iniziata prima di quelle scritture non le contiene.
+        while copy.advance(&db).unwrap() {}
+        assert_eq!(state(&mut copy.finish().unwrap()), copied);
     }
 }
 

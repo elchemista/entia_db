@@ -37,6 +37,18 @@ defmodule EntiaDB.Runtime do
     end
   end
 
+  # Dove è stato aperto il database: i fork persistenti stanno lì accanto.
+  @doc false
+  def remember(db, path, opts), do: :ets.insert(@config, {{:origin, db}, {path, opts}})
+
+  @doc false
+  def origin(db) do
+    case :ets.lookup(@config, {:origin, db}) do
+      [{_, origin}] -> origin
+      [] -> nil
+    end
+  end
+
   @doc false
   def partition(db, object), do: :erlang.phash2(address(object), options(db)[:workers])
 
@@ -117,6 +129,7 @@ defmodule EntiaDB.Runtime do
     end
 
     :ets.delete(@config, db)
+    :ets.delete(@config, {:origin, db})
     :ok
   end
 

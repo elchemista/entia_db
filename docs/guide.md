@@ -241,9 +241,7 @@ sim.result   # result of the last step
 ```
 
 Nothing is saved, only the touched objects take memory, and other processes keep
-reading and writing. To continue over several calls, open a named fork with
-`FORK trial`, use it with `IN FORK trial DO ... END` and close it with
-`DROP FORK trial`.
+reading and writing. To continue over several calls use a [fork](actions.md#work-on-a-fork).
 `DB.explain(db, "DO ... END")` returns the same steps in a more readable form. See
 [Try several steps](actions.md#try-several-steps).
 
@@ -253,6 +251,15 @@ reading and writing. To continue over several calls, open a named fork with
 the same groups, indexes, rules, actions and actors. Actions on the fork never
 touch the database; `close/1` discards it. Use it to try several strategies and
 compare their outcomes before running one for real.
+
+A named fork can also be used from EAL, and saved to disk:
+
+```elixir
+{:ok, :ok, _} = DB.execute(db, "FORK trial PERSIST")
+{:ok, _, _} = DB.execute(db, "IN FORK trial DELETE order SCAN WHERE total < 25")
+{:ok, [%{name: "trial", mode: :persistent}]} = DB.forks(db)
+{:ok, :ok, _} = DB.execute(db, "DROP FORK trial")
+```
 
 ### EAL at a glance
 

@@ -110,7 +110,11 @@ fn drain(db: &mut Database) {
 }
 
 fn steps(out: Outcome) -> (Vec<db::Step>, Vec<Change>) {
-    match out.output {
+    parts(out.output)
+}
+
+fn parts(output: Output) -> (Vec<db::Step>, Vec<Change>) {
+    match output {
         Output::Steps { steps, changes } => (steps, changes),
         other => panic!("expected steps, got {other:?}"),
     }
@@ -334,26 +338,16 @@ fn parameters_and_syntax() {
     for (text, hint) in [
         ("SIMULATE DO END", "at least one step"),
         ("SIMULATE DO GET item(1)", "expected `END`"),
-        ("SIMULATE DO SIMULATE GET item(1) END", "already simulated"),
-        ("SIMULATE DO DEFINE TYPE a PERSIST DURABLE END", "DB.fork"),
+        ("SIMULATE DO SIMULATE GET item(1) END", "without `SIMULATE`"),
+        ("SIMULATE DO DEFINE TYPE a PERSIST DURABLE END", "IN FORK"),
         ("SIMULATE DO GET item(1) END GET item(1)", "expected end of input"),
         ("VALIDATE DO GET item(1) END", "cannot be prepared"),
         ("SIMULATE DO FORK a END", "only actions"),
-        ("IN FORK a GET item(1)", "expected `DO`"),
-        ("FORK", "fork name"),
-        ("FORK a b", "end of input"),
-        ("IN FORK nobody DO GET item(1) END", "does not exist"),
-        ("DROP FORK nobody", "does not exist"),
     ] {
         let e = db.execute_text(text, Params::new()).unwrap_err();
         assert!(e.message.contains(hint), "{text}: {e}");
     }
     assert!(db.prepare_text("SIMULATE DO GET item(1) END").is_err());
-    let many = format!("SIMULATE DO {} END", "GET item(1) ".repeat(65));
-    assert_eq!(
-        db.execute_text(&many, Params::new()).unwrap_err().code,
-        "limit_exceeded"
-    );
 }
 
 /// Una lease protegge anche la simulazione, come l'azione vera.
@@ -393,13 +387,9 @@ fn a_named_fork_is_isolated_from_later_commits() {
         &mut db,
         "ATOMIC SET item(1).code TO \"A\" SET item(2).code TO \"B\" JOIN item(1) TO group shelf(1) END",
     );
-    run(&mut db, "FORK trial");
-    assert_eq!(
-        db.execute_text("FORK trial", Params::new()).unwrap_err().code,
-        "already_exists"
-    );
+    let mut trial = db.virtual_fork().unwrap();
 
-    run(&mut db, "IN FORK trial DO SET item(1).stock TO 100 END");
+    in_fork(&db, &mut trial, "SIMULATE DO SET item(1).stock TO 100 END");
     // Il database vero va avanti: sposta, cancella, riusa un codice univoco.
     for text in [
         "SET item(1).stock TO 0",
@@ -412,9 +402,10 @@ fn a_named_fork_is_isolated_from_later_commits() {
     ] {
         run(&mut db, text);
     }
-    let (steps, changes) = steps(run(
-        &mut db,
-        "IN FORK trial DO
+    let (steps, changes) = parts(in_fork(
+        &db,
+        &mut trial,
+        "SIMULATE DO
             GET item SCAN FIELDS stock, code
             RETURN COUNT item IN group store(1)
             RETURN COUNT item IN group shelf(1)
@@ -434,49 +425,68 @@ fn a_named_fork_is_isolated_from_later_commits() {
     // Solo le modifiche del fork, non quelle vere.
     assert_eq!(changes.len(), 1);
     // Nel fork "B" è ancora di item(2), "C" è libero.
-    let e = db
-        .execute_text("IN FORK trial DO SET item(1).code TO \"B\" END", Params::new())
-        .unwrap_err();
+    let e = try_in_fork(&db, &mut trial, "SIMULATE DO SET item(1).code TO \"B\" END").unwrap_err();
     assert_eq!(e.code, "unique_conflict");
-    run(&mut db, "IN FORK trial DO SET item(1).code TO \"C\" END");
+    in_fork(&db, &mut trial, "SIMULATE DO SET item(1).code TO \"C\" END");
 
     assert_eq!(value(&run(&mut db, "RETURN item(1).stock")), Value::Int(0));
-    let Output::Catalog(forks) = run(&mut db, "SHOW FORKS").output else {
-        panic!("expected a catalog")
-    };
-    assert_eq!(
-        forks[0],
-        [
-            ("name", db::Info::Text("trial".into())),
-            ("changed", db::Info::Number(1))
-        ]
-    );
-    run(&mut db, "DROP FORK trial");
-    assert_eq!(run(&mut db, "SHOW FORKS").output, Output::Catalog(vec![]));
 }
 
 /// Un passo fallito non ha effetto, quelli prima restano nel fork.
 #[test]
 fn a_fork_keeps_the_steps_before_an_error() {
     let dir = tempfile::tempdir().unwrap();
-    let mut db = shop(&dir);
-    run(&mut db, "FORK a");
-    let e = db
-        .execute_text(
-            "IN FORK a DO CREATE x(1) ATOMIC CREATE x(2) REQUIRE x(1).n = 1 END END",
-            Params::new(),
-        )
-        .unwrap_err();
+    let db = shop(&dir);
+    let mut fork = db.virtual_fork().unwrap();
+    let text = "SIMULATE DO CREATE x(1) ATOMIC CREATE x(2) REQUIRE x(1).n = 1 END END";
+    let e = try_in_fork(&db, &mut fork, text).unwrap_err();
     assert!(e.message.starts_with("step 2"), "{e}");
-    let (steps, _) = steps(run(&mut db, "IN FORK a DO RETURN COUNT x SCAN END"));
+    let (steps, _) = parts(in_fork(&db, &mut fork, "SIMULATE DO RETURN COUNT x SCAN END"));
     assert_eq!(steps[0].result, Output::Value(Value::Int(1)));
-    for i in 0..31 {
-        run(&mut db, &format!("FORK f{i}"));
-    }
+}
+
+#[test]
+fn fork_commands() {
+    use ast::ForkStmt::*;
+    let parse = |text: &str| parser::parse_fork(text);
+    let create = |persist| Create {
+        name: "a".into(),
+        persist,
+    };
+    assert_eq!(parse("FORK a").unwrap(), create(false));
+    assert_eq!(parse("fork a memory;").unwrap(), create(false));
+    assert_eq!(parse("FORK a PERSIST").unwrap(), create(true));
+    assert_eq!(parse("DROP FORK a").unwrap(), Drop("a".into()));
+    assert_eq!(parse("SHOW FORKS").unwrap(), List);
     assert_eq!(
-        db.execute_text("FORK more", Params::new()).unwrap_err().code,
-        "limit_exceeded"
+        parse("-- è\nIN FORK a SET x(1).s TO \"è\"").unwrap(),
+        Run("a".into(), "SET x(1).s TO \"è\"".into())
     );
+    assert_eq!(
+        parse("IN FORK a DO SET x(1).s TO \"è\"; ATOMIC DELETE x(1) END GET y(1) END").unwrap(),
+        Steps(
+            "a".into(),
+            vec![
+                "SET x(1).s TO \"è\"".into(),
+                "ATOMIC DELETE x(1) END".into(),
+                "GET y(1)".into()
+            ]
+        )
+    );
+    for text in [
+        "FORK",
+        "FORK a b",
+        "IN FORK a",
+        "IN FORK a DO END",
+        "IN FORK a DO DEFINE TYPE x PERSIST MEMORY END",
+        "DROP FORK",
+        "SHOW FORKS x",
+    ] {
+        assert!(parser::is_fork(text) && parse(text).is_err(), "{text}");
+    }
+    for text in ["SHOW TYPES", "GET fork(1)", "DROP RULE fork", "CREATE fork(1)"] {
+        assert!(!parser::is_fork(text), "{text}");
+    }
 }
 
 /// Una scansione lunga si interrompe, lascia passare commit che cambiano

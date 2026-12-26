@@ -383,12 +383,22 @@ pub struct RuleDef {
     pub body: Vec<Stmt>,
 }
 
-/// `FORK nome`, `IN FORK nome DO … END`, `DROP FORK nome`.
+/// Comandi sui fork con nome, che sono database separati: li esegue chi
+/// possiede le istanze.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ForkStmt {
-    Create(String),
-    Run(String, Vec<Action>),
+    /// `FORK nome [MEMORY | PERSIST]`.
+    Create {
+        name: String,
+        persist: bool,
+    },
+    /// `IN FORK nome <testo EAL>`.
+    Run(String, String),
+    /// `IN FORK nome DO … END`: il testo di ogni passo.
+    Steps(String, Vec<String>),
     Drop(String),
+    /// `SHOW FORKS`.
+    List,
 }
 
 #[derive(Debug, Clone, PartialEq)]

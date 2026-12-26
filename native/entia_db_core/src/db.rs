@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 
-use crate::ast::{Action, ForkStmt, Lifetime, Mode};
+use crate::ast::{Action, Lifetime, Mode};
 use crate::decode;
 use crate::error::{Error, Phase, Result};
 use crate::exec::{Param, Params, PendingOutput, Tx};
@@ -56,7 +56,7 @@ mod rules;
 pub use describe::{EventFields, Info};
 mod simulate;
 pub use rules::{MAX_CASCADE, MAX_FIRINGS, MAX_RULE_STATEMENTS};
-pub use simulate::{run_steps, Fork, Lend, PlannedSchedule, Step};
+pub use simulate::{run_steps, Fork, Lend, PlannedSchedule, Snapshot, Step};
 mod view;
 use view::View;
 pub(crate) mod views;
@@ -418,25 +418,6 @@ impl Database {
         )
     }
 
-    /// Copia isolata dello stato corrente, solo in RAM: oggetti, gruppi,
-    /// indici, regole, azioni e attori. Le azioni eseguite sul fork non
-    /// toccano questo database e nulla va su disco. Serve a provare una
-    /// sequenza di azioni (strategie, piani) e scartarla.
-    pub fn fork(&self) -> Result<Database> {
-        self.check_storage()?;
-        let objects = self.objects.iter().map(|(id, r)| (id.clone(), r.clone())).collect();
-        let catalog = self.fork_catalog()?;
-        let storage = crate::store::MemoryStorage::new(self.db_id, self.revision, objects, catalog);
-        Database::with_storage(
-            Box::new(storage),
-            Options {
-                persistent_history: Some(false),
-                namespace: None,
-                ..self.options.clone()
-            },
-        )
-    }
-
     pub fn with_storage(mut storage: Box<dyn Storage>, options: Options) -> Result<Database> {
         let loaded = storage.load()?;
         let mut db = Database {
@@ -640,21 +621,6 @@ impl Database {
                 work(self);
                 Ok(())
             })?;
-            return Ok(self.answer(output));
-        }
-        if parser::is_fork(text) {
-            let output = match parser::parse_fork(text)? {
-                ForkStmt::Create(name) => self.create_fork(&name).map(|()| Output::None)?,
-                ForkStmt::Drop(name) => self.drop_fork(&name).map(|()| Output::None)?,
-                ForkStmt::Run(name, steps) => {
-                    let fork = self.named_fork(&name)?;
-                    let mut fork = fork.lock().unwrap_or_else(|e| e.into_inner());
-                    run_steps(&mut fork, steps, &params, &Grants::default(), &mut |work| {
-                        work(self);
-                        Ok(())
-                    })?
-                }
-            };
             return Ok(self.answer(output));
         }
         let plan = self.prepare_text(text)?;

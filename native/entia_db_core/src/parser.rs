@@ -84,7 +84,7 @@ pub fn is_simulation(src: &str) -> bool {
 pub fn parse_simulation(src: &str) -> Result<Vec<Action>> {
     let mut p = Parser::new(src, CURRENT)?;
     p.expect_kw("SIMULATE")?;
-    let steps = p.steps()?;
+    let steps = p.steps()?.into_iter().map(|(action, _)| action).collect();
     p.skip_semis();
     p.expect_eof()?;
     Ok(steps)
@@ -94,27 +94,69 @@ pub fn is_fork(src: &str) -> bool {
     let (verb, next) = leading(src);
     verb.eq_ignore_ascii_case("FORK")
         || (next.eq_ignore_ascii_case("FORK") && (verb.eq_ignore_ascii_case("IN") || verb.eq_ignore_ascii_case("DROP")))
+        || (verb.eq_ignore_ascii_case("SHOW") && next.eq_ignore_ascii_case("FORKS"))
 }
 
-/// `FORK nome`, `IN FORK nome DO … END` o `DROP FORK nome`.
+/// `FORK nome [MEMORY | PERSIST]`, `IN FORK nome …`, `DROP FORK nome` e
+/// `SHOW FORKS`.
 pub fn parse_fork(src: &str) -> Result<ForkStmt> {
     let mut p = Parser::new(src, CURRENT)?;
-    let (run, drop) = (p.eat_kw("IN"), p.eat_kw("DROP"));
-    p.expect_kw("FORK")?;
-    let name = p.name("a fork name")?;
-    let stmt = if run {
-        ForkStmt::Run(name, p.steps()?)
-    } else if drop {
-        ForkStmt::Drop(name)
+    let stmt = if p.eat_kw("SHOW") {
+        p.expect_kw("FORKS")?;
+        ForkStmt::List
     } else {
-        ForkStmt::Create(name)
+        let (run, drop) = (p.eat_kw("IN"), p.eat_kw("DROP"));
+        p.expect_kw("FORK")?;
+        let name = p.name("a fork name")?;
+        if run && !p.at_kw("DO") {
+            if *p.peek() == Tok::Eof {
+                return Err(p.err("expected a statement or `DO … END`"));
+            }
+            return Ok(ForkStmt::Run(name, p.src[byte_offset(src, p.pos())..].to_string()));
+        }
+        if run {
+            let steps = p.steps()?.into_iter().map(|(_, text)| text).collect();
+            ForkStmt::Steps(name, steps)
+        } else if drop {
+            ForkStmt::Drop(name)
+        } else {
+            let persist = p.eat_kw("PERSIST");
+            if !persist {
+                p.eat_kw("MEMORY");
+            }
+            ForkStmt::Create { name, persist }
+        }
     };
     p.skip_semis();
     p.expect_eof()?;
     Ok(stmt)
 }
 
-const CATALOG_VIEWS: &[&str] = &["TYPES", "EVENTS", "ACTIONS", "RULES", "ACTORS", "GROUPS", "FORKS"];
+/// `[SIMULATE | VALIDATE] EXECUTE nome` senza argomenti: i parametri
+/// arrivano dal chiamante, come per un'azione registrata.
+pub fn parse_registered(src: &str) -> Option<(String, Mode)> {
+    let (first, second) = leading(src);
+    if !first.eq_ignore_ascii_case("EXECUTE") && !second.eq_ignore_ascii_case("EXECUTE") {
+        return None;
+    }
+    let mut p = Parser::new(src, CURRENT).ok()?;
+    let mode = if p.eat_kw("SIMULATE") {
+        Mode::Simulate
+    } else if p.eat_kw("VALIDATE") {
+        Mode::Validate
+    } else {
+        Mode::Execute
+    };
+    if !p.eat_kw("EXECUTE") {
+        return None;
+    }
+    let name = p.name("an action name").ok()?;
+    p.skip_semis();
+    p.expect_eof().ok()?;
+    Some((name, mode))
+}
+
+const CATALOG_VIEWS: &[&str] = &["TYPES", "EVENTS", "ACTIONS", "RULES", "ACTORS", "GROUPS"];
 
 pub fn is_show(src: &str) -> bool {
     leading(src).0.eq_ignore_ascii_case("SHOW")
@@ -1335,8 +1377,8 @@ impl Parser {
         }
     }
 
-    /// `DO azione; azione; … END`.
-    fn steps(&mut self) -> Result<Vec<Action>> {
+    /// `DO azione; azione; … END`, con il testo di ogni azione.
+    fn steps(&mut self) -> Result<Vec<(Action, String)>> {
         self.expect_kw("DO")?;
         let mut steps = Vec::new();
         self.skip_semis();
@@ -1345,20 +1387,15 @@ impl Parser {
                 return Err(self.err("expected `END` to close `DO`"));
             }
             if self.at_kw("SIMULATE") || self.at_kw("VALIDATE") {
-                return Err(self.err("every step is already simulated"));
+                return Err(self.err("write the step without `SIMULATE` or `VALIDATE`"));
             }
             if ["DEFINE", "DROP", "FORK", "SHOW"].iter().any(|kw| self.at_kw(kw)) {
-                return Err(self.err("only actions can be simulated: try definitions on DB.fork"));
+                return Err(self.err("a sequence contains only actions: run definitions with `IN FORK name DEFINE …`"));
             }
-            if steps.len() == limits::MAX_STEPS {
-                return Err(Error::new(
-                    "limit_exceeded",
-                    Phase::Parse,
-                    format!("a simulation is limited to {} steps", limits::MAX_STEPS),
-                )
-                .at(self.pos()));
-            }
-            steps.push(self.action(Mode::Execute)?);
+            let from = byte_offset(&self.src, self.pos());
+            let action = self.action(Mode::Execute)?;
+            let to = byte_offset(&self.src, self.pos());
+            steps.push((action, self.src[from..to].trim().to_string()));
             self.skip_semis();
         }
         if steps.is_empty() {
