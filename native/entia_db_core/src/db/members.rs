@@ -18,6 +18,8 @@ pub struct MemberCheck {
     /// scorre dentro uno vecchio: lo rivela l'ultima chiave.
     pub(crate) prefix: Option<(usize, Option<Key>)>,
     pub(crate) since: u64,
+    /// La lettura cominciava dopo questo punto.
+    pub(crate) after: Option<crate::exec::Cursor>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -30,6 +32,11 @@ pub enum Query {
         descending: bool,
     },
     In(Vec<String>, BTreeSet<Vec<Scalar>>),
+    /// Membri di un gruppo del tipo richiesto, per chiave.
+    Members {
+        group: Group,
+        descending: bool,
+    },
     Range {
         fields: Vec<String>,
         lower: Vec<Scalar>,
@@ -45,6 +52,7 @@ impl MemberCheck {
         self.ty.len() as u64
             + match &self.query {
                 Query::All => 0,
+                Query::Members { group, .. } => 64 + group.name.len() as u64,
                 Query::Ids { lower, upper, .. } => {
                     let key = |k: &Key| crate::subscription::value_bytes(&k.to_value());
                     lower.iter().chain(upper).map(key).sum()
@@ -74,6 +82,7 @@ impl Query {
     pub(crate) fn entry(&self, id: &Identity, row: &Record) -> Option<Vec<Scalar>> {
         match self {
             Query::All => Some(Vec::new()),
+            Query::Members { group, .. } => row.groups.contains(group).then(Vec::new),
             Query::Ids { lower, upper, .. } => (lower.as_ref().is_none_or(|k| id.id >= *k)
                 && upper.as_ref().is_none_or(|k| id.id <= *k))
             .then(Vec::new),
@@ -108,6 +117,25 @@ impl crate::exec::Committed<'_> {
         let all = self.views.types.get(ty);
         Ok(match query {
             Query::All => Box::new(all.into_iter().flatten().map(|id| (None, id))),
+            Query::Members { group, descending } => {
+                use std::ops::Bound::{Excluded, Included, Unbounded};
+                let members = self.groups.get(group);
+                let after = cursor.map(|(_, id)| id);
+                // Nel gruppo i tipi sono in ordine: il più piccolo id possibile
+                // apre quelli richiesti.
+                let first = Identity::new(ty, Key::Int(i64::MIN));
+                let ids = members.map(|ids| match (after, *descending) {
+                    (Some(id), false) => ids.range(Excluded(id), Unbounded),
+                    (Some(id), true) => ids.range(Included(&first), Excluded(id)),
+                    (None, _) => ids.range(Included(&first), Unbounded),
+                });
+                let ids = ids.into_iter().flatten();
+                if *descending {
+                    Box::new(ids.rev().skip_while(|id| id.ty != *ty).map(|id| (None, id)))
+                } else {
+                    Box::new(ids.take_while(|id| id.ty == *ty).map(|id| (None, id)))
+                }
+            }
             Query::Ids {
                 lower,
                 upper,
@@ -198,7 +226,9 @@ impl crate::exec::Committed<'_> {
         }
         let descending = matches!(
             query,
-            Query::Range { descending: true, .. } | Query::Ids { descending: true, .. }
+            Query::Range { descending: true, .. }
+                | Query::Ids { descending: true, .. }
+                | Query::Members { descending: true, .. }
         );
         let mut staged: Vec<(Vec<Scalar>, &Identity, &Record)> = changed
             .into_iter()
@@ -255,7 +285,7 @@ impl<'a> View<'a> {
         let state = self.committed();
         let mut seen = Seen::default();
         let unchanged = state
-            .matching(&check.ty, &check.query, None)?
+            .matching(&check.ty, &check.query, check.after.as_ref())?
             .take(limit)
             .all(|(id, row)| seen.accept(check, id, row));
         let same_end = match &check.prefix {

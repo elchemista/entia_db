@@ -325,6 +325,53 @@ impl Database {
     }
 }
 
+/// Una lettura che può visitare molti oggetti, da eseguire a fette. Le altre
+/// durano meno di quanto costerebbe prepararsi a interromperle.
+pub fn is_long_read(plan: &Plan) -> bool {
+    use crate::ast::{Expr, Select, StmtKind};
+    fn long(select: &Select) -> bool {
+        select.scan || (select.limit.is_none() && select.page.is_none())
+    }
+    fn within(e: &Expr) -> bool {
+        match e {
+            Expr::Aggregate { select, .. } => long(select),
+            Expr::Not(a) | Expr::Neg(a) => within(a),
+            Expr::Bin(_, a, b) => within(a) || within(b),
+            _ => false,
+        }
+    }
+    let mut found = false;
+    let reads = plan.action.stmts.iter().all(|stmt| match &stmt.kind {
+        StmtKind::Find { select, .. } => {
+            found |= long(select);
+            true
+        }
+        StmtKind::Return(items) => {
+            found |= items.iter().any(|item| within(&item.expr));
+            true
+        }
+        StmtKind::Require(e) => {
+            found |= within(e);
+            true
+        }
+        StmtKind::Get { as_ref, .. } => !as_ref,
+        _ => false,
+    });
+    plan.action.mode == Mode::Execute && reads && found
+}
+
+/// Esegue una sola lettura a fette. Vede il database com'era all'inizio.
+pub fn read_long(fork: &mut Fork, plan: &Plan, params: &Params, lend: Lend<'_>) -> Result<Outcome> {
+    let revision = fork.revision;
+    let seen = run_unit(fork, &Unit::Action(plan, params, &Grants::default()), lend)?;
+    Ok(Outcome {
+        output: seen.output,
+        revision,
+        committed: false,
+        notifications: Vec::new(),
+    })
+}
+
 /// Copia in corso. Procede a fette: fra una e l'altra il database accetta
 /// scritture, ma la copia resta quella dell'istante iniziale.
 pub struct Snapshot {

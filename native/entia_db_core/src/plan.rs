@@ -153,14 +153,14 @@ impl Validator {
                 }
             }
             StmtKind::UpdateAll { select, fields } => {
-                self.select(select)?;
+                self.whole(select)?;
                 self.row = true;
                 let checked = self.assigns(fields, "field", false);
                 self.row = false;
                 checked?;
                 fields.iter().try_for_each(|(_, e)| crate::lint::assignment(e))
             }
-            StmtKind::DeleteAll(select) => self.select(select),
+            StmtKind::DeleteAll(select) => self.whole(select),
             StmtKind::Create { target, fields }
             | StmtKind::Update { target, fields }
             | StmtKind::Upsert { target, fields } => {
@@ -322,6 +322,18 @@ impl Validator {
         Ok(())
     }
 
+    /// Una query di cui servono tutti gli oggetti, non una pagina.
+    fn whole(&mut self, select: &Select) -> Result<()> {
+        if select.page.is_some() {
+            return Err(Error::new(
+                "invalid_ast",
+                Phase::Validate,
+                "PAGE is only for GET and SHOW",
+            ));
+        }
+        self.select(select)
+    }
+
     fn select(&mut self, select: &Select) -> Result<()> {
         if self.row {
             return Err(Error::new(
@@ -337,7 +349,24 @@ impl Validator {
         if let Some((field, _)) = &select.order {
             check_name_len(field, "field name")?;
         }
-        if let Some(limit) = &select.limit {
+        if select.page.is_some() && select.limit.is_some() {
+            return Err(Error::new(
+                "invalid_ast",
+                Phase::Validate,
+                "PAGE already limits the rows: remove LIMIT",
+            ));
+        }
+        if select.after.is_some() && select.page.is_none() {
+            return Err(Error::new(
+                "invalid_ast",
+                Phase::Validate,
+                "AFTER continues a query with PAGE",
+            ));
+        }
+        if let Some(after) = &select.after {
+            self.expr(after)?;
+        }
+        if let Some(limit) = select.limit.as_ref().or(select.page.as_ref()) {
             self.expr(limit)?;
             crate::lint::limit(limit)?;
         }
@@ -404,7 +433,7 @@ impl Validator {
                 if let Some(field) = field {
                     check_name_len(field, "field name")?;
                 }
-                self.select(select)
+                self.whole(select)
             }
             Expr::Reduce { ty, field, group, .. } => {
                 for name in ty.iter().chain(field) {

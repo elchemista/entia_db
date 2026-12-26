@@ -101,7 +101,9 @@ impl PendingCommit {
             + match &self.output {
                 PendingOutput::None => 0,
                 PendingOutput::Map(m) => pairs(m),
-                PendingOutput::Rows(rows) => rows.iter().map(|(k, f)| 32 + key(k) + fields_bytes(f)).sum(),
+                PendingOutput::Rows(rows) | PendingOutput::Page { rows, .. } => {
+                    rows.iter().map(|(k, f)| 32 + key(k) + fields_bytes(f)).sum()
+                }
                 PendingOutput::Value(v) => value_bytes(v),
                 PendingOutput::Ref { identity, fields } => {
                     id(identity) + fields.iter().flatten().map(|s| 24 + s.len() as u64).sum::<u64>()

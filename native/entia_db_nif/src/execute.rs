@@ -425,6 +425,27 @@ fn run_fork<'a>(
     answer(env, db, &output)
 }
 
+/// Una lettura lunga cede il passo a chi scrive, come una simulazione.
+fn read(db: &ResourceArc<DbResource>, plan: &core::Plan, params: core::Params) -> Res<core::Outcome> {
+    if core::db::is_long_read(plan) {
+        let mut fork = db.read_db().as_ref().ok_or_else(closed)?.virtual_fork()?;
+        return core::db::read_long(&mut fork, plan, &params, &mut |work| {
+            db.yield_to_writers();
+            work(db.read_db().as_ref().ok_or_else(closed)?);
+            Ok(())
+        });
+    }
+    let guard = db.read_db();
+    match guard
+        .as_ref()
+        .ok_or_else(closed)?
+        .propose(plan, params, &core::Grants::default())?
+    {
+        core::db::Proposal::Done(outcome) => Ok(outcome),
+        core::db::Proposal::Commit(_) => Err(arg_error("expected a query")),
+    }
+}
+
 fn answer<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, output: &core::Output) -> Res<Term<'a>> {
     let revision = db.read_db().as_ref().ok_or_else(closed)?.revision();
     Ok((atoms::ok(), encode_output(env, output), revision).encode(env))
@@ -516,11 +537,18 @@ pub(super) fn run_action<'a>(
             return fork_command(env, &text);
         }
         if show {
-            let output = db
-                .read_db()
-                .as_ref()
-                .ok_or_else(closed)?
-                .show(&text, to_params(params)?)?;
+            let params = to_params(params)?;
+            let search = db.read_db().as_ref().ok_or_else(closed)?.show_search(&text)?;
+            let output = match search {
+                None => db.read_db().as_ref().ok_or_else(closed)?.show(&text, params)?,
+                Some(search) => {
+                    let found = read(db, &search.plan, params)?;
+                    db.read_db()
+                        .as_ref()
+                        .ok_or_else(closed)?
+                        .explain(&search, found.output)?
+                }
+            };
             return answer(env, db, &output);
         }
         if simulation {
@@ -578,6 +606,10 @@ pub(super) fn run_action<'a>(
     } else {
         prepared.as_ref().unwrap()
     };
+    if grants.0.is_empty() && expected.is_none() && core::db::is_long_read(plan) {
+        let outcome = read(db, plan, params)?;
+        return Ok(encode_commit(env, ReplyKind::Action, outcome, false));
+    }
     // Fase parallela: l'azione gira sotto il lock di lettura, insieme alle
     // altre. Solo se ha effetti si prende il lock di scrittura per il commit.
     let proposal = db

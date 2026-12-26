@@ -253,6 +253,7 @@ UPDATE <type> [clauses] SET <field> = <expression>, …
 DELETE <type> [clauses]
 COUNT  <type> [IN group g(k)] [SCAN] WHERE …       SUM | MIN | MAX | AVG <type>.<field> …
 clauses = IN group g(k) | SCAN | WHERE <condition> | ORDER BY <field> [ASC | DESC] | LIMIT <n>
+          | PAGE <n> [AFTER <next>]          (GET and SHOW)
 ```
 
 Clauses can appear in any order, each at most once. `COUNT` and the other
@@ -296,6 +297,36 @@ the same direction.
 visits at most 4,096 members. A larger result is an error, never a truncated
 list. A `LIMIT` in index order stops reading as soon as it is satisfied. Every
 visited object counts toward the work budget below.
+
+**Pages.** `PAGE <n>` in place of `LIMIT` returns `rows` and `next`, a short
+string that marks where the page ended. `AFTER` continues from there, and `next`
+is `nil` on the last page.
+
+```text
+GET task WHERE state = "open" ORDER BY priority DESC PAGE 50
+GET task WHERE state = "open" ORDER BY priority DESC PAGE 50 AFTER $next
+```
+
+The engine goes straight to the marked position in the index, so the thousandth
+page costs as much as the first. The rows must already be in order: by `id`, which
+needs no index, or by an index on the fields compared with `=` followed by the
+`ORDER BY` field, here `(state, priority)`. Without it the query fails with
+`index_required` and names the index, or `SCAN` sorts everything for every page.
+`IN group g(k)` is paged by `id` without an index, whatever its size.
+
+`next` holds the position, not the data, and the database keeps nothing for it: it
+does not expire and works after a restart. It is valid only for the same type,
+filter, parameter values and order. The page size may change. Rows created or
+deleted between two pages never repeat others, but a row whose `ORDER BY` field
+changes can appear twice or be missed. Page a fork when the list must stand still.
+
+`SHOW … PAGE n` ends with the command of the next page. From Elixir use
+`DB.page/4` and `DB.stream/4`, or `EntiaDB.Ecto.page/5` and `EntiaDB.Ecto.stream/5`
+for structs.
+
+**Long reads.** A read that may visit many objects, such as `SCAN` or a `COUNT`
+over an index, sees the state from when it started, pauses every half
+millisecond and lets waiting writers go first.
 
 **Transactions.** A query sees the earlier writes of its block. `UPDATE`
 computes all the new values before writing. At commit the engine checks that

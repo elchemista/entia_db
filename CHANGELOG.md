@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **[Pages](docs/actions.md#queries).** `GET … PAGE n AFTER $next` walks a list of any
+  length at the same cost per page, without state in the database. `DB.page/4`,
+  `DB.stream/4`, `EntiaDB.Ecto.page/5` and `EntiaDB.Ecto.stream/5` use it.
+- **Long reads.** `SCAN` and other long queries no longer stop writers.
 - **[Actor descriptions](docs/actions.md#describe-actors-and-follow-events).**
   `DESCRIBE ACTOR` states who an actor is, its relations, the events it answers
   and their effects. `SHOW ACTOR` and `TRACE event` let an agent walk from one to

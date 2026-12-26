@@ -509,6 +509,113 @@ fn group_commit_is_serializable() {
     assert!(staged > 100, "only {staged} staged requests");
 }
 
+/// Tutte le pagine di una query, seguendo i segnalibri.
+fn pages(db: &mut Database, text: &str, size: usize) -> Result<Vec<Key>> {
+    let mut keys = Vec::new();
+    let mut after = Param::Value(Value::Null);
+    loop {
+        let text = format!("GET {text} PAGE $size AFTER $after");
+        let given = params(vec![("size", int(size as i64)), ("after", after)]);
+        let Output::Page { rows, next } = db.execute_text(&text, given)?.output else {
+            panic!("expected a page")
+        };
+        assert!(rows.len() <= size, "{text}");
+        assert!(
+            next.is_none() || rows.len() == size,
+            "{text}: short page before the end"
+        );
+        keys.extend(rows.into_iter().map(|(k, _)| k));
+        match next {
+            Some(token) => after = Param::Value(Value::Str(token.into())),
+            None => return Ok(keys),
+        }
+    }
+}
+
+/// Le pagine messe in fila sono la lista intera: nessuna riga persa o doppia,
+/// con ogni indice, ordine, verso e dimensione.
+#[test]
+fn pages_make_the_whole_list() {
+    let mut rng = Rng(71);
+    let (mut served, mut long) = (0, 0);
+    for _ in 0..6 {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut plain, mut indexed, model) = world(&mut rng, &dir);
+        for _ in 0..500 {
+            let q = Query {
+                limit: None,
+                ..query(&mut rng)
+            };
+            let expected = q.select(&model);
+            let size = 1 + rng.below(7);
+            long += usize::from(expected.len() > size);
+            let scan = format!("t{}", q.clauses(true));
+            assert_eq!(pages(&mut plain, &scan, size).unwrap(), expected, "plain: {scan}");
+            assert_eq!(pages(&mut indexed, &scan, size).unwrap(), expected, "indexed: {scan}");
+            let strict = format!("t{}", q.clauses(false));
+            match pages(&mut indexed, &strict, size) {
+                Ok(found) => {
+                    served += 1;
+                    assert_eq!(found, expected, "strict: {strict}");
+                }
+                Err(e) => assert_eq!(e.code, "index_required", "{strict}: {e}"),
+            }
+        }
+    }
+    assert!(served > 300 && long > 800, "served {served}, long {long}");
+}
+
+/// Una pagina dentro un blocco vede le scritture precedenti.
+#[test]
+fn a_page_sees_the_writes_of_its_block() {
+    let mut rng = Rng(83);
+    for _ in 0..8 {
+        let dir = tempfile::tempdir().unwrap();
+        let (plain, indexed, start) = world(&mut rng, &dir);
+        for _ in 0..25 {
+            let q = Query {
+                limit: None,
+                ..query(&mut rng)
+            };
+            let before = q.select(&start);
+            let size = 1 + rng.below(5);
+            if before.len() <= size {
+                continue;
+            }
+            let mut model = start.clone();
+            let change = write(&mut rng, &mut model);
+            for source in [&plain, &indexed] {
+                let mut db = source.fork().unwrap();
+                let first = format!("GET t{} PAGE {size}", q.clauses(true));
+                let Output::Page { next: Some(next), .. } = run(&mut db, &first).output else {
+                    panic!("expected more pages")
+                };
+                // Ciò che segue l'ultima riga della prima pagina, dopo la modifica.
+                let last = &before[size - 1];
+                let row = &start[last];
+                let after = |k: &Key| {
+                    let ord = match q.order {
+                        Some((f, _)) if f != "id" => total(&model[k][f], &row[f]).then_with(|| k.cmp(last)),
+                        _ => k.cmp(last),
+                    };
+                    if matches!(q.order, Some((_, true))) {
+                        ord.is_lt()
+                    } else {
+                        ord.is_gt()
+                    }
+                };
+                let expected: Vec<Key> = q.select(&model).into_iter().filter(after).take(size).collect();
+                let block = format!("ATOMIC {change} {first} AFTER \"{next}\" END");
+                let Output::Page { rows, .. } = run(&mut db, &block).output else {
+                    panic!("expected a page")
+                };
+                let found: Vec<Key> = rows.into_iter().map(|(k, _)| k).collect();
+                assert_eq!(found, expected, "{block}");
+            }
+        }
+    }
+}
+
 /// Un fork virtuale si comporta come una copia intera fatta nello stesso
 /// istante, mentre il database vero continua a cambiare.
 #[test]

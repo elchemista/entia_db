@@ -507,6 +507,19 @@ ACTOR magazziniere ON task_assegnato EFFECT "prepara la merce" THEN task_complet
     assert!(all.starts_with("-- 30 task found\n"), "{all}");
     assert!(all.contains("19 in all") && all.contains("11 in all"), "{all}");
     assert_eq!(all.lines().filter(|l| l.starts_with("GET task(")).count(), 20);
+    // A pagine: la risposta finisce con il comando della successiva.
+    let mut command = "SHOW task PAGE 25;".to_string();
+    let mut seen = 0;
+    loop {
+        let text = show(&db, &command);
+        seen += text.lines().filter(|l| l.starts_with("GET task(")).count();
+        match text.split_once("-- next page\n") {
+            Some((_, next)) => command = next.to_string(),
+            None => break,
+        }
+        assert!(command.starts_with("SHOW task PAGE 25 AFTER \""), "{command}");
+    }
+    assert_eq!(seen, 31);
     // Con parametri, e gli stessi errori di GET.
     let text = "SHOW task SCAN WHERE stato = $s";
     let param = |s: &str| params(vec![("s", Param::Value(Value::str(s)))]);

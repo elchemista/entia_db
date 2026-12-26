@@ -216,6 +216,10 @@ pub enum PendingOutput {
     Value(Value),
     Map(Vec<(String, Value)>),
     Rows(Vec<(Key, Arc<Fields>)>),
+    Page {
+        rows: Vec<(Key, Arc<Fields>)>,
+        next: Option<String>,
+    },
     Ref {
         identity: Identity,
         fields: Option<Vec<String>>,
@@ -831,18 +835,27 @@ impl<'a, S: ReadState> Tx<'a, S> {
                 }
             }
             StmtKind::Find { select, fields } => {
-                let rows = self.select(select, limits::MAX_QUERY_ROWS)?;
-                self.output = PendingOutput::Rows(
-                    rows.iter()
-                        .map(|row| {
-                            let fields = match fields {
-                                None => Arc::clone(&row.fields),
-                                names => Arc::new(project(&row.fields, names.as_deref())),
-                            };
-                            (row.id.id.clone(), fields)
-                        })
-                        .collect(),
-                );
+                let (rows, next) = match &select.page {
+                    Some(size) => {
+                        let (rows, next) = self.page(select, size)?;
+                        (Arc::new(rows), Some(next))
+                    }
+                    None => (self.select(select, limits::MAX_QUERY_ROWS)?, None),
+                };
+                let rows = rows
+                    .iter()
+                    .map(|row| {
+                        let fields = match fields {
+                            None => Arc::clone(&row.fields),
+                            names => Arc::new(project(&row.fields, names.as_deref())),
+                        };
+                        (row.id.id.clone(), fields)
+                    })
+                    .collect();
+                self.output = match next {
+                    Some(next) => PendingOutput::Page { rows, next },
+                    None => PendingOutput::Rows(rows),
+                };
                 Ok(())
             }
             StmtKind::UpdateAll { select, fields } => {

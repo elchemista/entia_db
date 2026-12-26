@@ -561,6 +561,46 @@ if Code.ensure_loaded?(Ecto.Schema) do
       {:in, Enum.map(fields, &source(schema, &1)), values}
     end
 
+    @doc """
+    One page of an EAL query as structs: `{:ok, %{rows: structs, next: next}}`.
+
+    Like `EntiaDB.page/4`, with the clauses that follow the type:
+
+        EntiaDB.Ecto.page(db, Order, "WHERE state = $s ORDER BY total DESC", %{s: "open"})
+
+    Parameters are converted like fields with `dump_value/2` when they are dates,
+    decimals or other structs. Reads the committed state: writes pending in an
+    `EntiaDB.Transaction` are not included.
+    """
+    @spec page(EntiaDB.db(), module(), String.t(), map() | keyword(), keyword()) ::
+            {:ok, %{rows: [struct()], next: String.t() | nil}} | {:error, Error.t()}
+    def page(db, schema, clauses \\ "", params \\ %{}, opts \\ []) do
+      with {:ok, page} <- EntiaDB.page(db, get(schema, clauses), scalars(params), opts),
+           do: {:ok, %{page | rows: Enum.map(page.rows, &from_page(schema, &1))}}
+    end
+
+    @doc "Lazy stream of structs, one page at a time. See `page/5` and `EntiaDB.stream/4`."
+    @spec stream(EntiaDB.db(), module(), String.t(), map() | keyword(), keyword()) ::
+            Enumerable.t()
+    def stream(db, schema, clauses \\ "", params \\ %{}, opts \\ []) do
+      db
+      |> EntiaDB.stream(get(schema, clauses), scalars(params), opts)
+      |> Stream.map(&from_page(schema, &1))
+    end
+
+    defp get(schema, clauses), do: "GET #{type(schema)} #{clauses}"
+
+    defp from_page(schema, row) do
+      {key, fields} = Map.pop!(row, "id")
+      load_row(schema, key, fields)
+    end
+
+    defp scalars(params), do: Map.new(params, fn {k, v} -> {k, scalar_param(v)} end)
+    defp scalar_param(%DateTime{} = v), do: timestamp(v)
+    defp scalar_param(%NaiveDateTime{} = v), do: timestamp(v)
+    defp scalar_param(%_{} = v), do: jsonable(v)
+    defp scalar_param(v), do: v
+
     @doc "Bound a type scan, including pending inserts and skipping pending deletes."
     @spec scan(EntiaDB.db(), module(), pos_integer()) ::
             {:ok, [{struct(), EntiaDB.revision() | nil}]} | {:error, Error.t()}

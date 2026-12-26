@@ -393,6 +393,37 @@ defmodule EntiaDB do
   def prepare(db, action), do: db |> Native.prepare(normalize(action)) |> wrap()
 
   @doc """
+  One page of a `GET` query: `{:ok, %{rows: rows, next: next}}`. Pass `next` as
+  `:after` to read the following page. It is `nil` after the last one.
+
+  `query` is a `GET` without `LIMIT` or `PAGE`. `:size` is the number of rows
+  (default 50). A page starts from its position in the index, so every page costs
+  the same. `next` is a string that any process can use, also after a restart.
+
+      {:ok, page} = EntiaDB.page(db, "GET task WHERE state = $s ORDER BY priority", %{s: "open"})
+      {:ok, page} = EntiaDB.page(db, query, %{s: "open"}, size: 50, after: page.next)
+  """
+  @spec page(db(), String.t(), map() | keyword(), keyword()) ::
+          {:ok, %{rows: [map()], next: String.t() | nil}} | {:error, Error.t()}
+  defdelegate page(db, query, params \\ %{}, opts \\ []), to: EntiaDB.Page
+
+  @doc """
+  Lazy stream of the rows of a `GET` query. Reads a page at a time, so a long
+  list never sits in memory whole.
+
+  `query` is as in `page/4`. Options: `:size` of a page (default 500) and `:after`
+  to resume. Raises `EntiaDB.Error` if a page fails. The stream reads the current
+  state page by page. For a list that does not change, stream a `fork/3`.
+
+      db
+      |> EntiaDB.stream("GET task WHERE state = $s ORDER BY priority", s: "open")
+      |> Stream.map(& &1["title"])
+      |> Enum.take(1_000)
+  """
+  @spec stream(db(), String.t(), map() | keyword(), keyword()) :: Enumerable.t()
+  defdelegate stream(db, query, params \\ %{}, opts \\ []), to: EntiaDB.Page
+
+  @doc """
   Runs an action atomically and returns `{:ok, result, revision}`.
 
   `action` can be:

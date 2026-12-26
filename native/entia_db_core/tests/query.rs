@@ -385,3 +385,186 @@ fn staged_revisions_are_visible_in_order() {
     // Fuori 10, poi 5, poi 1 portato in cima.
     assert_eq!(ids(&mut db, "GET player SCAN"), [2, 3, 4, 6]);
 }
+
+fn page(db: &mut Database, text: &str) -> (Vec<i64>, Option<String>) {
+    match run(db, text).output {
+        Output::Page { rows, next } => {
+            let ids = rows
+                .iter()
+                .map(|(key, _)| match key {
+                    Key::Int(i) => *i,
+                    other => panic!("expected an integer key, got {other}"),
+                })
+                .collect();
+            (ids, next)
+        }
+        other => panic!("expected a page, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_page_asks_for_the_index_it_needs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(&dir);
+    players(&mut db);
+    index(&mut db, "player", &["guild"]);
+    let text = "GET player WHERE guild = 1 ORDER BY gold DESC PAGE 2";
+    let e = db.execute_text(text, Params::new()).unwrap_err();
+    assert_eq!(e.code, "index_required");
+    assert!(e.message.contains("(guild, gold)"), "{e}");
+    assert_eq!(page(&mut db, &format!("{text} SCAN")).0, [2, 4]);
+    index(&mut db, "player", &["guild", "gold"]);
+    let (first, next) = page(&mut db, text);
+    assert_eq!(first, [2, 4]);
+    let next = next.unwrap();
+    assert_eq!(page(&mut db, &format!("{text} AFTER \"{next}\"")), (vec![1], None));
+    // La dimensione può cambiare, il resto no.
+    assert_eq!(
+        page(
+            &mut db,
+            &format!("GET player PAGE 9 AFTER \"{next}\" ORDER BY gold DESC WHERE guild = 1")
+        )
+        .0,
+        [1]
+    );
+    for other in [
+        "GET player WHERE guild = 2 ORDER BY gold DESC PAGE 2",
+        "GET player WHERE guild = 1 PAGE 2",
+        "GET player PAGE 2",
+        "GET ghost PAGE 2",
+    ] {
+        let e = db
+            .execute_text(&format!("{other} AFTER \"{next}\""), Params::new())
+            .unwrap_err();
+        assert!(
+            e.code == "invalid_param" && e.message.contains("different query"),
+            "{other}: {e}"
+        );
+    }
+    // Anche il valore di un parametro fa parte della query.
+    let text = "GET player WHERE guild = $g ORDER BY gold PAGE 1 AFTER $after";
+    let ask = |db: &mut Database, g: i64, after: Value| {
+        let given = common::params(vec![("g", int(g)), ("after", Param::Value(after))]);
+        db.execute_text(text, given)
+    };
+    let Output::Page { next: Some(next), .. } = ask(&mut db, 1, Value::Null).unwrap().output else {
+        panic!("expected another page")
+    };
+    let next = Value::Str(next.into());
+    assert!(ask(&mut db, 1, next.clone()).is_ok());
+    assert_eq!(ask(&mut db, 2, next).unwrap_err().code, "invalid_param");
+}
+
+#[test]
+fn wrong_pages_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(&dir);
+    players(&mut db);
+    for (text, code) in [
+        ("GET player PAGE 0", "type_error"),
+        ("GET player PAGE -1", "type_error"),
+        ("GET player PAGE 1.5", "type_error"),
+        ("GET player PAGE 5000", "type_error"),
+        ("GET player PAGE 1 LIMIT 1", "invalid_ast"),
+        ("GET player LIMIT 1 AFTER \"x\"", "invalid_ast"),
+        ("GET player PAGE 1 PAGE 2", "duplicate_argument"),
+        ("GET player PAGE 1 AFTER \"\"", "invalid_param"),
+        ("GET player PAGE 1 AFTER \"x\"", "invalid_param"),
+        ("GET player PAGE 1 AFTER \"non \u{e8} valido!\"", "invalid_param"),
+        ("GET player PAGE 1 AFTER 7", "invalid_param"),
+        ("DELETE player PAGE 1", "syntax_error"),
+        ("UPDATE player PAGE 1 SET a = 1", "syntax_error"),
+        ("GET player(1) PAGE 1", "syntax_error"),
+        ("GET player LIMIT 1 OFFSET 2", "syntax_error"),
+    ] {
+        assert_eq!(error(&mut db, text), code, "{text}");
+    }
+    // Un parametro NULL nel filtro: pagina vuota, non un errore.
+    let given = params(vec![("g", Param::Value(Value::Null))]);
+    let out = db.execute_text("GET player WHERE guild = $g PAGE 5", given).unwrap();
+    assert_eq!(
+        out.output,
+        Output::Page {
+            rows: vec![],
+            next: None
+        }
+    );
+}
+
+/// Un gruppo più grande del limite di visita si sfoglia comunque.
+#[test]
+fn a_large_group_is_paged() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(&dir);
+    run(&mut db, "DEFINE GROUP team BY team FOR a, row, z");
+    let ops: Vec<_> = (0..6000)
+        .flat_map(|i| {
+            ["a", "row", "z"].map(|ty| {
+                let fields = [("team", Value::Int(i % 2))].into_iter().collect();
+                db::WriteOp::Put(Identity::new(ty, Key::Int(i - 50)), fields)
+            })
+        })
+        .collect();
+    db.write(&ops).unwrap();
+    for (order, start, step) in [("", -50, 2), (" ORDER BY id DESC", 5948, -2)] {
+        let mut after = String::new();
+        let mut expected = start;
+        let mut pages = 0;
+        loop {
+            let (ids, next) = page(&mut db, &format!("GET row IN group team(0){order} PAGE 1000{after}"));
+            for id in ids {
+                assert_eq!(id, expected);
+                expected += step;
+            }
+            pages += 1;
+            match next {
+                Some(next) => after = format!(" AFTER \"{next}\""),
+                None => break,
+            }
+        }
+        assert_eq!((pages, (expected - start) / step), (3, 3000));
+    }
+}
+
+/// Righe nuove o cancellate fra due pagine non ne fanno ripetere altre.
+#[test]
+fn pages_do_not_repeat_when_rows_come_and_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(&dir);
+    players(&mut db);
+    index(&mut db, "player", &["gold"]);
+    let text = "GET player ORDER BY gold PAGE 2";
+    let (first, next) = page(&mut db, text);
+    assert_eq!(first, [1, 4]);
+    run(
+        &mut db,
+        "ATOMIC CREATE player(10) WITH gold = 1 CREATE player(11) WITH gold = 250 DELETE player(4) END",
+    );
+    let (second, next) = page(&mut db, &format!("{text} AFTER \"{}\"", next.unwrap()));
+    assert_eq!(second, [3, 11]);
+    assert_eq!(
+        page(&mut db, &format!("{text} AFTER \"{}\"", next.unwrap())),
+        (vec![2, 5], None)
+    );
+}
+
+/// Una pagina letta in un'azione che scrive entra nei suoi controlli.
+#[test]
+fn a_page_is_validated_at_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(&dir);
+    players(&mut db);
+    index(&mut db, "player", &["gold"]);
+    let (_, next) = page(&mut db, "GET player ORDER BY gold PAGE 2");
+    let text = format!(
+        "ATOMIC UPSERT seen(1) WITH n = 1 GET player ORDER BY gold PAGE 2 AFTER \"{}\" END",
+        next.unwrap()
+    );
+    let Output::Simulation { basis, .. } = run(&mut db, &format!("SIMULATE {text}")).output else {
+        panic!("expected a simulation")
+    };
+    run(&mut db, "SET player(1).gold TO 40");
+    db.check_basis(&basis).unwrap();
+    run(&mut db, "CREATE player(12) WITH gold = 210");
+    assert_eq!(db.check_basis(&basis).unwrap_err().code, "stale_simulation");
+}

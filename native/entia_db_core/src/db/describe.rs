@@ -1,6 +1,6 @@
 //! Eventi dichiarati e `SHOW`: ciò che un agente può scoprire e usare.
 use super::*;
-use crate::ast::{ActorDoc, EventStmt, Reaction, Relation, Select, Show, Stmt, StmtKind, Trigger};
+use crate::ast::{ActorDoc, EventStmt, Reaction, Relation, Show, Stmt, StmtKind, Trigger};
 use std::collections::VecDeque;
 
 /// Campi di un evento: tipo del valore e se può mancare.
@@ -180,6 +180,14 @@ impl Link {
     }
 }
 
+/// Una ricerca da spiegare: il piano si può eseguire a fette.
+pub struct Search {
+    pub plan: Plan,
+    ty: String,
+    /// Testo per la pagina dopo, assente per un oggetto solo.
+    text: Option<String>,
+}
+
 #[derive(Default)]
 struct Links {
     related: BTreeMap<(String, crate::Key), Vec<Link>>,
@@ -222,7 +230,7 @@ impl Database {
     /// `SHOW …` e `TRACE evento`. La risposta è sempre testo EAL.
     pub fn show(&self, text: &str, params: Params) -> Result<Output> {
         let show = parser::parse_show(text)?;
-        if !params.is_empty() && !matches!(show, Show::Object(_) | Show::Found(_)) {
+        if !params.is_empty() && !matches!(show, Show::Object(_) | Show::Found(..)) {
             return Err(fail("invalid_param", "this SHOW takes no parameters"));
         }
         let text = match show {
@@ -233,11 +241,13 @@ impl Database {
             Show::Groups => self.show_groups(),
             Show::Actors => self.show_actors(),
             Show::Actor(name) => self.show_actor(&name)?,
-            Show::Object(mut select) => {
-                select.ty = self.actor_type(&select.ty).to_string();
-                self.explain(select, params, true)?
+            show @ (Show::Object(_) | Show::Found(..)) => {
+                let search = self.search(show)?;
+                let Proposal::Done(found) = self.propose(&search.plan, params, &Grants::default())? else {
+                    return Err(fail("invalid_param", "expected a query"));
+                };
+                return self.explain(&search, found.output);
             }
-            Show::Found(select) => self.explain(select, params, false)?,
             Show::Trace(event) => self.trace(&event),
         };
         Ok(Output::Value(Value::Str(text.into())))
@@ -485,11 +495,64 @@ impl Database {
         }
     }
 
-    /// Spiega gli oggetti trovati da una query: a chi sono collegati, un
-    /// livello soltanto, e a cosa rispondono gli attori coinvolti.
-    fn explain(&self, select: Box<Select>, params: Params, single: bool) -> Result<String> {
+    /// La ricerca di `SHOW tipo …`, se il testo ne contiene una.
+    pub fn show_search(&self, text: &str) -> Result<Option<Search>> {
+        match parser::parse_show(text)? {
+            show @ (Show::Object(_) | Show::Found(..)) => self.search(show).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    fn search(&self, show: Show) -> Result<Search> {
+        let (select, text) = match show {
+            Show::Object(mut select) => {
+                select.ty = self.actor_type(&select.ty).to_string();
+                (select, None)
+            }
+            Show::Found(select, text) => (select, Some(text)),
+            _ => return Err(fail("invalid_param", "expected a query")),
+        };
         let ty = select.ty.clone();
-        let found = self.find(select, params)?;
+        let plan = self.prepare(Action {
+            mode: Mode::Execute,
+            atomic: false,
+            relaxed: false,
+            stmts: vec![Stmt {
+                kind: StmtKind::Find { select, fields: None },
+                loc: Default::default(),
+            }],
+        })?;
+        Ok(Search { plan, ty, text })
+    }
+
+    /// Spiega gli oggetti trovati: a chi sono collegati, un livello soltanto,
+    /// e a cosa rispondono gli attori coinvolti.
+    pub fn explain(&self, search: &Search, found: Output) -> Result<Output> {
+        let (rows, next, paged) = match found {
+            Output::Rows(rows) => (rows, None, false),
+            Output::Page { rows, next } => (rows, next, true),
+            _ => return Err(fail("invalid_param", "expected a query")),
+        };
+        // La pagina la sceglie chi chiede: si mostra tutta.
+        let listed = if paged { rows.len().max(LISTED) } else { LISTED };
+        let found = rows
+            .into_iter()
+            .map(|(key, fields)| (Identity::new(search.ty.as_str(), key), fields))
+            .collect();
+        let mut text = self.explain_objects(&search.ty, found, search.text.is_none(), listed)?;
+        if let (Some(next), Some(command)) = (next, &search.text) {
+            text += &format!("\n\n{}\n{command} AFTER {}", note("next page"), quoted(&next));
+        }
+        Ok(Output::Value(Value::Str(text.into())))
+    }
+
+    fn explain_objects(
+        &self,
+        ty: &str,
+        found: Vec<(Identity, Arc<crate::value::Fields>)>,
+        single: bool,
+        listed: usize,
+    ) -> Result<String> {
         // Un attore con lo stato in un altro tipo si cerca con quel tipo.
         let of_type = |name: &str| self.actor_type(name) == ty;
         if found.is_empty() {
@@ -503,8 +566,8 @@ impl Database {
             lines.push(note(&format!("{} {ty} found", found.len())));
         }
         let names: Vec<&String> = self.behavior.described.keys().filter(|name| of_type(name)).collect();
-        let label = names.first().map_or(ty.as_str(), |name| name.as_str());
-        for (id, _) in found.iter().take(LISTED) {
+        let label = names.first().map_or(ty, |name| name.as_str());
+        for (id, _) in found.iter().take(listed) {
             lines.push(self.open_command(label, &id.id));
         }
 
@@ -512,10 +575,10 @@ impl Database {
         for (actor, doc) in &self.behavior.described {
             for r in &doc.relations {
                 if of_type(actor) {
-                    self.follow(&found, actor, r, false, &mut links);
+                    self.follow(&found, actor, r, false, listed, &mut links);
                 }
                 if of_type(&r.to) {
-                    self.follow(&found, actor, r, true, &mut links);
+                    self.follow(&found, actor, r, true, listed, &mut links);
                 }
             }
         }
@@ -523,17 +586,17 @@ impl Database {
             lines.push(String::new());
             lines.push(note("related"));
         }
-        for ((name, key), about) in links.related.iter().take(LISTED) {
+        for ((name, key), about) in links.related.iter().take(listed) {
             let about: Vec<String> = about.iter().map(Link::sentence).collect();
             let command = self.open_command(name, key);
             lines.push(format!("{command}  {}", note(&about.join("; "))));
         }
-        if links.related.len() > LISTED {
+        if links.related.len() > listed {
             lines.push(note(&format!("{} related in all", links.related.len())));
         }
         let queries = links.queries.len();
-        lines.extend(links.queries.into_iter().take(LISTED));
-        if queries > LISTED {
+        lines.extend(links.queries.into_iter().take(listed));
+        if queries > listed {
             lines.push(note(&format!("{queries} more queries like these in all")));
         }
 
@@ -559,37 +622,16 @@ impl Database {
         Ok(lines.join("\n"))
     }
 
-    fn find(&self, select: Box<Select>, params: Params) -> Result<Vec<(Identity, Arc<crate::value::Fields>)>> {
-        let ty = select.ty.clone();
-        let plan = self.prepare(Action {
-            mode: Mode::Execute,
-            atomic: false,
-            relaxed: false,
-            stmts: vec![Stmt {
-                kind: StmtKind::Find { select, fields: None },
-                loc: Default::default(),
-            }],
-        })?;
-        match self.propose(&plan, params, &Grants::default())? {
-            Proposal::Done(Outcome {
-                output: Output::Rows(rows),
-                ..
-            }) => Ok(rows
-                .into_iter()
-                .map(|(key, fields)| (Identity::new(ty.as_str(), key), fields))
-                .collect()),
-            _ => Err(fail("invalid_param", "expected a query")),
-        }
-    }
-
     /// Segue una relazione dagli oggetti trovati. `inverse`: gli oggetti
     /// sono quelli a cui la relazione punta.
+    #[allow(clippy::too_many_arguments)]
     fn follow(
         &self,
         found: &[(Identity, Arc<crate::value::Fields>)],
         actor: &str,
         r: &Relation,
         inverse: bool,
+        listed: usize,
         links: &mut Links,
     ) {
         let other = if inverse { actor } else { r.to.as_str() };
@@ -647,7 +689,7 @@ impl Database {
                     links.query(line, &sentence(""));
                 }
                 Some(None) => {}
-                Some(Some(ids)) if total <= LISTED => {
+                Some(Some(ids)) if total <= listed => {
                     for to in ids {
                         links.add(other, to.id.clone(), link(id), Some(field));
                     }

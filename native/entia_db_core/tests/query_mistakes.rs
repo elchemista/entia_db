@@ -191,7 +191,7 @@ fn syntax_errors_explain_the_fix() {
         ("GET job WHERE status LIKE \"o\"", "patterns"),
         ("GET job WHERE n NOT IN (1)", "before the whole"),
         ("GET job SCAN GROUP BY n", "DEFINE AGGREGATE"),
-        ("GET job LIMIT 1 OFFSET 2", "id > $last"),
+        ("GET job LIMIT 1 OFFSET 2", "PAGE n AFTER $next"),
         ("GET job WHERE job.n = 1", "without its type"),
         ("GET job WHERE n = 1, ready = true", "AND"),
         ("GET job SCAN ORDER BY n, ready", "one field"),

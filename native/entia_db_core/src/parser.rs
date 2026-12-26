@@ -550,7 +550,9 @@ const KEYWORDS: &[&str] = &[
     "EXIT", "EVENTS", "EVENT", "RULE", "DO", "DROP", "DEFINE", "WHEN", "LINK", "UNLINK",
 ];
 
-const CLAUSES: &[&str] = &["WHERE", "ORDER", "LIMIT", "SCAN", "FIELDS", "SET", "DESC", "ASC"];
+const CLAUSES: &[&str] = &[
+    "WHERE", "ORDER", "LIMIT", "SCAN", "FIELDS", "SET", "DESC", "ASC", "PAGE", "AFTER",
+];
 
 /// Parole con cui può cominciare l'istruzione dopo una query, o chiudersi il
 /// blocco o l'espressione che la contiene.
@@ -573,6 +575,7 @@ pub(crate) fn close(a: &str, b: &str) -> bool {
 #[derive(Clone, Copy, PartialEq)]
 enum Clauses {
     Get,
+    Show,
     Update,
     Delete,
 }
@@ -590,6 +593,8 @@ struct Parser {
     height: usize,
     /// Dentro una query: un nome da solo è un campo dell'oggetto esaminato.
     row: bool,
+    /// Posizione dell'ultima clausola `AFTER`.
+    after: Option<(usize, usize)>,
     /// Testo sorgente, per conservare le condizioni `REQUIRE` di `SCHEDULE`.
     src: String,
 }
@@ -605,6 +610,7 @@ impl Parser {
             nesting,
             height: 0,
             row: false,
+            after: None,
             src: src.to_string(),
         })
     }
@@ -1325,7 +1331,7 @@ impl Parser {
             "BETWEEN" => "use `a >= low AND a <= high`".into(),
             "LIKE" | "ILIKE" => "text patterns are not supported".into(),
             "GROUP" | "HAVING" => "use `DEFINE AGGREGATE` to group".into(),
-            "OFFSET" => "continue with `WHERE id > $last ORDER BY id LIMIT n`".into(),
+            "OFFSET" => "use `PAGE n`, then `PAGE n AFTER $next`".into(),
             "NOT" => "`NOT` goes before the whole condition".into(),
             _ if STATEMENTS.contains(&word.as_str()) => return Ok(()),
             _ => match CLAUSES.iter().find(|c| close(&word, c)) {
@@ -1338,7 +1344,10 @@ impl Parser {
 
     /// Una clausola di query dopo un singolo oggetto sarebbe ignorata.
     fn check_object_end(&self) -> Result<()> {
-        if ["WHERE", "SCAN", "ORDER", "LIMIT"].iter().any(|c| self.at_kw(c)) {
+        if ["WHERE", "SCAN", "ORDER", "LIMIT", "PAGE"]
+            .iter()
+            .any(|c| self.at_kw(c))
+        {
             return Err(self.err("this statement names one object: use the type without `(id)` for a query"));
         }
         Ok(())
@@ -1379,6 +1388,13 @@ impl Parser {
             } else if self.eat_kw("LIMIT") {
                 once(select.limit.is_some(), "LIMIT")?;
                 select.limit = Some(self.expr()?);
+            } else if matches!(allowed, Clauses::Get | Clauses::Show) && self.eat_kw("PAGE") {
+                once(select.page.is_some(), "PAGE")?;
+                select.page = Some(self.expr()?);
+            } else if matches!(allowed, Clauses::Get | Clauses::Show) && self.eat_kw("AFTER") {
+                once(select.after.is_some(), "AFTER")?;
+                select.after = Some(self.expr()?);
+                self.after = Some((byte_offset(&self.src, pos), byte_offset(&self.src, self.pos())));
             } else if allowed == Clauses::Get && self.eat_kw("FIELDS") {
                 once(fields.is_some(), "FIELDS")?;
                 let names = self.name_list()?;
@@ -1526,10 +1542,15 @@ impl Parser {
         }
         if self.at_type() {
             let start = self.i;
-            let select = self.select(&mut None, &mut None, Clauses::Delete)?;
+            let select = self.select(&mut None, &mut None, Clauses::Show)?;
             // Un nome da solo è quasi sempre un elenco scritto male.
             if self.i > start + 1 {
-                return Ok(Show::Found(select));
+                let mut text = self.src.clone();
+                if let Some((from, to)) = self.after {
+                    text.replace_range(from..to, " ");
+                }
+                let text = text.trim().trim_end_matches(';').trim_end().to_string();
+                return Ok(Show::Found(select, text));
             }
             self.i = start;
         }

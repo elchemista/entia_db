@@ -55,8 +55,9 @@ pub mod describe;
 mod rules;
 pub use describe::EventFields;
 mod simulate;
+pub use describe::Search;
 pub use rules::{MAX_CASCADE, MAX_FIRINGS, MAX_RULE_STATEMENTS};
-pub use simulate::{run_steps, Fork, Lend, PlannedSchedule, Snapshot, Step};
+pub use simulate::{is_long_read, read_long, run_steps, Fork, Lend, PlannedSchedule, Snapshot, Step};
 mod view;
 use view::View;
 pub(crate) mod views;
@@ -116,6 +117,11 @@ pub enum Output {
     Map(Vec<(String, Value)>),
     /// Oggetti trovati da una query: chiave e campi.
     Rows(Vec<(crate::Key, Arc<crate::value::Fields>)>),
+    /// Una pagina e il segnalibro della successiva.
+    Page {
+        rows: Vec<(crate::Key, Arc<crate::value::Fields>)>,
+        next: Option<String>,
+    },
     Ref(Arc<ObjectSnapshot>),
     /// Risposta di `SIMULATE DO`: i passi e la differenza finale.
     Steps {
@@ -1805,6 +1811,7 @@ impl<'a> View<'a> {
             PendingOutput::Value(v) => Output::Value(v),
             PendingOutput::Map(m) => Output::Map(m),
             PendingOutput::Rows(rows) => Output::Rows(rows),
+            PendingOutput::Page { rows, next } => Output::Page { rows, next },
             PendingOutput::Ref { identity, fields } => {
                 let record = match changes.iter().find(|c| c.identity == identity) {
                     Some(ch) => ch.after.as_ref().map(std::borrow::Cow::Borrowed),

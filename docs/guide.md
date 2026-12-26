@@ -309,6 +309,22 @@ even with `!=`. Use `WHERE owner = null` to find objects without an owner. A
 query that is certainly a mistake, such as `DELETE player SCAN WHERE 1 = 1`, is
 rejected before it runs.
 
+For long lists read a page at a time. Every page costs the same:
+
+```elixir
+query = "GET player WHERE guild = $guild ORDER BY gold DESC"
+{:ok, %{rows: rows, next: next}} = DB.page(db, query, %{guild: 1}, size: 50)
+{:ok, %{rows: more}} = DB.page(db, query, %{guild: 1}, size: 50, after: next)
+
+# Or let a stream follow the pages.
+db |> DB.stream(query, %{guild: 1}) |> Stream.map(& &1["name"]) |> Enum.take(200)
+
+# Structs of an Ecto schema.
+{:ok, page} = DB.Ecto.page(db, Player, "WHERE guild = $guild ORDER BY gold DESC", %{guild: 1})
+```
+
+See [Pages](actions.md#queries) for the index they need.
+
 `UPDATE` and `DELETE` accept the same clauses. Bare names in `SET` are fields of
 the object being changed:
 

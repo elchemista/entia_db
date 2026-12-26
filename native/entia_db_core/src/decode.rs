@@ -17,7 +17,7 @@
 //!          | {:execute, name} | {:execute, name, [{name, expr | target}]}
 //! query   := {:query, type, clauses}
 //! clauses := [where: expr, in: group, order: name | {name, :asc | :desc},
-//!             limit: expr, scan: boolean]
+//!             limit: expr, page: expr, after: expr, scan: boolean]
 //! target  := {:param, name} | {:object, type, expr}
 //! field   := {:field, target, name}
 //!            ({:field, name} in una query: campo dell'oggetto esaminato)
@@ -373,6 +373,8 @@ impl Decoder {
                 (Some("where"), v) => select.filter = Some(self.expr(v, &at)?),
                 (Some("in"), v) => select.group = Some(self.group(v, &at)?),
                 (Some("limit"), v) => select.limit = Some(self.expr(v, &at)?),
+                (Some("page"), v) => select.page = Some(self.expr(v, &at)?),
+                (Some("after"), v) => select.after = Some(self.expr(v, &at)?),
                 (Some("scan"), Term::Bool(scan)) => select.scan = *scan,
                 (Some("order"), Term::Tuple(order)) => {
                     select.order = match order.as_slice() {

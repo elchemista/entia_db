@@ -226,6 +226,7 @@ fn write_op(db: &Database, t: &Term) -> Result<super::WriteOp> {
                 count: size(count)?,
                 prefix,
                 since: u64::try_from(integer(since)?).map_err(|_| invalid("negative revision"))?,
+                after: None,
             })))
         }
         (Some("put"), [id, map]) => Ok(WriteOp::Put(state(id)?, fields(map)?)),

@@ -71,7 +71,7 @@ pub(crate) fn limit(e: &Expr) -> Result<()> {
     match (e, kind(e)?) {
         (Expr::Lit(Value::Int(n)), _) if *n >= 0 => Ok(()),
         (Expr::Lit(_), _) | (_, Kind::Null | Kind::Bool | Kind::Text | Kind::Bytes) => {
-            Err(wrong("LIMIT must be a non-negative integer"))
+            Err(wrong("LIMIT and PAGE need a non-negative integer"))
         }
         _ => Ok(()),
     }

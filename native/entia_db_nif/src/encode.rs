@@ -225,22 +225,28 @@ fn encode_step<'a>(env: Env<'a>, step: &core::db::Step) -> Term<'a> {
         .expect("map_put on a map")
 }
 
+fn encode_found<'a>(env: Env<'a>, rows: &[(core::Key, Arc<core::Fields>)]) -> Term<'a> {
+    let rows: Vec<Term> = rows
+        .iter()
+        .map(|(key, fields)| {
+            let id = key.to_value();
+            let fields = fields.iter().map(|(k, v)| (AsRef::<str>::as_ref(k), v));
+            encode_pairs(env, std::iter::once(("id", &id)).chain(fields))
+        })
+        .collect();
+    rows.encode(env)
+}
+
 pub(super) fn encode_output<'a>(env: Env<'a>, out: &core::Output) -> Term<'a> {
     match out {
         core::Output::None => atoms::nil().encode(env),
         core::Output::Value(v) => encode_value(env, v),
         core::Output::Map(m) => encode_pairs(env, m.iter().map(|(k, v)| (k, v))),
-        core::Output::Rows(rows) => {
-            let rows: Vec<Term> = rows
-                .iter()
-                .map(|(key, fields)| {
-                    let id = key.to_value();
-                    let fields = fields.iter().map(|(k, v)| (AsRef::<str>::as_ref(k), v));
-                    encode_pairs(env, std::iter::once(("id", &id)).chain(fields))
-                })
-                .collect();
-            rows.encode(env)
-        }
+        core::Output::Rows(rows) => encode_found(env, rows),
+        core::Output::Page { rows, next } => Term::map_new(env)
+            .map_put(atoms::rows(), encode_found(env, rows))
+            .and_then(|m| m.map_put(atoms::next(), next.as_deref()))
+            .expect("map_put on a map"),
         core::Output::Steps { steps, changes } => {
             let result = steps
                 .last()

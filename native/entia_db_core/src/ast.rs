@@ -81,6 +81,9 @@ pub struct Select {
     /// Campo (o `id`) e verso decrescente. Senza, l'ordine è per `id`.
     pub order: Option<(String, bool)>,
     pub limit: Option<Expr>,
+    /// `PAGE n [AFTER segnalibro]`: al posto di `LIMIT`.
+    pub page: Option<Expr>,
+    pub after: Option<Expr>,
 }
 
 impl Select {
@@ -92,6 +95,8 @@ impl Select {
             filter: None,
             order: None,
             limit: None,
+            page: None,
+            after: None,
         }
     }
 }
@@ -422,7 +427,8 @@ pub enum Show {
     /// `SHOW tipo(id)` e `SHOW ACTOR nome(id)`: la query che lo trova.
     Object(Box<Select>),
     /// `SHOW tipo WHERE …`, con le clausole di `GET`.
-    Found(Box<Select>),
+    /// Il testo, senza `AFTER`, serve per il comando della pagina dopo.
+    Found(Box<Select>, String),
     Trace(String),
 }
 
