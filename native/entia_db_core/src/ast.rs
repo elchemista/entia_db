@@ -53,13 +53,28 @@ pub struct Action {
     pub stmts: Vec<Stmt>,
 }
 
+impl Action {
+    /// La ricerca eseguita da una SHOW.
+    pub(crate) fn search(select: Box<Select>) -> Self {
+        Self {
+            mode: Mode::Execute,
+            atomic: false,
+            relaxed: false,
+            stmts: vec![Stmt {
+                kind: StmtKind::Find { select, fields: None },
+                loc: Default::default(),
+            }],
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stmt {
     pub kind: StmtKind,
     pub loc: Loc,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum Target {
     /// `$ship`: un parametro che contiene un'identità o un `ObjectRef`.
     Param(String),
@@ -69,10 +84,22 @@ pub enum Target {
     Row,
 }
 
+/// I controlli delle clausole avvengono dopo il parsing. Le loro posizioni
+/// non fanno parte dell'impronta usata per riprendere la pagina.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct QueryLoc {
+    pub filter: Loc,
+    pub limit: Loc,
+    pub page: Loc,
+    pub after: Loc,
+}
+
 /// `tipo [IN group g(k)] [SCAN] [WHERE filtro] [ORDER BY campo [DESC]]
 /// [LIMIT n]`: gli oggetti di un tipo scelti da una condizione.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Select {
+    #[serde(skip)]
+    pub loc: QueryLoc,
     pub ty: String,
     pub group: Option<GroupRef>,
     /// Ammette di visitare tutto il tipo se nessun indice serve la query.
@@ -89,6 +116,7 @@ pub struct Select {
 impl Select {
     pub fn all(ty: String) -> Select {
         Select {
+            loc: QueryLoc::default(),
             ty,
             group: None,
             scan: false,
@@ -101,13 +129,13 @@ impl Select {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct GroupRef {
     pub name: String,
     pub key: Expr,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct FieldRef {
     pub target: Target,
     pub field: String,
@@ -240,7 +268,7 @@ impl StmtKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum BinOp {
     Eq,
     Ne,
@@ -293,7 +321,7 @@ impl BinOp {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum Expr {
     Lit(Value),
     Param(String),
@@ -460,6 +488,11 @@ pub enum EventStmt {
 /// Istruzioni di catalogo scritte in EAL.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CatalogStmt {
+    DefineAction {
+        name: String,
+        source: String,
+        action: Action,
+    },
     DefineRule(Box<RuleDef>),
     DropRule(String),
     Event(EventStmt),

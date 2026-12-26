@@ -130,7 +130,7 @@ defmodule EntiaDB.SimulateTest do
   end
 
   test "simulations keep a consistent state while others write", %{db: db} do
-    {:ok, _, _} =
+    {:ok, _, initial} =
       DB.execute(db, "ATOMIC CREATE acc(1) WITH n = 500 CREATE acc(2) WITH n = 500 END")
 
     move = "ATOMIC DECREASE acc(1).n BY 1 INCREASE acc(2).n BY 1 END"
@@ -141,10 +141,11 @@ defmodule EntiaDB.SimulateTest do
 
     for i <- 1..100 do
       steps = String.duplicate("RETURN acc(1).n RETURN acc(2).n ", 10)
-      {:ok, sim, _} = DB.execute(db, "SIMULATE DO #{steps} END")
+      {:ok, sim, revision} = DB.execute(db, "SIMULATE DO #{steps} END")
       totals = sim.steps |> Enum.map(& &1.result) |> Enum.chunk_every(2)
       assert [[a, b]] = Enum.uniq(totals)
       assert a + b == 1000, "simulation #{i}"
+      assert revision == initial + (b - 500)
     end
 
     Task.await_many(writers)

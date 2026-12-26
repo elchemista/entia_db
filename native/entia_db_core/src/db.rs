@@ -1299,6 +1299,10 @@ impl Database {
                     return Err(err("missing_param", format!("parameter `${name}` is missing")))
                 }
                 (_, None) => {}
+                (ParamUse::Value, Some(Param::Value(Value::Str(s))))
+                    if s.len() > crate::value::limits::MAX_STRING_BYTES
+                        && s.len() <= crate::value::limits::MAX_CURSOR_BYTES
+                        && plan.takes_cursor(name) => {}
                 (ParamUse::Value | ParamUse::Any, Some(Param::Value(v))) => check_value(v)?,
                 (ParamUse::Object | ParamUse::Any, Some(Param::Record(_))) => {}
                 (ParamUse::Object | ParamUse::Any, Some(Param::Object(identity))) => {
@@ -1544,13 +1548,7 @@ impl<'a> View<'a> {
     fn propose_with(&self, plan: &Plan, params: Params, grants: &Grants, edits: &Edits) -> Result<Proposal> {
         self.check_storage()?;
         self.authorize(grants)?;
-        if plan.instance != self.instance {
-            return Err(Error::new(
-                "foreign_plan",
-                Phase::Validate,
-                "the plan was prepared by another instance",
-            ));
-        }
+        plan.check_instance(self.instance)?;
         if plan.action.mode == Mode::Simulate {
             let mut seen = self.preview(plan, params, grants, edits)?;
             let entry = LogEntry {

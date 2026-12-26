@@ -57,8 +57,13 @@ defmodule EntiaDB.Fork do
     name = to_string(name)
 
     with {:ok, instance} <- instance(db),
-         :ok <- check_name(name),
-         {:ok, source} <- source(db, name, opts[:persist] == true),
+         :ok <- check_name(name) do
+      lifecycle(instance, name, fn -> create_new(db, instance, name, opts[:persist] == true) end)
+    end
+  end
+
+  defp create_new(db, instance, name, persist) do
+    with {:ok, source} <- source(db, name, persist),
          :ok <- check_free(db, name) do
       start(instance, name, source)
     end
@@ -68,26 +73,36 @@ defmodule EntiaDB.Fork do
   def get(db, name) do
     name = to_string(name)
 
-    with {:ok, instance} <- instance(db) do
-      case Registry.lookup(@registry, {:fork, instance, name}) do
-        [{_, {_, fork}}] when fork != nil -> {:ok, fork}
-        [{pid, _}] -> await(pid, name)
-        [] -> reopen(db, instance, name)
-      end
+    with {:ok, instance} <- instance(db), do: lookup(db, instance, name)
+  end
+
+  defp lookup(db, instance, name) do
+    case Registry.lookup(@registry, {:fork, instance, name}) do
+      [{_, {_, fork}}] when fork != nil -> {:ok, fork}
+      [{pid, _}] -> await(pid, name)
+      [] -> lifecycle(instance, name, fn -> reopen(db, instance, name) end)
     end
+  end
+
+  # Serializza solo creazione, riapertura e rimozione dello stesso nome.
+  defp lifecycle(instance, name, fun) do
+    :global.trans({{__MODULE__, instance, name}, self()}, fun, [node()])
   end
 
   defp reopen(db, instance, name) do
     file = file(db, name)
 
-    if file && name =~ @name && File.exists?(file) do
-      case start(instance, name, {:open, file, options(db)}) do
-        # Un altro processo lo ha aperto nello stesso momento.
-        {:error, %Error{code: :already_exists}} -> get(db, name)
-        result -> result
-      end
-    else
-      unknown(name)
+    case Registry.lookup(@registry, {:fork, instance, name}) do
+      [{pid, _}] ->
+        await(pid, name)
+
+      [] when is_binary(file) ->
+        if name =~ @name && File.exists?(file),
+          do: start(instance, name, {:open, file, options(db)}),
+          else: unknown(name)
+
+      [] ->
+        unknown(name)
     end
   end
 
@@ -95,12 +110,71 @@ defmodule EntiaDB.Fork do
     name = to_string(name)
 
     with {:ok, instance} <- instance(db) do
-      open = Registry.lookup(@registry, {:fork, instance, name})
-      Enum.each(open, fn {pid, _} -> stop(pid) end)
-      file = name =~ @name && file(db, name)
-      saved = file && File.exists?(file)
-      if saved, do: Enum.each([file, file <> ".wal"], &File.rm/1)
-      if open != [] or saved, do: :ok, else: unknown(name)
+      lifecycle(instance, name, fn -> drop_named(db, instance, name) end)
+    end
+  end
+
+  defp drop_named(db, instance, name) do
+    owner = Registry.lookup(@registry, {:fork, instance, name})
+    file = if name =~ @name, do: file(db, name)
+
+    with :ok <- no_children(file),
+         :ok <- close_owner(owner),
+         :ok <- remove_child_dir(file) do
+      remove_fork(file, name, owner != [])
+    end
+  end
+
+  defp no_children(nil), do: :ok
+
+  defp no_children(file) do
+    case File.ls(file <> ".forks") do
+      {:error, :enoent} -> :ok
+      {:ok, []} -> :ok
+      {:ok, _} -> error(:invalid_param, "drop the saved child forks of #{file} first")
+      error -> posix(error, file <> ".forks")
+    end
+  end
+
+  # Un figlio potrebbe essere stato salvato durante la chiusura. rmdir
+  # elimina soltanto directory vuote, anche per più livelli di discendenti.
+  defp remove_child_dir(nil), do: :ok
+
+  defp remove_child_dir(file) do
+    case File.rmdir(file <> ".forks") do
+      {:error, :enoent} -> :ok
+      result -> posix(result, file <> ".forks")
+    end
+  end
+
+  defp close_owner([]), do: :ok
+  defp close_owner([{pid, _}]), do: close(pid)
+
+  defp remove_fork(nil, name, open), do: if(open, do: :ok, else: unknown(name))
+
+  defp remove_fork(file, name, open) do
+    # Se il database non si può eliminare il WAL deve rimanere intatto.
+    with :ok <- check_file(file <> ".wal"),
+         {:ok, main} <- remove_file(file),
+         {:ok, wal} <- remove_file(file <> ".wal") do
+      if open or main or wal, do: :ok, else: unknown(name)
+    end
+  end
+
+  defp check_file(path) do
+    case File.lstat(path) do
+      {:ok, %{type: :regular}} -> :ok
+      {:error, :enoent} -> :ok
+      {:ok, _} -> error(:storage_error, "expected a regular file at #{path}")
+      error -> posix(error, path)
+    end
+  end
+
+  defp remove_file(path) do
+    case File.rm(path) do
+      :ok -> {:ok, true}
+      {:error, :enoent} -> {:ok, false}
+      error -> posix(error, path)
     end
   end
 
@@ -149,18 +223,30 @@ defmodule EntiaDB.Fork do
   end
 
   @doc "Closes the forks of an instance. Saved ones stay on disk."
-  def close_all(instance) do
-    for pid <-
-          Registry.select(@registry, [{{{:fork, instance, :_}, :"$1", :_}, [], [:"$1"]}]),
-        do: stop(pid)
-
-    :ok
+  def close_all(db) do
+    case instance(db) do
+      {:ok, instance} -> close_children(instance)
+      {:error, %Error{code: :closed}} -> :ok
+      error -> error
+    end
   end
 
-  defp stop(pid) do
-    GenServer.stop(pid, :normal, :infinity)
+  defp close_children(instance) do
+    @registry
+    |> Registry.select([{{{:fork, instance, :_}, :"$1", :_}, [], [:"$1"]}])
+    |> Enum.reduce_while(:ok, fn pid, :ok ->
+      case close(pid) do
+        :ok -> {:cont, :ok}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  def close(pid) do
+    GenServer.call(pid, :close, :infinity)
   catch
-    :exit, _ -> :ok
+    :exit, {:noproc, _} -> :ok
+    :exit, {:normal, _} -> :ok
   end
 
   # ---- Steps -----------------------------------------------------------
@@ -271,15 +357,28 @@ defmodule EntiaDB.Fork do
   def handle_continue({key, source}, _state) do
     result = open(source)
 
-    with {:ok, fork} <- result,
-         do: Registry.update_value(@registry, key, fn {mode, _} -> {mode, fork} end)
+    with {:ok, fork} <- result do
+      {:ok, _} = Registry.register(@registry, {fork, :fork_owner}, nil)
+      Registry.update_value(@registry, key, fn {mode, _} -> {mode, fork} end)
+    end
 
     {:noreply, result}
   end
 
   @impl true
+  def handle_call(:close, _from, {:ok, fork} = state) do
+    case DB.close(fork) do
+      :ok ->
+        for key <- Registry.keys(@registry, self()), do: Registry.unregister(@registry, key)
+        {:stop, :normal, :ok, :closed}
+
+      error ->
+        {:reply, error, state}
+    end
+  end
+
   def handle_call(:db, _from, {:ok, _} = result), do: {:reply, result, result}
-  def handle_call(:db, _from, error), do: {:stop, :normal, error, error}
+  def handle_call(_, _from, error), do: {:stop, :normal, error, error}
 
   @impl true
   def handle_info(_, state), do: {:noreply, state}
@@ -309,7 +408,7 @@ defmodule EntiaDB.Fork do
   defp posix(:ok, _), do: :ok
 
   defp posix({:error, reason}, file),
-    do: error(:storage_error, "cannot save the fork to #{file}: #{:file.format_error(reason)}")
+    do: error(:storage_error, "cannot access #{file}: #{:file.format_error(reason)}")
 
   # ---- Helpers ---------------------------------------------------------
 
@@ -325,9 +424,19 @@ defmodule EntiaDB.Fork do
   defp check_free(db, name) do
     file = file(db, name)
 
-    if file && File.exists?(file),
-      do: error(:already_exists, "fork `#{name}` already exists"),
-      else: :ok
+    cond do
+      is_nil(file) ->
+        :ok
+
+      File.exists?(file) ->
+        error(:already_exists, "fork `#{name}` already exists")
+
+      File.exists?(file <> ".wal") ->
+        error(:storage_error, "remove the remaining WAL of `#{name}` with DROP FORK")
+
+      true ->
+        no_children(file)
+    end
   end
 
   defp check_name(name) do
@@ -339,18 +448,10 @@ defmodule EntiaDB.Fork do
   defp file(db, name), do: if(dir = dir(db), do: Path.join(dir, name <> ".redb"))
 
   defp dir(db) do
-    with {path, opts} <- Runtime.origin(db) do
-      case opts[:namespace] do
-        nil -> path <> ".forks"
-        name -> Path.join(path <> ".forks", "ns-" <> Base.encode16(to_string(name), case: :lower))
-      end
-    end
+    with {dir, _} <- Runtime.origin(db), do: dir
   end
 
-  defp options(db) do
-    {_, opts} = Runtime.origin(db)
-    Keyword.take(Enum.to_list(opts), [:wal, :history, :log_retention, :runtime])
-  end
+  defp options(db), do: elem(Runtime.origin(db), 1)
 
   defp instance(db), do: Native.execute(db, :instance, nil) |> from_native()
   defp from_native({:ok, _} = ok), do: ok

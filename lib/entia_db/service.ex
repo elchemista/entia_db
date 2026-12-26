@@ -350,7 +350,7 @@ defmodule EntiaDB.Service do
             inspect(params |> Map.keys() |> Enum.sort())
         )
 
-      Enum.any?(slot_params, &(params[&1] != :value)) ->
+      Enum.any?(slot_params, &(params[&1] == :object)) ->
         error(:invalid_service, "action `#{id}`: slots can only fill value parameters")
 
       true ->

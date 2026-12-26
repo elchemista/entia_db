@@ -5,7 +5,7 @@
 
 mod query;
 pub use query::Cursor;
-pub(crate) use query::Scans;
+pub(crate) use query::{page_size, read_cursor, Scans};
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -61,7 +61,7 @@ impl ReadState for OneObject<'_> {
 
 pub type Params = BTreeMap<String, Param>;
 
-pub type Entries<'a> = Box<dyn Iterator<Item = (&'a Identity, &'a Record)> + 'a>;
+pub type Entries<'a> = Box<dyn Iterator<Item = (Cow<'a, [crate::db::views::Scalar]>, &'a Identity, &'a Record)> + 'a>;
 
 /// Stato confermato visibile all'esecutore.
 pub trait ReadState {
@@ -333,7 +333,13 @@ impl<'a, S: ReadState> Tx<'a, S> {
         if let Some(ty) = ty {
             ids.retain(|id| id.ty == ty);
         }
-        let visits = self.visits.get() + ids.len();
+        self.visit(ids.len())?;
+        self.charge(ids.len())?;
+        Ok(ids.into_iter().collect())
+    }
+
+    fn visit(&self, n: usize) -> Result<()> {
+        let visits = self.visits.get().saturating_add(n);
         if visits > limits::MAX_TOUCHED_OBJECTS {
             return Err(exec_err(
                 "limit_exceeded",
@@ -341,8 +347,7 @@ impl<'a, S: ReadState> Tx<'a, S> {
             ));
         }
         self.visits.set(visits);
-        self.charge(ids.len())?;
-        Ok(ids.into_iter().collect())
+        Ok(())
     }
 
     pub(crate) fn run_for(&mut self, id: Identity, action: &Action) -> Result<()> {
@@ -684,6 +689,10 @@ impl<'a, S: ReadState> Tx<'a, S> {
             Value::Bytes(b) => b.len(),
             _ => return Ok(()),
         };
+        self.charge_size(n)
+    }
+
+    fn charge_size(&self, n: usize) -> Result<()> {
         let bytes = self.bytes.get().saturating_add(n);
         if bytes > limits::MAX_ACTION_BYTES {
             return Err(exec_err(
@@ -1296,14 +1305,7 @@ impl<'a, S: ReadState> Tx<'a, S> {
                     Value::Bool(self.in_group(&identity, &group))
                 }
                 Expr::Reduce { op, ty, field, group } => self.reduce(op, ty.as_deref(), field.as_deref(), group)?,
-                Expr::Aggregate { op, field, select } => {
-                    let rows = self.select(select, usize::MAX)?;
-                    let values = match field {
-                        None => vec![Value::Int(1); rows.len()],
-                        Some(f) => rows.iter().filter_map(|r| r.fields.get(f).cloned()).collect(),
-                    };
-                    fold(op, values)?
-                }
+                Expr::Aggregate { op, field, select } => self.aggregate(select, op, field.as_deref())?,
             };
         check_value(&v).map_err(|e| e.with_phase(Phase::Execute))?;
         self.charge_bytes(&v)?;
@@ -1315,19 +1317,13 @@ impl<'a, S: ReadState> Tx<'a, S> {
     /// Un insieme vuoto dà 0 per `COUNT` e `SUM`, NULL per gli altri.
     fn reduce(&self, op: &str, ty: Option<&str>, field: Option<&str>, group: &GroupRef) -> Result<Value> {
         let group = self.group(group)?;
-        let mut values = Vec::new();
+        let mut fold = Fold::default();
         for id in self.members(&group, ty)? {
-            let Some(r) = self.current(&id) else { continue };
-            match field {
-                None => values.push(Value::Int(1)),
-                Some(f) => {
-                    if let Some(v) = r.fields.get(f) {
-                        values.push(v.clone());
-                    }
-                }
+            if let Some(record) = self.current(&id) {
+                fold.add(op, field, &id, &record.fields)?;
             }
         }
-        fold(op, values)
+        fold.finish(op)
     }
 
     /// In un filtro un operando assente rende assente il risultato.
@@ -1350,41 +1346,55 @@ impl<'a, S: ReadState> Tx<'a, S> {
     }
 }
 
-fn fold(op: &str, values: Vec<Value>) -> Result<Value> {
-    let numbers = || values.iter().filter(|v| matches!(v, Value::Int(_) | Value::Float(_)));
-    Ok(match op {
-        "count" => Value::Int(values.len() as i64),
-        "sum" | "avg" => {
-            let mut total = Value::Int(0);
-            for v in numbers() {
-                total = arith(BinOp::Add, &total, v)?;
+/// Riduzione incrementale. Una lettura interrotta conserva solo il totale
+/// (o il valore migliore) e il numero di contributi.
+#[derive(Clone, Debug, Default)]
+struct Fold {
+    value: Option<Value>,
+    count: i64,
+}
+
+impl Fold {
+    fn add(&mut self, op: &str, field: Option<&str>, id: &Identity, fields: &Fields) -> Result<()> {
+        let v = match field {
+            None => Value::Int(1),
+            Some("id") => id.id.to_value(),
+            Some(name) => match fields.get(name) {
+                Some(v) => v.clone(),
+                None => return Ok(()),
+            },
+        };
+        match op {
+            "count" => self.count += 1,
+            "sum" | "avg" if matches!(v, Value::Int(_) | Value::Float(_)) => {
+                let total = self.value.as_ref().unwrap_or(&Value::Int(0));
+                self.value = Some(arith(BinOp::Add, total, &v)?);
+                self.count += 1;
             }
-            let n = numbers().count();
-            match (op, n) {
-                ("sum", _) => total,
-                (_, 0) => Value::Null,
-                _ => Value::Float(as_f64(&total) / n as f64),
-            }
-        }
-        "min" | "max" => {
-            let mut best: Option<Value> = None;
-            // Un NULL o un booleano non si ordina: se fosse il primo
-            // membro nasconderebbe tutti gli altri valori.
-            for v in values.into_iter().filter(|v| v.lang_cmp(v).is_some()) {
-                let better = match &best {
-                    None => true,
-                    Some(b) => v
-                        .lang_cmp(b)
-                        .is_some_and(|o| if op == "min" { o.is_lt() } else { o.is_gt() }),
-                };
-                if better {
-                    best = Some(v);
+            "min" | "max" if v.lang_cmp(&v).is_some() => {
+                if self.value.as_ref().is_none_or(|best| {
+                    v.lang_cmp(best)
+                        .is_some_and(|o| if op == "min" { o.is_lt() } else { o.is_gt() })
+                }) {
+                    self.value = Some(v);
                 }
             }
-            best.unwrap_or(Value::Null)
+            _ => {}
         }
-        _ => return Err(exec_err("invalid_ast", format!("unknown reduction `{op}`"))),
-    })
+        Ok(())
+    }
+
+    fn finish(self, op: &str) -> Result<Value> {
+        Ok(match op {
+            "count" => Value::Int(self.count),
+            "sum" => self.value.unwrap_or(Value::Int(0)),
+            "avg" => self
+                .value
+                .map_or(Value::Null, |v| Value::Float(as_f64(&v) / self.count as f64)),
+            "min" | "max" => self.value.unwrap_or(Value::Null),
+            _ => return Err(exec_err("invalid_ast", format!("unknown reduction `{op}`"))),
+        })
+    }
 }
 
 fn check_field_count(map: &Fields) -> Result<()> {

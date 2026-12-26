@@ -156,6 +156,13 @@ revision. An action can produce one result through `GET` or `RETURN`.
 | Repeated operation | Plan returned by `DB.prepare/2` | The open instance |
 | Shared named operation | Atom or `"EXECUTE name"` | Source stored in the database, plan rebuilt on open |
 
+### Check EAL without opening a database
+
+Use `DB.check_syntax/1` for text and `DB.validate/1` for syntax and static
+checks. Both return `:ok` or `{:error, %EntiaDB.Error{}}`. The second also
+accepts a structured action AST. To check a directory of EAL files in CI,
+run [`mix entia.doctor --eal queries/*.eal`](actions.md#checking-eal-offline).
+
 ### Validate, simulate, then commit
 
 Move 50 units of charge from a charging station to the vehicle. `VALIDATE` reports how the
@@ -309,7 +316,8 @@ even with `!=`. Use `WHERE owner = null` to find objects without an owner. A
 query that is certainly a mistake, such as `DELETE player SCAN WHERE 1 = 1`, is
 rejected before it runs.
 
-For long lists read a page at a time. Every page costs the same:
+For long lists, read one page at a time. An ordered index lets the next page
+start at the saved position. Extra filters can increase the work per page.
 
 ```elixir
 query = "GET player WHERE guild = $guild ORDER BY gold DESC"

@@ -96,6 +96,10 @@ pub(super) fn execute_db<'a>(
             }
             return Ok((atoms::ok(), db.instance).encode(env));
         }
+        if op == atoms::namespace() {
+            let guard = db.read_db();
+            return Ok((atoms::ok(), guard.as_ref().ok_or_else(closed)?.namespace()).encode(env));
+        }
         if op == atoms::backup() {
             return backup(env, db, params);
         }
@@ -417,12 +421,13 @@ fn run_fork<'a>(
     params: Term<'a>,
     grants: &core::Grants,
 ) -> Res<Term<'a>> {
+    let revision = fork.revision();
     let output = core::db::run_steps(fork, steps, &to_params(params)?, grants, &mut |work| {
         db.yield_to_writers();
         work(db.read_db().as_ref().ok_or_else(closed)?);
         Ok(())
     })?;
-    answer(env, db, &output)
+    Ok(answer(env, revision, &output))
 }
 
 /// Una lettura lunga cede il passo a chi scrive, come una simulazione.
@@ -446,9 +451,27 @@ fn read(db: &ResourceArc<DbResource>, plan: &core::Plan, params: core::Params) -
     }
 }
 
-fn answer<'a>(env: Env<'a>, db: &ResourceArc<DbResource>, output: &core::Output) -> Res<Term<'a>> {
-    let revision = db.read_db().as_ref().ok_or_else(closed)?.revision();
-    Ok((atoms::ok(), encode_output(env, output), revision).encode(env))
+fn answer<'a>(env: Env<'a>, revision: u64, output: &core::Output) -> Term<'a> {
+    (atoms::ok(), encode_output(env, output), revision).encode(env)
+}
+
+/// La ricerca può cedere il lock. Se una scrittura ne ha cambiato la
+/// revisione, ripeti ricerca e descrizione insieme per garantire il progresso.
+fn show_at_revision(db: &ResourceArc<DbResource>, text: &str, params: core::Params) -> Res<(u64, core::Output)> {
+    let guard = db.read_db();
+    let database = guard.as_ref().ok_or_else(closed)?;
+    let revision = database.revision();
+    let Some(search) = database.show_search(text)? else {
+        return Ok((revision, database.show(text, params)?));
+    };
+    drop(guard);
+    let found = read(db, &search.plan, params.clone())?;
+    let guard = db.read_db();
+    let database = guard.as_ref().ok_or_else(closed)?;
+    if revision == found.revision && revision == database.revision() {
+        return Ok((revision, database.explain(&search, found.output)?));
+    }
+    Ok((database.revision(), database.show(text, params)?))
 }
 
 /// I fork con nome sono database separati, ognuno con i propri processi
@@ -515,44 +538,30 @@ pub(super) fn run_action<'a>(
             _ => {}
         }
     }
-    if grants.0.is_empty() && action.is_binary() {
-        let text: String = action
-            .decode()
-            .map_err(|_| core::Error::new("type_error", core::Phase::Parse, "action text must be valid UTF-8"))?;
-        if core::parser::is_catalog(&text) {
-            return define(env, db, &text, params);
+    let text = action.is_binary().then(|| eal_text(action)).transpose()?;
+    if let Some(text) = text {
+        if grants.0.is_empty() && core::parser::is_catalog(text) {
+            if expected.is_some() {
+                return Err(arg_error("a simulation basis applies to one action"));
+            }
+            return define(env, db, text, params);
         }
-    }
-    if action.is_binary() {
-        let text: String = action
-            .decode()
-            .map_err(|_| core::Error::new("type_error", core::Phase::Parse, "action text must be valid UTF-8"))?;
-        let show = core::parser::is_show(&text);
-        let simulation = core::parser::is_simulation(&text);
-        let fork = core::parser::is_fork(&text);
+        let show = core::parser::is_show(text);
+        let simulation = core::parser::is_simulation(text);
+        let fork = core::parser::is_fork(text);
         if (show || simulation || fork) && expected.is_some() {
             return Err(arg_error("a simulation basis applies to one action"));
         }
         if fork {
-            return fork_command(env, &text);
+            return fork_command(env, text);
         }
         if show {
             let params = to_params(params)?;
-            let search = db.read_db().as_ref().ok_or_else(closed)?.show_search(&text)?;
-            let output = match search {
-                None => db.read_db().as_ref().ok_or_else(closed)?.show(&text, params)?,
-                Some(search) => {
-                    let found = read(db, &search.plan, params)?;
-                    db.read_db()
-                        .as_ref()
-                        .ok_or_else(closed)?
-                        .explain(&search, found.output)?
-                }
-            };
-            return answer(env, db, &output);
+            let (revision, output) = show_at_revision(db, text, params)?;
+            return Ok(answer(env, revision, &output));
         }
         if simulation {
-            let steps = core::parser::parse_simulation(&text)?;
+            let steps = core::parser::parse_simulation(text)?;
             advance_if_due(env, db)?;
             let mut fork = db.read_db().as_ref().ok_or_else(closed)?.virtual_fork()?;
             return run_fork(env, db, &mut fork, steps, params, &grants);
@@ -566,17 +575,14 @@ pub(super) fn run_action<'a>(
         _ => None,
     };
     let registered = match registered {
-        None if action.is_binary() => {
-            let text: String = action.decode().unwrap_or_default();
-            core::parser::parse_registered(&text).map(|(name, mode)| {
-                let mode = match mode {
-                    core::ast::Mode::Execute => "execute",
-                    core::ast::Mode::Simulate => "simulate",
-                    core::ast::Mode::Validate => "validate",
-                };
-                (name, mode.to_string())
-            })
-        }
+        None => text.and_then(core::parser::parse_registered).map(|(name, mode)| {
+            let mode = match mode {
+                core::ast::Mode::Execute => "execute",
+                core::ast::Mode::Simulate => "simulate",
+                core::ast::Mode::Validate => "validate",
+            };
+            (name, mode.to_string())
+        }),
         given => given,
     };
     let resource = action.decode::<ResourceArc<PlanResource>>().ok();

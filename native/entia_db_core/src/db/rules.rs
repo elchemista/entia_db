@@ -183,8 +183,9 @@ pub(super) struct RuleRun {
 }
 
 impl Database {
-    /// Verifica una regola e prepara il suo corpo.
-    pub(crate) fn compile_rule(&self, def: &RuleDef, source: &str) -> Result<CompiledRule> {
+    /// I binding del trigger e il corpo sono verificabili anche senza catalogo.
+    pub(crate) fn rule_plan(def: &RuleDef, instance: u64) -> Result<Plan> {
+        let prepare = |action| plan::validate(action, instance);
         check_name_len(&def.name, "rule name")?;
         if let Some(ty) = def.trigger.subject_type() {
             check_name_len(ty, "type name")?;
@@ -193,11 +194,11 @@ impl Database {
         if def.body.is_empty() {
             return Err(fail("syntax_error", "a rule needs at least one statement"));
         }
-        if def.body.iter().any(|s| s.kind.produces_result()) {
-            return Err(fail(
+        if let Some(stmt) = def.body.iter().find(|s| s.kind.produces_result()) {
+            return Err(stmt.loc.attach(fail(
                 "invalid_param",
                 "a rule has no result: GET and RETURN are not allowed",
-            ));
+            )));
         }
         for stmt in &def.body {
             for target in write_target(&stmt.kind) {
@@ -219,7 +220,7 @@ impl Database {
                 ));
             }
         }
-        let body = self.prepare(Action {
+        let body = prepare(Action {
             mode: Mode::Execute,
             atomic: true,
             relaxed: false,
@@ -227,7 +228,7 @@ impl Database {
         })?;
         let mut used: Vec<(String, ParamUse)> = body.params.iter().map(|(k, v)| (k.clone(), *v)).collect();
         if let Some(filter) = &def.filter {
-            let check = self.prepare(Action {
+            let check = prepare(Action {
                 mode: Mode::Execute,
                 atomic: true,
                 relaxed: false,
@@ -259,6 +260,11 @@ impl Database {
                 (Some(_), ParamUse::Object | ParamUse::Any) => {}
             }
         }
+        Ok(body)
+    }
+
+    pub(crate) fn compile_rule(&self, def: &RuleDef, source: &str) -> Result<CompiledRule> {
+        let body = Self::rule_plan(def, self.instance)?;
         Ok(CompiledRule {
             source: def.after_commit.then(|| source.to_owned()),
             text: source.to_owned(),
@@ -342,6 +348,7 @@ impl Database {
                 }
                 Ok(out)
             }
+            CatalogStmt::DefineAction { name, source, action } => self.define_action(name, source, action),
             CatalogStmt::Event(stmt) => self.define_event(stmt),
             CatalogStmt::Describe(name, doc) => self.describe_actor(name, doc),
             CatalogStmt::DefineRule(def) => {

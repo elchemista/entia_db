@@ -230,7 +230,10 @@ fn encode_found<'a>(env: Env<'a>, rows: &[(core::Key, Arc<core::Fields>)]) -> Te
         .iter()
         .map(|(key, fields)| {
             let id = key.to_value();
-            let fields = fields.iter().map(|(k, v)| (AsRef::<str>::as_ref(k), v));
+            let fields = fields
+                .iter()
+                .map(|(k, v)| (AsRef::<str>::as_ref(k), v))
+                .filter(|(k, _)| *k != "id");
             encode_pairs(env, std::iter::once(("id", &id)).chain(fields))
         })
         .collect();

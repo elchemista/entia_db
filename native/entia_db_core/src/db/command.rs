@@ -662,7 +662,8 @@ impl Database {
                 return read(Reply::Done);
             }
             (Some("define"), [n, Term::Str(src)]) => {
-                edits.insert(Slot::Action(name(n)?), Some(Definition::Action(src.clone())));
+                let outcome = self.define_action(name(n)?, src.clone(), parser::parse_action(src)?)?;
+                return Ok((Reply::Done, outcome.notifications));
             }
             (Some("handler"), [ty, n, Term::Str(src)]) => {
                 let ty = match ty {

@@ -3,6 +3,7 @@
 //! intervallo o scansione restituiscano ancora gli stessi oggetti.
 use super::*;
 use crate::Key;
+use std::borrow::Cow;
 use views::Scalar;
 
 /// Una lettura alla revisione `since` vale ancora se oggi trova lo stesso
@@ -184,6 +185,9 @@ impl crate::exec::Committed<'_> {
                 // Il resto degli oggetti con la chiave del cursore, poi le altre.
                 let mut same = None;
                 if let Some((key, id)) = cursor {
+                    if key < lower || key > upper || (key == lower && !inclusive.0) || (key == upper && !inclusive.1) {
+                        return Err(fail("invalid_param", "the page position is outside the index range"));
+                    }
                     let (start, end) = if *descending {
                         to = Excluded(key);
                         (Unbounded, Excluded(id))
@@ -222,7 +226,7 @@ impl crate::exec::Committed<'_> {
         let overlay = self.overlay.map(|o| &o.objects);
         let changed: Vec<_> = overlay.into_iter().flatten().filter(|(id, _)| id.ty == *ty).collect();
         if changed.is_empty() {
-            return Ok(Box::new(base.map(|(_, id, row)| (id, row))));
+            return Ok(Box::new(base.map(|(key, id, row)| (Cow::Borrowed(key), id, row))));
         }
         let descending = matches!(
             query,
@@ -234,7 +238,7 @@ impl crate::exec::Committed<'_> {
             .into_iter()
             .filter_map(|(id, row)| {
                 let row = row.as_ref()?;
-                Some((query.entry(id, row)?, id, row))
+                Some((query.entry(id, &row.with_defaults(self.defaults.get(ty)))?, id, row))
             })
             .filter(|(key, id, _)| {
                 cursor.is_none_or(|(at, last)| {
@@ -268,9 +272,9 @@ impl crate::exec::Committed<'_> {
                 (next, _) => next.is_some(),
             };
             if published {
-                base.next().map(|(_, id, row)| (id, row))
+                base.next().map(|(key, id, row)| (Cow::Borrowed(key), id, row))
             } else {
-                staged.next().map(|(_, id, row)| (id, row))
+                staged.next().map(|(key, id, row)| (Cow::Owned(key), id, row))
             }
         })))
     }
@@ -287,7 +291,7 @@ impl<'a> View<'a> {
         let unchanged = state
             .matching(&check.ty, &check.query, check.after.as_ref())?
             .take(limit)
-            .all(|(id, row)| seen.accept(check, id, row));
+            .all(|(_, id, row)| seen.accept(check, id, row));
         let same_end = match &check.prefix {
             Some((_, last)) => seen.last == last.as_ref(),
             None => true,

@@ -36,6 +36,23 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub(crate) fn check_instance(&self, instance: u64) -> Result<()> {
+        if self.instance != instance {
+            return Err(Error::new(
+                "foreign_plan",
+                Phase::Validate,
+                "the plan was prepared by another instance",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn takes_cursor(&self, name: &str) -> bool {
+        self.action.stmts.iter().any(|stmt| {
+            matches!(&stmt.kind, StmtKind::Find { select, .. } if matches!(&select.after, Some(Expr::Param(p)) if p == name))
+        })
+    }
+
     pub fn instance(&self) -> u64 {
         self.instance
     }
@@ -349,33 +366,39 @@ impl Validator {
         if let Some((field, _)) = &select.order {
             check_name_len(field, "field name")?;
         }
+        let loc = &select.loc;
         if select.page.is_some() && select.limit.is_some() {
-            return Err(Error::new(
+            return Err(loc.limit.attach(Error::new(
                 "invalid_ast",
                 Phase::Validate,
                 "PAGE already limits the rows: remove LIMIT",
-            ));
-        }
-        if select.after.is_some() && select.page.is_none() {
-            return Err(Error::new(
-                "invalid_ast",
-                Phase::Validate,
-                "AFTER continues a query with PAGE",
-            ));
+            )));
         }
         if let Some(after) = &select.after {
-            self.expr(after)?;
+            if select.page.is_none() {
+                return Err(loc.after.attach(Error::new(
+                    "invalid_ast",
+                    Phase::Validate,
+                    "AFTER continues a query with PAGE",
+                )));
+            }
+            self.expr(after).map_err(|e| loc.after.attach(e))?;
+            crate::lint::after(after).map_err(|e| loc.after.attach(e))?;
         }
-        if let Some(limit) = select.limit.as_ref().or(select.page.as_ref()) {
-            self.expr(limit)?;
-            crate::lint::limit(limit)?;
+        if let Some(page) = &select.page {
+            self.expr(page).map_err(|e| loc.page.attach(e))?;
+            crate::lint::page(page).map_err(|e| loc.page.attach(e))?;
+        }
+        if let Some(limit) = &select.limit {
+            self.expr(limit).map_err(|e| loc.limit.attach(e))?;
+            crate::lint::limit(limit).map_err(|e| loc.limit.attach(e))?;
         }
         if let Some(filter) = &select.filter {
             self.row = true;
             let checked = self.expr(filter);
             self.row = false;
-            checked?;
-            crate::lint::filter(filter)?;
+            checked.map_err(|e| loc.filter.attach(e))?;
+            crate::lint::filter(filter).map_err(|e| loc.filter.attach(e))?;
         }
         Ok(())
     }
@@ -430,6 +453,13 @@ impl Validator {
                 self.group(g)
             }
             Expr::Aggregate { field, select, .. } => {
+                if select.order.is_some() || select.limit.is_some() {
+                    return Err(Error::new(
+                        "invalid_ast",
+                        Phase::Validate,
+                        "reductions do not accept ORDER BY or LIMIT",
+                    ));
+                }
                 if let Some(field) = field {
                     check_name_len(field, "field name")?;
                 }

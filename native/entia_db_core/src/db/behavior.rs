@@ -35,6 +35,23 @@ pub(super) enum Program {
 }
 
 impl Database {
+    fn executable(&self, action: Action) -> Result<Plan> {
+        let plan = self.prepare(action)?;
+        if plan.action.mode != Mode::Execute {
+            return Err(fail("invalid_param", "expected an executable action"));
+        }
+        Ok(plan)
+    }
+
+    /// Un solo percorso per DEFINE ACTION e il comando strutturato.
+    pub(super) fn define_action(&mut self, name: String, source: String, action: Action) -> Result<Outcome> {
+        let plan = self.executable(action)?;
+        let edits = Edits::from([(Slot::Action(name.clone()), Some(Definition::Action(source)))]);
+        let out = self.commit_assigned(Vec::new(), Vec::new(), edits, Output::None, CommitKind::Strongest)?;
+        self.actions.insert(name, Arc::new(plan));
+        Ok(out)
+    }
+
     /// `parse` distingue un sorgente nuovo da uno già salvato nel catalogo.
     pub(super) fn compile_program(
         &self,
@@ -46,15 +63,12 @@ impl Database {
             Definition::Action(src) | Definition::Reaction { src, .. } => src,
             _ => return Err(fail("storage_error", "expected action source")),
         };
-        let plan = self.prepare(parse(src)?)?;
-        if plan.action.mode != Mode::Execute {
-            return Err(fail("invalid_param", "expected an executable action"));
-        }
+        let plan = self.executable(parse(src)?)?;
         if let Slot::Action(name) = slot {
             return Ok(Program::Action(name.clone(), Arc::new(plan)));
         }
         for (name, kind) in &plan.params {
-            if (name == "self") != (*kind == ParamUse::Object) {
+            if *kind != ParamUse::Any && (name == "self") != (*kind == ParamUse::Object) {
                 return Err(fail("invalid_param", "$self is the only object parameter of a handler"));
             }
         }

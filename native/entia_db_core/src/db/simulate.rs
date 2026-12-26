@@ -120,6 +120,10 @@ pub struct Fork {
 }
 
 impl Fork {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// Riporta nel livello privato il passato consegnato dai commit veri.
     fn catch_up(&mut self, db: &Database) {
         let changed = std::mem::take(&mut *lock(&self.past.changed));
@@ -155,6 +159,14 @@ impl Fork {
 pub(super) struct Forks(Vec<Weak<Past>>);
 
 impl Forks {
+    fn register(&mut self, past: &Arc<Past>) {
+        // Anche senza commit le letture concluse non devono accumularsi.
+        if self.0.len() == self.0.capacity() {
+            self.0.retain(|past| past.strong_count() > 0);
+        }
+        self.0.push(Arc::downgrade(past));
+    }
+
     /// Prima della pubblicazione: senza fork aperti non costa nulla.
     pub(super) fn record(&mut self, changes: &[Change]) {
         self.0.retain(|past| past.strong_count() > 0);
@@ -191,20 +203,22 @@ fn run_unit(fork: &mut Fork, unit: &Unit<'_>, lend: Lend<'_>) -> Result<Preview>
 }
 
 fn run_step(fork: &mut Fork, unit: Unit<'_>, lend: Lend<'_>) -> Result<Step> {
-    let preview = run_unit(fork, &unit, lend)?;
+    let mut preview = run_unit(fork, &unit, lend)?;
     let mut changes = Net::default();
     changes.add(&preview.changes);
-    let mut events = preview.events;
     let mut jobs = queued(&preview.edits);
     let mut failed = Vec::new();
     // Le regole `AFTER COMMIT` partono subito, senza ritentare.
     while let Some(job) = jobs.pop_front() {
         let Unit::Job(_, saved) = &job else { continue };
         match run_unit(fork, &job, lend) {
-            Ok(preview) => {
-                changes.add(&preview.changes);
-                jobs.extend(queued(&preview.edits));
-                events.extend(preview.events);
+            Ok(job) => {
+                changes.add(&job.changes);
+                jobs.extend(queued(&job.edits));
+                preview.events.extend(job.events);
+                preview.fired.extend(job.fired);
+                preview.mail.extend(job.mail);
+                preview.schedules.extend(job.schedules);
             }
             Err(e) if e.phase == Phase::Storage => return Err(e),
             Err(e) => failed.push((saved.name.clone(), e.to_string())),
@@ -213,7 +227,7 @@ fn run_step(fork: &mut Fork, unit: Unit<'_>, lend: Lend<'_>) -> Result<Step> {
     Ok(Step {
         result: preview.output,
         changes: changes.changes(),
-        events,
+        events: preview.events,
         fired: preview.fired,
         mail: preview.mail,
         schedules: preview.schedules,
@@ -270,7 +284,7 @@ impl Database {
     pub fn virtual_fork(&self) -> Result<Fork> {
         self.check_storage()?;
         let past = Arc::new(Past::default());
-        lock(&self.forks).0.push(Arc::downgrade(&past));
+        lock(&self.forks).register(&past);
         Ok(Fork {
             instance: self.instance,
             overlay: BatchOverlay::default(),
@@ -330,7 +344,12 @@ impl Database {
 pub fn is_long_read(plan: &Plan) -> bool {
     use crate::ast::{Expr, Select, StmtKind};
     fn long(select: &Select) -> bool {
-        select.scan || (select.limit.is_none() && select.page.is_none())
+        // Il limite riguarda le righe restituite. Un filtro residuo può
+        // scartare anche tutti i candidati prima di raggiungerlo.
+        select.scan
+            || select.filter.is_some()
+            || select.group.is_some()
+            || (select.limit.is_none() && select.page.is_none())
     }
     fn within(e: &Expr) -> bool {
         match e {
@@ -362,6 +381,7 @@ pub fn is_long_read(plan: &Plan) -> bool {
 
 /// Esegue una sola lettura a fette. Vede il database com'era all'inizio.
 pub fn read_long(fork: &mut Fork, plan: &Plan, params: &Params, lend: Lend<'_>) -> Result<Outcome> {
+    plan.check_instance(fork.instance)?;
     let revision = fork.revision;
     let seen = run_unit(fork, &Unit::Action(plan, params, &Grants::default()), lend)?;
     Ok(Outcome {
@@ -399,7 +419,7 @@ impl Snapshot {
         };
         while let Some(ty) = self.types.front() {
             let cursor = self.cursor.take();
-            for (i, (id, row)) in state.matching(ty, &query, cursor.as_ref())?.enumerate() {
+            for (i, (_, id, row)) in state.matching(ty, &query, cursor.as_ref())?.enumerate() {
                 self.objects.push((id.clone(), row.clone()));
                 if i % CHECK == CHECK - 1 && Instant::now() >= deadline {
                     self.cursor = Some((Vec::new(), id.clone()));
@@ -426,4 +446,21 @@ fn queued(edits: &Edits) -> VecDeque<Unit<'static>> {
             _ => None,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_only_traffic_reclaims_dead_forks_and_keeps_live_ones() {
+        let mut forks = Forks::default();
+        let active = Arc::new(Past::default());
+        forks.register(&active);
+        for _ in 0..10_000 {
+            forks.register(&Arc::new(Past::default()));
+        }
+        assert!(forks.0.len() < 32);
+        assert!(forks.0[0].ptr_eq(&Arc::downgrade(&active)));
+    }
 }

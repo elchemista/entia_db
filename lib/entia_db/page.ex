@@ -3,23 +3,26 @@ defmodule EntiaDB.Page do
   # Pagine e stream di una query EAL. Il piano si prepara una volta sola: per
   # ogni pagina cambia soltanto il segnalibro.
   alias EntiaDB, as: DB
-  alias EntiaDB.Error
+  alias EntiaDB.{Error, Native}
 
-  @size "__page_size"
-  @after_ "__page_after"
+  # Un parametro del testo EAL non può contenere un punto.
+  @size :"page.size"
+  @after_ :"page.after"
 
   def page(db, query, params, opts) do
     with {:ok, opts} <- options(opts, 50),
          {:ok, plan} <- prepare(db, query),
-         do: read(db, plan, given(params, opts[:size]), opts[:after])
+         {:ok, given} <- given(params, opts[:size]),
+         do: read(db, plan, given, opts[:after])
   end
 
   def stream(db, query, params, opts) do
     Stream.resource(
       fn ->
         with {:ok, opts} <- options(opts, 500),
-             {:ok, plan} <- prepare(db, query) do
-          {plan, given(params, opts[:size]), {:from, opts[:after]}}
+             {:ok, plan} <- prepare(db, query),
+             {:ok, given} <- given(params, opts[:size]) do
+          {plan, given, {:from, opts[:after]}}
         else
           {:error, error} -> raise error
         end
@@ -40,21 +43,30 @@ defmodule EntiaDB.Page do
   end
 
   defp read(db, plan, params, position) do
-    with {:ok, page, _} <- DB.execute(db, plan, Map.put(params, @after_, position)),
+    given =
+      if is_map(params),
+        do: Map.put(params, @after_, position),
+        else: [{@after_, position} | params]
+
+    with {:ok, page, _} <- DB.execute(db, plan, given),
          do: {:ok, page}
   end
 
-  # A capo: la query può finire con un commento.
   defp prepare(db, query) when is_binary(query) do
-    text = query |> String.trim() |> String.trim_trailing(";")
-    DB.prepare(db, text <> "\nPAGE $#{@size} AFTER $#{@after_}")
+    case Native.prepare(db, {:page, query, @size, @after_}) do
+      {:ok, _} = result -> result
+      {:error, details} -> {:error, Error.from_native(details)}
+    end
   end
 
   defp prepare(_, _), do: invalid("expected the text of a GET query")
 
-  defp given(params, size) do
-    params |> Map.new(fn {k, v} -> {to_string(k), v} end) |> Map.put(@size, size)
-  end
+  defp given(params, _) when is_map_key(params, @size) or is_map_key(params, @after_),
+    do: invalid("reserved pagination parameter")
+
+  defp given(params, size) when is_map(params), do: {:ok, Map.put(params, @size, size)}
+  defp given(params, size) when is_list(params), do: {:ok, [{@size, size} | params]}
+  defp given(_, _), do: invalid("params must be a map or a keyword list")
 
   defp options(opts, size) do
     {:ok, Keyword.validate!(opts, size: size, after: nil)}

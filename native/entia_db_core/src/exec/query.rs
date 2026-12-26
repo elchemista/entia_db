@@ -15,6 +15,12 @@ pub(super) struct Row {
     pub fields: Arc<Fields>,
 }
 
+#[derive(Default)]
+struct Selected {
+    rows: Arc<Vec<Arc<Row>>>,
+    fold: Fold,
+}
+
 /// Vincoli su un campo ricavati dai termini in `AND` del filtro. Gli estremi
 /// sono coppie (valore, incluso).
 #[derive(Default)]
@@ -34,10 +40,13 @@ struct Scan {
     order: Option<(String, bool)>,
     limit: Option<usize>,
     rows: Arc<Vec<Arc<Row>>>,
+    fold: Fold,
     count: usize,
     last: Option<Key>,
     cursor: Option<Cursor>,
     work: usize,
+    bytes: usize,
+    visits: usize,
     complete: bool,
     done: bool,
     arranged: bool,
@@ -125,19 +134,35 @@ struct Wanted<'p> {
     limit: Option<usize>,
     paged: bool,
     after: Option<&'p Position>,
+    aggregate: Option<(&'p str, Option<&'p str>)>,
 }
 
 /// Impronta della query (FNV-1a): un segnalibro vale solo per la sua.
 struct Print(u64);
 
-impl std::fmt::Write for Print {
-    fn write_str(&mut self, text: &str) -> std::fmt::Result {
-        for byte in text.bytes() {
+impl std::io::Write for Print {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        for &byte in bytes {
             self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
         }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
 }
+
+impl Print {
+    fn add(&mut self, value: &impl serde::Serialize) -> Result<()> {
+        postcard::to_io(value, self)
+            .map(|_| ())
+            .map_err(|_| exec_err("invalid_param", "cannot encode the query"))
+    }
+}
+
+// Incrementare quando cambia la codifica della posizione o dell'impronta.
+const CURSOR_VERSION: u8 = 1;
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
@@ -154,6 +179,9 @@ fn encode(bytes: &[u8]) -> String {
 }
 
 fn decode(text: &str) -> Option<Vec<u8>> {
+    if text.len() > limits::MAX_CURSOR_BYTES || text.len() % 4 == 1 {
+        return None;
+    }
     let mut out = Vec::with_capacity(text.len() * 3 / 4);
     for chunk in text.as_bytes().chunks(4) {
         let mut n = 0u32;
@@ -162,9 +190,40 @@ fn decode(text: &str) -> Option<Vec<u8>> {
         }
         n <<= 6 * (4 - chunk.len());
         let bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
-        out.extend(&bytes[..chunk.len().checked_sub(1)?]);
+        if bytes[chunk.len() - 1..].iter().any(|b| *b != 0) {
+            return None;
+        }
+        out.extend(&bytes[..chunk.len() - 1]);
     }
     Some(out)
+}
+
+pub(crate) fn page_size(value: &Value) -> Result<usize> {
+    match value {
+        Value::Int(n) if *n > 0 && *n as u64 <= limits::MAX_QUERY_ROWS as u64 => Ok(*n as usize),
+        _ => Err(exec_err(
+            "type_error",
+            format!("PAGE needs an integer from 1 to {}", limits::MAX_QUERY_ROWS),
+        )),
+    }
+}
+
+/// Il formato del cursore è verificabile prima di conoscere i parametri.
+/// L'impronta della query, invece, dipende dai parametri dell'esecuzione.
+pub(crate) fn read_cursor(token: &Value) -> Result<(u64, Position)> {
+    let read = match token {
+        Value::Str(text) => decode(text),
+        _ => None,
+    };
+    read.and_then(|bytes| {
+        let ((version, print, position), tail) = postcard::take_from_bytes::<(u8, u64, Position)>(&bytes).ok()?;
+        (version == CURSOR_VERSION
+            && tail.is_empty()
+            && check_value(&position.0).is_ok()
+            && Key::from_value(&position.1.to_value()).is_ok())
+        .then_some((print, position))
+    })
+    .ok_or_else(|| exec_err("invalid_param", "AFTER needs the `next` of a previous page"))
 }
 
 struct Access {
@@ -402,7 +461,9 @@ impl<S: ReadState> Tx<'_, S> {
             (_, None, None) => 0,
             _ => 1,
         };
-        let ordered = field == "id";
+        // Se tutti i risultati hanno lo stesso valore, decide solo la chiave.
+        let by_id = field == "id" || bounds.get(field).is_some_and(|b| b.eq.is_some());
+        let ordered = by_id || exact.is_some();
         // Una pagina ha senso solo su un percorso già ordinato.
         let lead = |ordered: bool| wanted.paged && ordered;
         let mut best = (lead(ordered), rank, 0, false, ordered);
@@ -416,6 +477,10 @@ impl<S: ReadState> Tx<'_, S> {
             start: None,
         };
         for fields in self.base.indexes(&select.ty) {
+            // Gli indici fisici su id descrivono il payload, non la chiave EAL.
+            if fields.iter().any(|f| f == "id") {
+                continue;
+            }
             // Un indice composto omette chi non ha tutti i suoi campi: serve
             // solo se la query li esclude comunque.
             if !fields.iter().all(|f| f == field || bounds.contains_key(f.as_str())) {
@@ -429,7 +494,7 @@ impl<S: ReadState> Tx<'_, S> {
             let next = fields.get(equal);
             let range = next.and_then(|f| bounds.get(f.as_str()));
             let ordered = match next {
-                None => field == "id",
+                None => by_id,
                 Some(f) => f == field && equal + 1 == fields.len(),
             };
             let constrained = equal > 0 || range.is_some();
@@ -457,7 +522,7 @@ impl<S: ReadState> Tx<'_, S> {
             }
         }
         let bounded = best.1 > 0 || (select.filter.is_none() && wanted.limit.is_some() && access.ordered);
-        let sorted = !wanted.paged || access.ordered || exact.is_some();
+        let sorted = !wanted.paged || access.ordered;
         if bounded && !sorted && !select.scan {
             // L'indice che serve: prima le uguaglianze, poi l'ordine.
             let mut needed: Vec<&str> = bounds
@@ -504,7 +569,11 @@ impl<S: ReadState> Tx<'_, S> {
 
     /// Valore del segnalibro per questa riga.
     fn position(select: &Select, row: &Row) -> Position {
-        let value = select.order.as_ref().and_then(|(field, _)| row.fields.get(field));
+        let value = select
+            .order
+            .as_ref()
+            .filter(|(field, _)| field != "id")
+            .and_then(|(field, _)| row.fields.get(field));
         (value.cloned().unwrap_or(Value::Null), row.id.id.clone())
     }
 
@@ -520,7 +589,6 @@ impl<S: ReadState> Tx<'_, S> {
 
     /// Cambia con il tipo, il filtro, i valori dei suoi parametri e l'ordine.
     fn print(&self, select: &Select) -> Result<u64> {
-        use std::fmt::Write;
         fn names<'e>(e: &'e Expr, out: &mut BTreeSet<&'e str>) {
             let target = |t: &'e Target, out: &mut BTreeSet<&'e str>| match t {
                 Target::Param(p) => {
@@ -549,8 +617,8 @@ impl<S: ReadState> Tx<'_, S> {
             }
         }
         let mut print = Print(0xcbf2_9ce4_8422_2325);
-        let order = select.order.as_ref().filter(|o| **o != ("id".to_string(), false));
-        let _ = write!(print, "{} {:?} {:?} {order:?}", select.ty, select.group, select.filter);
+        let order = select.order.as_ref().filter(|(field, desc)| field != "id" || *desc);
+        print.add(&(&select.ty, &select.group, &select.filter, order))?;
         let mut used = BTreeSet::new();
         if let Some(group) = &select.group {
             names(&group.key, &mut used);
@@ -559,36 +627,36 @@ impl<S: ReadState> Tx<'_, S> {
             names(filter, &mut used);
         }
         for name in used {
-            let _ = match self.param(name)? {
-                Param::Ref(object) => write!(print, " {name}={}", object.identity),
-                other => write!(print, " {name}={other:?}"),
-            };
+            print.add(&name)?;
+            match self.param(name)? {
+                Param::Ref(object) => print.add(&Param::Object(object.identity.clone()))?,
+                other => print.add(other)?,
+            }
         }
         Ok(print.0)
     }
 
     /// Una pagina e il segnalibro della successiva, assente dopo l'ultima.
     pub(super) fn page(&self, select: &Select, size: &Expr) -> Result<(Vec<Arc<Row>>, Option<String>)> {
-        let size = match self.eval(size)? {
-            Value::Int(n) if n > 0 && n as u64 <= limits::MAX_QUERY_ROWS as u64 => n as usize,
-            _ => {
-                return Err(exec_err(
-                    "type_error",
-                    format!("PAGE needs an integer from 1 to {}", limits::MAX_QUERY_ROWS),
-                ))
-            }
-        };
+        let size = page_size(&self.eval(size)?)?;
         let print = self.print(select)?;
-        let after = match select.after.as_ref().map(|e| self.eval(e)).transpose()? {
+        // Un segnalibro base64 può superare il limite delle normali stringhe.
+        // Solo un parametro diretto di AFTER usa il limite dedicato.
+        let token = match &select.after {
+            Some(Expr::Param(name)) => {
+                let Param::Value(value) = self.param(name)? else {
+                    return Err(exec_err("invalid_param", "AFTER needs the next position of a page"));
+                };
+                self.charge(1)?;
+                self.charge_bytes(value)?;
+                Some(value.clone())
+            }
+            other => other.as_ref().map(|e| self.eval(e)).transpose()?,
+        };
+        let after = match token {
             None | Some(Value::Null) => None,
             Some(token) => {
-                let read = match &token {
-                    Value::Str(text) => decode(text),
-                    _ => None,
-                };
-                let (made_for, position) = read
-                    .and_then(|bytes| postcard::from_bytes::<(u64, Position)>(&bytes).ok())
-                    .ok_or_else(|| exec_err("invalid_param", "AFTER needs the `next` of a previous page"))?;
+                let (made_for, position) = read_cursor(&token)?;
                 if made_for != print {
                     return Err(exec_err("invalid_param", "this `next` belongs to a different query"));
                 }
@@ -599,24 +667,30 @@ impl<S: ReadState> Tx<'_, S> {
             limit: Some(size + 1),
             paged: true,
             after: after.as_ref(),
+            aggregate: None,
         };
-        let mut rows = Arc::unwrap_or_clone(self.select_rows(select, usize::MAX, wanted)?);
+        let mut rows = Arc::unwrap_or_clone(self.select_rows(select, usize::MAX, wanted)?.rows);
         let more = rows.len() > size;
         rows.truncate(size);
-        let next = rows.last().filter(|_| more).map(|row| {
-            let token = postcard::to_stdvec(&(print, Self::position(select, row)));
-            encode(&token.unwrap_or_default())
-        });
+        let next = rows
+            .last()
+            .filter(|_| more)
+            .map(|row| {
+                postcard::to_stdvec(&(CURSOR_VERSION, print, Self::position(select, row)))
+                    .map(|bytes| encode(&bytes))
+                    .map_err(|_| exec_err("invalid_param", "cannot encode the page position"))
+            })
+            .transpose()?;
         Ok((rows, next))
     }
 
-    /// Aggiunge l'oggetto al risultato se supera il filtro.
-    fn offer(&self, select: &Select, id: &Identity, record: &Record, rows: &mut Vec<Arc<Row>>) -> Result<()> {
+    /// Restituisce la riga se supera il filtro.
+    fn candidate(&self, select: &Select, id: &Identity, record: &Record) -> Result<Option<Arc<Row>>> {
         self.charge(1)?;
         let record = record.with_defaults(self.base.defaults(&id.ty));
         if let Some((field, _)) = &select.order {
             if field != "id" && !record.fields.contains_key(field) {
-                return Ok(());
+                return Ok(None);
             }
         }
         let row = Arc::new(Row {
@@ -627,23 +701,12 @@ impl<S: ReadState> Tx<'_, S> {
             Some(filter) => self.with_row(Some(Arc::clone(&row)), true, |tx| tx.boolean(filter))?,
             None => true,
         };
-        if keep {
-            rows.push(row);
-        }
-        Ok(())
+        Ok(keep.then_some(row))
     }
 
     /// Legge lo stato confermato lungo il percorso scelto. Su un fork si ferma
     /// quando scade il tempo e riprende alla prossima esecuzione.
-    fn scan(
-        &self,
-        select: &Select,
-        access: Access,
-        nth: usize,
-        stop: usize,
-        limit: Option<usize>,
-        paged: bool,
-    ) -> Result<Scan> {
+    fn scan(&self, select: &Select, access: Access, nth: usize, stop: usize, wanted: Wanted<'_>) -> Result<Scan> {
         /// Righe fra un controllo dell'orologio e il successivo.
         const CHECK: usize = 64;
         /// Oltre, conviene ordinare senza trattenere il database.
@@ -651,26 +714,36 @@ impl<S: ReadState> Tx<'_, S> {
         let saved = self
             .scans
             .and_then(|scans| scans.borrow_mut().resume(nth, &access.query));
+        // COUNT non dipende dall'ordine. Per le altre riduzioni preserva
+        // l'ordine per chiave anche con indici secondari e scritture proprie.
+        let streaming = wanted
+            .aggregate
+            .filter(|(op, _)| *op == "count" || (access.ordered && self.writes.is_empty()));
         let start = access.start;
         let mut scan = saved.unwrap_or_else(|| Scan {
             query: access.query,
             order: select.order.clone(),
             // Le righe prima del segnalibro si tolgono dopo.
-            limit: limit.filter(|_| start.is_some() || !paged),
+            limit: wanted.limit.filter(|_| start.is_some() || wanted.after.is_none()),
             rows: Arc::default(),
+            fold: Fold::default(),
             count: 0,
             last: None,
             cursor: start.clone(),
             work: 0,
+            bytes: 0,
+            visits: 0,
             complete: true,
             done: false,
             arranged: false,
         });
+        let started = (self.work.get(), self.bytes.get(), self.visits.get());
         self.charge(scan.work)?;
+        self.charge_size(scan.bytes)?;
+        self.visit(scan.visits)?;
         if scan.done {
             return Ok(scan);
         }
-        let started = self.work.get() - scan.work;
         let mut rows = Arc::unwrap_or_clone(std::mem::take(&mut scan.rows));
         let mut interrupted = false;
         {
@@ -682,23 +755,33 @@ impl<S: ReadState> Tx<'_, S> {
                     scan.complete = false;
                     break;
                 }
-                let Some((id, record)) = entries.next() else { break };
+                let Some((key, id, record)) = entries.next() else { break };
                 seen += 1;
                 scan.last = Some(id.id.clone());
                 if self.writes.contains_key(id) {
                     self.charge(1)?;
-                } else {
-                    self.offer(select, id, record, &mut rows)?;
+                } else if let Some((op, field)) = streaming.filter(|_| select.filter.is_none()) {
+                    self.charge(1)?;
+                    let record = record.with_defaults(self.base.defaults(&id.ty));
+                    scan.fold.add(op, field, id, &record.fields)?;
+                } else if let Some(row) = self.candidate(select, id, record)? {
+                    if let Some((op, field)) = streaming {
+                        scan.fold.add(op, field, id, &row.fields)?;
+                    } else {
+                        rows.push(row);
+                    }
                 }
                 if seen % CHECK == 0 && self.scans.is_some_and(|scans| scans.borrow().expired()) {
-                    scan.cursor = scan.query.entry(id, record).map(|key| (key, id.clone()));
+                    scan.cursor = Some((key.into_owned(), id.clone()));
                     interrupted = true;
                     break;
                 }
             }
             scan.count += seen;
         }
-        scan.work = self.work.get() - started;
+        scan.work = self.work.get() - started.0;
+        scan.bytes = self.bytes.get() - started.1;
+        scan.visits = self.visits.get() - started.2;
         scan.done = !interrupted;
         interrupted |= rows.len() > LONG;
         scan.rows = Arc::new(rows);
@@ -725,17 +808,30 @@ impl<S: ReadState> Tx<'_, S> {
             limit,
             ..Default::default()
         };
-        self.select_rows(select, cap, wanted)
+        Ok(self.select_rows(select, cap, wanted)?.rows)
     }
 
-    fn select_rows(&self, select: &Select, cap: usize, wanted: Wanted<'_>) -> Result<Arc<Vec<Arc<Row>>>> {
+    pub(super) fn aggregate(&self, select: &Select, op: &str, field: Option<&str>) -> Result<Value> {
+        let wanted = Wanted {
+            aggregate: Some((op, field)),
+            ..Default::default()
+        };
+        let Selected { rows, mut fold } = self.select_rows(select, usize::MAX, wanted)?;
+        for row in rows.iter() {
+            fold.add(op, field, &row.id, &row.fields)?;
+        }
+        fold.finish(op)
+    }
+
+    fn select_rows(&self, select: &Select, cap: usize, wanted: Wanted<'_>) -> Result<Selected> {
         let limit = wanted.limit;
         if let Some(filter) = &select.filter {
             self.check_schema(&select.ty, filter)?;
         }
         let Some(bounds) = self.bounds(select.filter.as_ref())? else {
-            return Ok(Arc::default());
+            return Ok(Selected::default());
         };
+        let mut fold = Fold::default();
         let mut rows: Arc<Vec<Arc<Row>>> = Arc::default();
         let mut arranged = false;
         let mut walked = false;
@@ -759,7 +855,7 @@ impl<S: ReadState> Tx<'_, S> {
         if let (Some(group), None) = (&select.group, &walk) {
             for id in self.members(&self.group(group)?, Some(&select.ty))? {
                 if let Some(record) = self.read(&id) {
-                    self.offer(select, &id, record, &mut own)?;
+                    own.extend(self.candidate(select, &id, record)?);
                 }
             }
         } else {
@@ -771,7 +867,8 @@ impl<S: ReadState> Tx<'_, S> {
             walked = start.is_some();
             let stop = limit.unwrap_or(usize::MAX).min(cap.saturating_add(1));
             let nth = self.selects.replace(self.selects.get() + 1);
-            let scan = self.scan(select, access, nth, stop, limit, wanted.after.is_some())?;
+            let scan = self.scan(select, access, nth, stop, wanted)?;
+            fold = scan.fold;
             self.queries.borrow_mut().push(MemberCheck {
                 ty: select.ty.clone(),
                 count: scan.count,
@@ -783,7 +880,7 @@ impl<S: ReadState> Tx<'_, S> {
             (rows, arranged) = (scan.rows, scan.arranged);
             for (id, record) in &self.writes {
                 if let (true, Some(record)) = (id.ty == select.ty, record) {
-                    self.offer(select, id, record, &mut own)?;
+                    own.extend(self.candidate(select, id, record)?);
                 }
             }
         }
@@ -802,6 +899,72 @@ impl<S: ReadState> Tx<'_, S> {
                 format!("a query returns or changes at most {cap} objects: narrow it or add LIMIT"),
             ));
         }
-        Ok(rows)
+        Ok(Selected { rows, fold })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Database, Options, Term};
+
+    #[test]
+    fn resume_uses_the_index_key_even_when_the_value_is_lazy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(dir.path().join("db.redb"), Options::default()).unwrap();
+        let rows: Vec<_> = (1..=129)
+            .map(|id| crate::db::WriteOp::Put(Identity::new("player", Key::Int(id)), Fields::new()))
+            .collect();
+        db.write(&rows).unwrap();
+        let field = Term::str("mana");
+        let add = Term::tuple(vec![
+            Term::atom("add_fields"),
+            Term::str("player"),
+            Term::List(vec![Term::tuple(vec![field.clone(), Term::str("integer")])]),
+            Term::Map(vec![(field.clone(), Term::Int(0))]),
+        ]);
+        let migration = Term::tuple(vec![
+            Term::Int(20261224090000),
+            Term::str("magic"),
+            Term::str(&"a".repeat(64)),
+            Term::List(vec![add]),
+        ]);
+        db.command(&Term::tuple(vec![
+            Term::atom("catalog_migrate"),
+            Term::List(vec![migration]),
+        ]))
+        .unwrap();
+        db.command(&Term::tuple(vec![
+            Term::atom("index"),
+            Term::str("player"),
+            Term::List(vec![field]),
+            Term::Bool(false),
+        ]))
+        .unwrap();
+
+        let view = db.view();
+        let base = view.committed();
+        let params = Params::new();
+        let plan = db.prepare_text("RETURN SUM player.id WHERE mana = 0").unwrap();
+        // Scadenza già raggiunta, quindi una sospensione ogni 64 candidati.
+        let scans = RefCell::new(Scans {
+            deadline: Some(std::time::Instant::now()),
+            ..Default::default()
+        });
+        for seen in [64, 128] {
+            let mut tx = Tx::new(&base, &params);
+            tx.scans = Some(&scans);
+            assert_eq!(tx.run(&plan.action).unwrap_err().code, "interrupted");
+            let saved = &scans.borrow().done[0];
+            assert_eq!(
+                saved.cursor,
+                Some((vec![Scalar(Value::Int(0))], Identity::new("player", Key::Int(seen))))
+            );
+            assert!(saved.rows.is_empty());
+        }
+        let mut tx = Tx::new(&base, &params);
+        tx.scans = Some(&scans);
+        tx.run(&plan.action).unwrap();
+        assert_eq!(tx.output, PendingOutput::Value(Value::Int(129 * 130 / 2)));
     }
 }

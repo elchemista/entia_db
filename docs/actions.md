@@ -54,17 +54,54 @@ the write block.
 | Structured AST | The SDK sends typed nodes and parameters with a format version. The engine checks structure, limits, and allowed operators. |
 | Prepared action | The client passes back a local reference to the already verified plan and the new parameters. The engine checks plan validity, types, and current permissions. |
 
-Text and AST flow into the same validator. The catalog resolves types,
-fields, indexes, and actions. The planner chooses access paths and produces a
-sequence of typed Rust instructions, the internal intermediate representation.
-Only the engine can build these instructions. A client can supply an AST, but
-cannot skip checks by sending internal instructions.
+Text and structured actions share a validator. `EntiaDB.prepare/2` returns
+a reusable plan tied to the open instance. Each execution binds the
+parameters and checks the preconditions against current data.
 
-`prepare` keeps the plan in the open instance. Every execution binds the
-parameters separately from the text, rechecks authorization, and evaluates
-the preconditions against current data. An incompatible change to the schema,
-to the indexes used, or to the definition returns `stale_plan`. A prepared
-plan does not carry the permissions of whoever created it.
+## Checking EAL offline
+
+Use `EntiaDB.check_syntax/1` to parse a complete UTF-8 input. Use
+`EntiaDB.validate/1` to include static checks such as parameter usage,
+incompatible query clauses, literal page sizes, cursor format and rule
+bindings. Both work without a database and have no side effects.
+
+```elixir
+query = "GET task\n  PAGE 0"
+:ok = EntiaDB.check_syntax(query)
+{:error, %EntiaDB.Error{phase: :validate, position: {2, 3}}} = EntiaDB.validate(query)
+
+:ok = EntiaDB.validate("GET task WHERE state = $state PAGE 20 AFTER $next")
+:ok = EntiaDB.validate({:get, {:query, :task, page: 20}})
+```
+
+A text error identifies a one-based line and column when available. An AST
+error uses `path` inside the versioned action. An offline check cannot tell
+whether an index or a registered action exists, whether a supplied cursor
+belongs to the current query, or whether the data meets a precondition.
+For repeated execution, call `prepare/2` directly. It includes the static
+checks and keeps the plan for reuse.
+
+### Checking files in CI
+
+```sh
+mix entia.doctor --eal queries/*.eal
+mix entia.doctor --eal actions/transfer.eal --syntax-only
+echo 'GET task WHERE done = $done PAGE 10' | mix entia.doctor --eal -
+```
+
+Each file or standard input holds one complete EAL command, including an
+`ATOMIC … END` block, `SIMULATE DO … END`, a catalog declaration, `WATCH`,
+`SHOW`, or a fork command. Use separate files for independent commands.
+The doctor checks all inputs, prints the first error per failed input and
+exits with a nonzero status if any check fails.
+
+```text
+queries/tasks.eal:2:3: validate type_error: PAGE needs an integer from 1 to 4096
+  PAGE 0
+  ^
+```
+
+Without `--eal`, the doctor checks [migrations](migrations.md).
 
 ## Language capabilities
 
@@ -261,8 +298,10 @@ reductions are expressions and take only `IN`, `SCAN` and `WHERE`. A type
 followed by `(` is still a single object: `GET fleet("F6")`.
 
 **Fields.** Inside `WHERE` and `SET` a bare name is a field of the object being
-examined and `id` is its key. In `SET` a missing field is an error, as in any
-other statement.
+examined and `id` is its key. Queries also use the key for projections, ordering
+and reductions such as `SUM player.id`. A payload field named `id` written via
+`DB.write` remains available through `DB.get`. EAL ignores secondary indexes that
+contain that field. In `SET` a missing field is an error.
 
 **Unknown comparisons.** `WHERE` uses the three-valued logic of SQL. A comparison
 is *unknown* when a field is missing or `null`, when a parameter is `null`, or
@@ -273,7 +312,7 @@ selects nothing, even in `DELETE … WHERE NOT …`. To test for absence write t
 literal: `status = null` or `status != null`.
 
 **Checks before running.** The engine rejects queries that cannot mean what they
-say: a `WHERE` that reads no field, a constant condition (`1 = 1`, `OR true`), a
+say: a `WHERE` that reads no field, a constant condition (`1 + 1 = 2`, `OR true`), a
 value compared with itself, `> null`, a number compared with a quoted string,
 `SET a = true AND b = 5` instead of a comma, or an invalid `LIMIT`. For a type
 with a schema, a value that does not match the declared type of a field is a
@@ -298,7 +337,7 @@ visits at most 4,096 members. A larger result is an error, never a truncated
 list. A `LIMIT` in index order stops reading as soon as it is satisfied. Every
 visited object counts toward the work budget below.
 
-**Pages.** `PAGE <n>` in place of `LIMIT` returns `rows` and `next`, a short
+**Pages.** `PAGE <n>` in place of `LIMIT` returns `rows` and `next`, a
 string that marks where the page ended. `AFTER` continues from there, and `next`
 is `nil` on the last page.
 
@@ -307,21 +346,27 @@ GET task WHERE state = "open" ORDER BY priority DESC PAGE 50
 GET task WHERE state = "open" ORDER BY priority DESC PAGE 50 AFTER $next
 ```
 
-The engine goes straight to the marked position in the index, so the thousandth
-page costs as much as the first. The rows must already be in order: by `id`, which
-needs no index, or by an index on the fields compared with `=` followed by the
-`ORDER BY` field, here `(state, priority)`. Without it the query fails with
+The engine can resume directly at the marked position in an ordered index.
+A filter on other fields can still require visiting many candidates. The rows
+must be in key order or in the order of an index on the fields compared with
+`=` followed by the `ORDER BY` field, here `(state, priority)`. When the order
+field is fixed by equality, the key breaks ties in the requested direction.
+Without a suitable index the query fails with
 `index_required` and names the index, or `SCAN` sorts everything for every page.
 `IN group g(k)` is paged by `id` without an index, whatever its size.
 
-`next` holds the position, not the data, and the database keeps nothing for it: it
-does not expire and works after a restart. It is valid only for the same type,
-filter, parameter values and order. The page size may change. Rows created or
-deleted between two pages never repeat others, but a row whose `ORDER BY` field
+`next` encodes the sort value and key. Its length depends on their size.
+The server stores no cursor state. The token survives a restart and works with
+the same type, group, filter, parameter values and order. The page size may change.
+Use a parameter for a large token so it stays outside the EAL text limit.
+After upgrading from unversioned tokens, start again with the first page.
+
+Rows created or deleted between two pages never repeat others, but a row whose `ORDER BY` field
 changes can appear twice or be missed. Page a fork when the list must stand still.
 
-`SHOW … PAGE n` ends with the command of the next page. From Elixir use
-`DB.page/4` and `DB.stream/4`, or `EntiaDB.Ecto.page/5` and `EntiaDB.Ecto.stream/5`
+`SHOW … PAGE n` includes the command for the next page when one exists.
+If the command exceeds the text limit, use `GET … PAGE n AFTER $next` instead.
+From Elixir use `DB.page/4` and `DB.stream/4`, or `EntiaDB.Ecto.page/5` and `EntiaDB.Ecto.stream/5`
 for structs.
 
 **Long reads.** A read that may visit many objects, such as `SCAN` or a `COUNT`
@@ -398,6 +443,10 @@ The answer holds the `result`, `changes`, `events`, fired rules, `mail` and
 `changes` of the whole sequence. Then everything is discarded: no revision, file write, notification, message or
 job remains. An error names its step.
 
+The returned revision identifies the snapshot at the start of the sequence.
+Each step includes the events, rules, messages and schedules produced by
+successful `AFTER COMMIT` jobs.
+
 The simulation is a *virtual fork*. It keeps in memory only the objects it
 changes and reads the others from the database. Other processes keep reading and
 committing: a long query pauses every half millisecond, lets waiting writers go
@@ -441,12 +490,22 @@ scheduled actions run in the fork on their own, as in any database. Handlers and
 callbacks registered from Elixir are not copied.
 
 A persistent fork does not include `MEMORY` objects. From Elixir use
-`DB.fork/3`, `DB.get_fork/2`, `DB.forks/1` and `DB.drop_fork/2`.
+`DB.fork/3`, `DB.get_fork/2`, `DB.forks/1` and `DB.drop_fork/2`. Closing a
+named fork discards an in-memory copy. A saved copy reopens on first use.
+Drop persistent children before dropping their parent.
+
+A database opened with a namespace stores its forks under
+`PATH.forks/ns-<hex-encoded namespace>/`. Older builds could save forks in
+the shared directory when the namespace option used a string key. The engine
+leaves these files in place. Verify their origin before moving a database
+and its companion WAL together while the databases are closed.
 
 ### Call a registered action
 
 `EXECUTE name WITH parameter = value, …` runs an action registered with
 `DEFINE ACTION` inside the same transaction, also in `FOR EACH` and in rules.
+Dotted names such as `shop.add` work directly. Use double quotes for names
+containing spaces or punctuation, as in `EXECUTE "add-item"`.
 Pass `type(id)` for an object and an expression for a value. `$name` alone is
 passed as it is. The action receives only the listed parameters. The last result
 of a block is its result. Calls nest up to 8 levels.
@@ -558,7 +617,7 @@ objects, and 256 events per action.
 
 | Request | Result and guarantees |
 | --- | --- |
-| `VALIDATE` | Checks form, names, types, parameters, limits, and permissions that can be verified without running the changes. Reports the preconditions still to be evaluated. |
+| `VALIDATE` | Prepares an action on an open database, checks any supplied arguments and reports the expected parameters without executing the action. |
 | `SIMULATE` | Uses the same executor on an isolated view at revision R. Returns allowed differences, objects involved, and expected events. Leaves data, in-memory history, revisions, mailboxes, and streams untouched. |
 | `EXECUTE` | Re-evaluates permissions, versions, and preconditions in the real transaction. An earlier simulation does not reserve resources. |
 | Actor dictionary | The service provides, in one call, the available actions, keywords, parameters, and examples. |
@@ -570,12 +629,12 @@ observer.
 
 ## Registered actions and behavior
 
-**P1 · Persistent catalog.** `DEFINE ACTION` assigns a name, version, and
-signature to a definition. For `transfer_resources` the signature requires a
-source, a destination, and a positive integer quantity. Keep the portable
-definition and rebuild the plan on reopening. `EXECUTE` accepts a name and
-parameters. Replacing an action must invalidate the plans of the previous
-version.
+`DEFINE ACTION inventory.add AS INCREASE $item.qty BY $n` stores the
+action source in the catalog. The engine rebuilds the plan on reopening.
+Call it with `EXECUTE inventory.add` and supply the parameters separately.
+Use double quotes for names with spaces or punctuation, as in
+`DEFINE ACTION "add-item" AS RETURN $n + 1` and `EXECUTE "add-item"`.
+The same parser handles definitions, calls and offline checks.
 
 **P1 · Messages and reactions.** `DEFINE OBJECT` describes fields and
 indexes. `SEND` enqueues a message under its destination policy. A declarative `ON MESSAGE`

@@ -230,6 +230,8 @@ pub mod limits {
     pub const MAX_NAME_BYTES: usize = 255;
     pub const MAX_STRING_BYTES: usize = 1 << 20;
     pub const MAX_BYTES: usize = 1 << 20;
+    /// Valore di ordinamento, chiave e intestazione, in base64.
+    pub const MAX_CURSOR_BYTES: usize = (MAX_STRING_BYTES + MAX_NAME_BYTES + 64).div_ceil(3) * 4;
     pub const MAX_TEXT_BYTES: usize = 64 * 1024;
     pub const MAX_STATEMENTS: usize = 256;
     pub const MAX_DEPTH: usize = 32;

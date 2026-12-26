@@ -39,7 +39,24 @@ defmodule EntiaDB.Runtime do
 
   # Dove è stato aperto il database: i fork persistenti stanno lì accanto.
   @doc false
-  def remember(db, path, opts), do: :ets.insert(@config, {{:origin, db}, {path, opts}})
+  def remember(db, path, namespace, opts) do
+    root = path <> ".forks"
+
+    dir =
+      if namespace,
+        do: Path.join(root, "ns-" <> Base.encode16(namespace, case: :lower)),
+        else: root
+
+    given = Map.new(opts, fn {key, value} -> {to_string(key), value} end)
+
+    inherited =
+      for key <- [:wal, :history, :log_retention],
+          name = Atom.to_string(key),
+          Map.has_key?(given, name),
+          do: {key, given[name]}
+
+    :ets.insert(@config, {{:origin, db}, {dir, [runtime: options(db)] ++ inherited}})
+  end
 
   @doc false
   def origin(db) do

@@ -6,6 +6,7 @@ defmodule EntiaDB.Native do
 
   def open(_path, _opts), do: :erlang.nif_error(:nif_not_loaded)
   def fork(_db), do: :erlang.nif_error(:nif_not_loaded)
+  def check_eal(_source, _validate), do: :erlang.nif_error(:nif_not_loaded)
   def prepare(_db, _action), do: :erlang.nif_error(:nif_not_loaded)
   def try_read(_target, _op, _type, _key), do: :erlang.nif_error(:nif_not_loaded)
   def execute_nif(_target, _action, _params), do: :erlang.nif_error(:nif_not_loaded)

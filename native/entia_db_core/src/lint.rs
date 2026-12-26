@@ -67,11 +67,31 @@ pub(crate) fn assignment(e: &Expr) -> Result<()> {
     kind(e).map(|_| ())
 }
 
+pub(crate) fn after(e: &Expr) -> Result<()> {
+    match e {
+        Expr::Lit(Value::Null) => Ok(()),
+        Expr::Lit(value) => crate::exec::read_cursor(value)
+            .map(drop)
+            .map_err(|e| e.with_phase(Phase::Validate)),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn page(e: &Expr) -> Result<()> {
+    match e {
+        Expr::Lit(value) => crate::exec::page_size(value)
+            .map(drop)
+            .map_err(|e| e.with_phase(Phase::Validate)),
+        _ if matches!(kind(e)?, Kind::Any | Kind::Number) => Ok(()),
+        _ => Err(wrong("PAGE needs a positive integer")),
+    }
+}
+
 pub(crate) fn limit(e: &Expr) -> Result<()> {
     match (e, kind(e)?) {
         (Expr::Lit(Value::Int(n)), _) if *n >= 0 => Ok(()),
         (Expr::Lit(_), _) | (_, Kind::Null | Kind::Bool | Kind::Text | Kind::Bytes) => {
-            Err(wrong("LIMIT and PAGE need a non-negative integer"))
+            Err(wrong("LIMIT needs a non-negative integer"))
         }
         _ => Ok(()),
     }
@@ -89,8 +109,8 @@ fn condition(e: &Expr, place: &str) -> Result<()> {
     }
 }
 
-fn number(e: &Expr, op: &str) -> Result<()> {
-    match kind(e)? {
+fn number(operand: Kind, op: &str) -> Result<()> {
+    match operand {
         Kind::Number | Kind::Any => Ok(()),
         other => Err(wrong(format!("`{op}` needs numbers, got a {}", other.name()))),
     }
@@ -144,7 +164,7 @@ fn kind(e: &Expr) -> Result<Kind> {
             Kind::Bool
         }
         Expr::Neg(a) => {
-            number(a, "-")?;
+            number(kind(a)?, "-")?;
             Kind::Number
         }
         Expr::Bin(op @ (BinOp::And | BinOp::Or), a, b) => {
@@ -156,9 +176,9 @@ fn kind(e: &Expr) -> Result<Kind> {
         Expr::Bin(op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div), a, b) => match (op, kind(a)?, kind(b)?) {
             (BinOp::Add, Kind::Text, Kind::Text | Kind::Any) | (BinOp::Add, Kind::Any, Kind::Text) => Kind::Text,
             (BinOp::Add, Kind::Any, Kind::Any) => Kind::Any,
-            _ => {
-                number(a, op.symbol())?;
-                number(b, op.symbol())?;
+            (_, left, right) => {
+                number(left, op.symbol())?;
+                number(right, op.symbol())?;
                 Kind::Number
             }
         },
@@ -167,6 +187,16 @@ fn kind(e: &Expr) -> Result<Kind> {
             Kind::Bool
         }
     })
+}
+
+fn constant(e: &Expr) -> bool {
+    match e {
+        Expr::Lit(_) => true,
+        Expr::Neg(a) | Expr::Not(a) => constant(a),
+        Expr::Bin(_, a, b) => constant(a) && constant(b),
+        Expr::Id(Target::Literal { id, .. }) => constant(id),
+        _ => false,
+    }
 }
 
 fn compare(op: BinOp, a: &Expr, b: &Expr) -> Result<()> {
@@ -179,7 +209,7 @@ fn compare(op: BinOp, a: &Expr, b: &Expr) -> Result<()> {
             right.name()
         )));
     }
-    if matches!((a, b), (Expr::Lit(_), Expr::Lit(_))) {
+    if constant(a) && constant(b) {
         return Err(wrong("a comparison between two constants has no effect"));
     }
     if a == b {

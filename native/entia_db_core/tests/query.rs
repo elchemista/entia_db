@@ -568,3 +568,45 @@ fn a_page_is_validated_at_commit() {
     run(&mut db, "CREATE player(12) WITH gold = 210");
     assert_eq!(db.check_basis(&basis).unwrap_err().code, "stale_simulation");
 }
+
+#[test]
+fn filtered_pages_yield_and_reductions_preserve_key_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(&dir);
+    for suffix in ["PAGE 1", "LIMIT 1"] {
+        let text = format!("GET item WHERE n = 1 AND id + 0 = 0 {suffix}");
+        assert!(db::is_long_read(&db.prepare_text(&text).unwrap()));
+    }
+    // Per chiave si perde l'unità nella somma. In ordine di n il risultato sarebbe 1.
+    for (i, n, amount) in [(1, 1, 1.0e20), (2, 3, 1.0), (3, 2, -1.0e20)] {
+        let fields = [("n", Value::Int(n)), ("amount", Value::Float(amount))]
+            .into_iter()
+            .collect();
+        db.write(&[db::WriteOp::Put(Identity::new("item", Key::Int(i)), fields)])
+            .unwrap();
+    }
+    let text = "RETURN SUM item.amount SCAN WHERE n > 0";
+    assert_eq!(value(&run(&mut db, text)), Value::Float(0.0));
+    index(&mut db, "item", &["n"]);
+    assert_eq!(value(&run(&mut db, text)), Value::Float(0.0));
+    assert_eq!(
+        value(&run(
+            &mut db,
+            "ATOMIC DELETE item(2) CREATE item(4) WITH n = 4 RETURN COUNT item WHERE n > 0 END"
+        )),
+        Value::Int(3)
+    );
+    run(
+        &mut db,
+        "ATOMIC CREATE big(1) WITH n = 9223372036854775807 CREATE big(2) WITH n = 1 END",
+    );
+    assert_eq!(error(&mut db, "RETURN SUM big.n SCAN"), "overflow");
+}
+
+#[test]
+fn arithmetic_validation_visits_long_chains_without_rechecking_each_subtree() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir);
+    let text = format!("GET t SCAN WHERE n{} = 5", " + 1".repeat(80));
+    db.prepare_text(&text).unwrap();
+}

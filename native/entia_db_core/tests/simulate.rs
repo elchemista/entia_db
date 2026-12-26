@@ -261,7 +261,10 @@ fn a_step_reports_everything_it_causes() {
     let names = |list: &[subscription::Event]| list.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
     assert_eq!(names(&steps[0].events), ["sold_out", "audited"]);
     let fired: Vec<&str> = steps[0].fired.iter().map(|f| f.rule.as_str()).collect();
-    assert_eq!(fired, ["reserve", "empty", "audit"]);
+    // "audit" mette in coda "audited", che completa lo stesso passo.
+    assert_eq!(fired, ["reserve", "empty", "audit", "audited"]);
+    assert!(steps[0].changes.iter().any(|change| change.identity.ty == "audit"
+        && change.after.as_ref().and_then(|row| row.fields.get("seen")) == Some(&Value::Bool(true))));
     assert_eq!(steps[0].mail.len(), 1);
     let touched: Vec<String> = steps[0].changes.iter().map(|c| c.identity.to_string()).collect();
     assert_eq!(touched, ["audit(1)", "bill(1)", "item(1)", "offer(1)"]);

@@ -210,8 +210,8 @@ impl Decoder {
                                 Term::Tuple(t) if t.first().is_some_and(|t| t.is_atom("object")) => {
                                     Arg::Object(self.target(v, &p(2))?)
                                 }
-                                Term::Tuple(t) if t.first().is_some_and(|t| t.is_atom("param")) => {
-                                    Arg::Param(name(&t[t.len() - 1], &p(2))?)
+                                Term::Tuple(t) if t.len() == 2 && t[0].is_atom("param") => {
+                                    Arg::Param(name(&t[1], &p(2))?)
                                 }
                                 _ => Arg::Value(self.expr(v, &p(2))?),
                             };
@@ -365,16 +365,26 @@ impl Decoder {
         let mut select = Box::new(Select::all(name(ty, &format!("{path}[1]"))?));
         let at = format!("{path}[2]");
         let mut seen = std::collections::BTreeSet::new();
-        for (k, v) in pairs(clauses, &at)? {
+        for (index, (k, v)) in pairs(clauses, &at)?.into_iter().enumerate() {
             if !seen.insert(k.as_name()) {
                 return Err(Error::new("duplicate_argument", Phase::Parse, "query clause given twice").at_path(&at));
             }
             match (k.as_name(), v) {
-                (Some("where"), v) => select.filter = Some(self.expr(v, &at)?),
+                (Some(key @ ("where" | "limit" | "page" | "after")), v) => {
+                    let path = match clauses {
+                        Term::Map(_) => format!("{at}.{key}"),
+                        _ => format!("{at}[{index}][1]"),
+                    };
+                    let (expr, loc) = match key {
+                        "where" => (&mut select.filter, &mut select.loc.filter),
+                        "limit" => (&mut select.limit, &mut select.loc.limit),
+                        "page" => (&mut select.page, &mut select.loc.page),
+                        _ => (&mut select.after, &mut select.loc.after),
+                    };
+                    *expr = Some(self.expr(v, &path)?);
+                    *loc = Loc::Path(path);
+                }
                 (Some("in"), v) => select.group = Some(self.group(v, &at)?),
-                (Some("limit"), v) => select.limit = Some(self.expr(v, &at)?),
-                (Some("page"), v) => select.page = Some(self.expr(v, &at)?),
-                (Some("after"), v) => select.after = Some(self.expr(v, &at)?),
                 (Some("scan"), Term::Bool(scan)) => select.scan = *scan,
                 (Some("order"), Term::Tuple(order)) => {
                     select.order = match order.as_slice() {

@@ -82,11 +82,14 @@ fn quoted(text: &str) -> String {
     out
 }
 
+fn plain_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// Nome di evento: senza virgolette quando la grammatica lo permette.
 fn event_name(name: &str) -> String {
-    let plain = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if plain {
+    if plain_name(name) {
         name.to_string()
     } else {
         quoted(name)
@@ -360,6 +363,11 @@ impl Database {
                 if plan.action.stmts.iter().all(reads) {
                     about.push("only reads".into());
                 }
+                let name = if name.split('.').all(plain_name) {
+                    name.clone()
+                } else {
+                    quoted(name)
+                };
                 (format!("EXECUTE {name}{with}{}", args.join(", ")), about.join(", "))
             })
             .collect();
@@ -513,15 +521,7 @@ impl Database {
             _ => return Err(fail("invalid_param", "expected a query")),
         };
         let ty = select.ty.clone();
-        let plan = self.prepare(Action {
-            mode: Mode::Execute,
-            atomic: false,
-            relaxed: false,
-            stmts: vec![Stmt {
-                kind: StmtKind::Find { select, fields: None },
-                loc: Default::default(),
-            }],
-        })?;
+        let plan = self.prepare(Action::search(select))?;
         Ok(Search { plan, ty, text })
     }
 
@@ -541,7 +541,14 @@ impl Database {
             .collect();
         let mut text = self.explain_objects(&search.ty, found, search.text.is_none(), listed)?;
         if let (Some(next), Some(command)) = (next, &search.text) {
-            text += &format!("\n\n{}\n{command} AFTER {}", note("next page"), quoted(&next));
+            let continuation = format!("{command} AFTER {}", quoted(&next));
+            if continuation.len() > crate::value::limits::MAX_TEXT_BYTES {
+                return Err(fail(
+                    "limit_exceeded",
+                    "the SHOW continuation is too long: use GET with AFTER $next",
+                ));
+            }
+            text += &format!("\n\n{}\n{continuation}", note("next page"));
         }
         Ok(Output::Value(Value::Str(text.into())))
     }
