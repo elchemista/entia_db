@@ -38,7 +38,7 @@ defmodule EntiaDB.ForkTest do
       eal!(db, "IN FORK trial DELETE order(2)")
       assert 1 == eal!(db, "IN FORK trial RETURN COUNT log SCAN")
       assert 3 == eal!(db, "RETURN COUNT order SCAN")
-      assert [] == eal!(db, "SHOW RULES")
+      assert "-- no rules" == eal!(db, "SHOW RULES")
     end
   end
 

@@ -2,7 +2,6 @@
 
 mod common;
 use common::*;
-use entia_db_core::db::Info;
 use entia_db_core::*;
 
 fn define(db: &mut Database, name: &str, source: &str) {
@@ -22,23 +21,11 @@ fn fails(db: &mut Database, text: &str, code: &str, hint: &str) {
     assert_eq!(db.revision(), revision, "{text}");
 }
 
-fn show(db: &Database, what: &str) -> Vec<Vec<(&'static str, Info)>> {
-    match db.show(&format!("SHOW {what}")).unwrap() {
-        Output::Catalog(rows) => rows,
-        other => panic!("expected a catalog, got {other:?}"),
+fn show(db: &Database, what: &str) -> String {
+    match db.show(what).unwrap_or_else(|e| panic!("{what}: {e}")) {
+        Output::Value(Value::Str(text)) => text.to_string(),
+        other => panic!("expected text, got {other:?}"),
     }
-}
-
-fn get<'a>(row: &'a [(&'static str, Info)], key: &str) -> &'a Info {
-    &row.iter().find(|(k, _)| *k == key).unwrap().1
-}
-
-fn list(items: &[&str]) -> Info {
-    Info::List(items.iter().map(|s| s.to_string()).collect())
-}
-
-fn map(items: &[(&str, &str)]) -> Info {
-    Info::Map(items.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect())
 }
 
 #[test]
@@ -256,35 +243,219 @@ fn show_describes_the_catalog() {
     define(&mut db, "add", "INCREASE $order.n BY $by");
     define(&mut db, "read", "GET order SCAN");
 
-    let types = show(&db, "TYPES");
-    assert_eq!(types.len(), 1);
-    assert_eq!(get(&types[0], "objects"), &Info::Number(2));
-    assert_eq!(get(&types[0], "fields"), &map(&[("n", "integer"), ("note", "string")]));
-    let events = show(&db, "events;");
-    assert_eq!(get(&events[0], "name"), &Info::Text("legacy".into()));
-    assert_eq!(get(&events[0], "declared"), &Info::Bool(false));
     assert_eq!(
-        get(&events[1], "fields"),
-        &map(&[("id", "integer"), ("note", "string optional")])
+        show(&db, "SHOW TYPES"),
+        "GET order LIMIT 10  -- 2 objects: n integer, note string"
     );
-    assert_eq!(get(&events[1], "rules"), &list(&["go"]));
-    let actions = show(&db, "ACTIONS");
     assert_eq!(
-        get(&actions[0], "params"),
-        &map(&[("by", "value"), ("order", "object")])
+        show(&db, "show events;"),
+        format!(
+            "{:55}  -- answered by old; fields not declared\n{}  -- answered by go",
+            "EMIT legacy", "DEFINE EVENT ship WITH id integer, note string OPTIONAL"
+        )
     );
-    assert_eq!(get(&actions[0], "read_only"), &Info::Bool(false));
-    assert_eq!(get(&actions[1], "read_only"), &Info::Bool(true));
-    let rules = show(&db, "RULES");
-    assert_eq!(get(&rules[0], "on"), &Info::Text("EVENT \"ship\"".into()));
-    assert_eq!(get(&rules[1], "after_commit"), &Info::Bool(true));
-    assert_eq!(get(&show(&db, "ACTORS")[0], "state"), &list(&["desk"]));
-    assert_eq!(get(&show(&db, "GROUPS")[0], "types"), &list(&["order"]));
-    for text in ["SHOW", "SHOW TABLES", "SHOW TYPES x"] {
+    assert_eq!(
+        show(&db, "SHOW ACTIONS"),
+        "EXECUTE add WITH by = $by, order = $order  -- by: value, order: object\n\
+         EXECUTE read                               -- only reads"
+    );
+    assert!(show(&db, "SHOW RULES").starts_with("DEFINE RULE go ON EVENT \"ship\" DO SET"));
+    assert_eq!(show(&db, "SHOW GROUPS"), "DEFINE GROUP shop BY shop FOR order");
+    assert_eq!(show(&db, "SHOW ACTORS"), "SHOW ACTOR clerk  -- not described");
+    for text in [
+        "SHOW",
+        "SHOW TABLES",
+        "SHOW TYPES x",
+        "SHOW ACTOR",
+        "TRACE",
+        "TRACE a b",
+        "SHOW ACTOR a(",
+    ] {
         assert_eq!(
             db.execute_text(text, Params::new()).unwrap_err().code,
             "syntax_error",
             "{text}"
         );
     }
+}
+
+/// Azienda, magazziniere e task: relazioni ed effetti, senza il come.
+const COMPANY: &str = r#"DESCRIBE ACTOR azienda "Riceve ordini e organizza il lavoro"
+  RELATION impiega MANY magazziniere BY azienda_id
+  ON ordine_ricevuto EFFECT "crea un task e lo assegna" THEN task_assegnato TO magazziniere
+  ON task_completato EFFECT "chiude l'ordine"
+END"#;
+const WORKER: &str = r#"DESCRIBE ACTOR magazziniere "Prepara gli ordini"
+  RELATION lavora_per ONE azienda BY azienda_id
+  RELATION esegue MANY task BY magazziniere_id
+  RELATION usa ONE carrello
+  ON task_assegnato EFFECT "prepara la merce" THEN task_completato TO azienda, merce_pronta
+END"#;
+
+fn warehouse(dir: &tempfile::TempDir) -> Database {
+    let mut db = open(dir);
+    run(&mut db, COMPANY);
+    run(&mut db, WORKER);
+    db
+}
+
+#[test]
+fn actors_are_described_in_eal() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(warehouse(&dir));
+    let mut db = open(&dir);
+    assert_eq!(
+        show(&db, "SHOW ACTORS"),
+        "SHOW ACTOR azienda       -- Riceve ordini e organizza il lavoro\n\
+         SHOW ACTOR magazziniere  -- Prepara gli ordini"
+    );
+    let card = show(&db, "SHOW ACTOR magazziniere");
+    assert_eq!(
+        card,
+        r#"DESCRIBE ACTOR magazziniere "Prepara gli ordini"
+  RELATION lavora_per ONE azienda BY azienda_id
+  RELATION esegue MANY task BY magazziniere_id
+  RELATION usa ONE carrello
+  -- azienda impiega MANY magazziniere
+  ON task_assegnato EFFECT "prepara la merce" THEN task_completato TO azienda, merce_pronta  -- from azienda
+  -- nobody answers merce_pronta
+END"#
+    );
+    // Ciò che si legge si può rimandare indietro.
+    run(&mut db, &card);
+    assert_eq!(show(&db, "SHOW ACTOR magazziniere"), card);
+    assert_eq!(
+        show(&db, "TRACE ordine_ricevuto"),
+        r#"ACTOR azienda ON ordine_ricevuto EFFECT "crea un task e lo assegna" THEN task_assegnato TO magazziniere
+ACTOR magazziniere ON task_assegnato EFFECT "prepara la merce" THEN task_completato TO azienda, merce_pronta
+ACTOR azienda ON task_completato EFFECT "chiude l'ordine"
+-- nobody answers merce_pronta"#
+    );
+    assert_eq!(
+        show(&db, "TRACE EVENT \"mai visto\""),
+        "-- nobody answers \"mai visto\""
+    );
+    assert!(show(&db, "SHOW EVENTS").contains("answered by magazziniere"));
+
+    run(&mut db, "DROP DESCRIPTION azienda");
+    assert!(show(&db, "SHOW ACTOR magazziniere").contains("-- azienda does not answer task_completato"));
+    fails(&mut db, "SHOW ACTOR azienda", "not_found", "SHOW ACTORS");
+    fails(&mut db, "DROP DESCRIPTION azienda", "not_found", "not described");
+    drop(db);
+    assert!(!show(&open(&dir), "SHOW ACTORS").contains("azienda "));
+}
+
+/// Un ciclo di eventi si mostra una volta sola.
+#[test]
+fn a_trace_ends_on_a_cycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(&dir);
+    run(
+        &mut db,
+        "DESCRIBE ACTOR a \"A\" ON ping EFFECT \"x\" THEN pong TO b END",
+    );
+    run(
+        &mut db,
+        "DESCRIBE ACTOR b \"B\" ON pong EFFECT \"y\" THEN ping TO a, ping END",
+    );
+    assert_eq!(show(&db, "TRACE ping").lines().count(), 2);
+}
+
+#[test]
+fn an_agent_walks_from_actor_to_actor() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = warehouse(&dir);
+    run(
+        &mut db,
+        "ATOMIC
+            CREATE azienda(3) WITH nome = \"Rossi\"
+            CREATE magazziniere(7) WITH azienda_id = 3
+            CREATE magazziniere(\"m\u{e8} \\\"x\\\"\") WITH azienda_id = 3
+            CREATE task(12) WITH magazziniere_id = 7
+            CREATE task(15) WITH magazziniere_id = 7
+            CREATE carrello(1)
+            LINK magazziniere(7) TO carrello(1) AS usa
+        END",
+    );
+    let before = show(&db, "SHOW ACTOR magazziniere(7)");
+    assert!(
+        before.contains("GET task SCAN WHERE magazziniere_id = 7  -- esegue: no index"),
+        "{before}"
+    );
+    for (ty, field) in [("task", "magazziniere_id"), ("magazziniere", "azienda_id")] {
+        db.command(&Term::tuple(vec![
+            Term::atom("index"),
+            Term::str(ty),
+            Term::str(field),
+            Term::Bool(false),
+        ]))
+        .unwrap();
+    }
+    assert_eq!(
+        show(&db, "SHOW ACTOR magazziniere(7)"),
+        "SHOW ACTOR magazziniere(7)  -- Prepara gli ordini\n\
+         SHOW ACTOR azienda(3)  -- lavora_per\n\
+         GET task(12)  -- esegue\n\
+         GET task(15)  -- esegue\n\
+         GET carrello(1)  -- usa"
+    );
+    // Ogni riga è un comando valido.
+    for from in [
+        "SHOW ACTOR magazziniere(7)",
+        "SHOW ACTOR azienda(3)",
+        "SHOW ACTORS",
+        "SHOW TYPES",
+    ] {
+        for line in show(&db, from).lines().filter(|l| !l.starts_with("--")) {
+            db.execute_text(line, Params::new())
+                .unwrap_or_else(|e| panic!("{line}: {e}"));
+        }
+    }
+    let many: String = (100..160)
+        .map(|i| format!("CREATE task({i}) WITH magazziniere_id = 7 "))
+        .collect();
+    run(&mut db, &format!("ATOMIC {many} END"));
+    let card = show(&db, "SHOW ACTOR magazziniere(7)");
+    assert!(
+        card.contains("GET task WHERE magazziniere_id = 7  -- esegue task: 62 in all"),
+        "{card}"
+    );
+    fails(&mut db, "SHOW ACTOR magazziniere(99)", "not_found", "does not exist");
+}
+
+#[test]
+fn wrong_descriptions_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(&dir);
+    for (text, code, hint) in [
+        ("DESCRIBE ACTOR a END", "syntax_error", "double quotes"),
+        ("DESCRIBE ACTOR a \"\" END", "syntax_error", "what the actor does"),
+        ("DESCRIBE ACTOR a \"x\"", "syntax_error", "`END`"),
+        ("DESCRIBE a \"x\" END", "syntax_error", "ACTOR"),
+        (
+            "DESCRIBE ACTOR a \"x\" RELATION b c END",
+            "syntax_error",
+            "`ONE` or `MANY`",
+        ),
+        ("DESCRIBE ACTOR a \"x\" ON e THEN f END", "syntax_error", "EFFECT"),
+        ("DESCRIBE ACTOR a \"x\" ON e EFFECT f END", "syntax_error", "the effect"),
+        (
+            "DESCRIBE ACTOR a \"x\" ON e EFFECT \"y\" ON e EFFECT \"z\" END",
+            "duplicate_argument",
+            "ON e",
+        ),
+        (
+            "DESCRIBE ACTOR a \"x\" RELATION r ONE b RELATION r MANY b END",
+            "duplicate_argument",
+            "r b",
+        ),
+        ("DESCRIBE ACTOR a \"x\" END GET a(1)", "syntax_error", "end of input"),
+    ] {
+        fails(&mut db, text, code, hint);
+    }
+    // Virgolette, accenti e ritorni a capo restano gli stessi.
+    let text =
+        "DESCRIBE ACTOR a \"dice \\\"s\u{ec}\\\" \\\\ e\\nva\"\n  ON \"due parole\" EFFECT \"\u{1F69A} parte\"\nEND";
+    run(&mut db, text);
+    assert_eq!(show(&db, "SHOW ACTOR a"), text.to_string());
 }

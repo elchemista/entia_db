@@ -89,17 +89,10 @@ defmodule EntiaDB.SimulateTest do
   end
 
   test "SHOW and declared events", %{db: db} do
-    assert {:ok,
-            [
-              %{
-                "name" => "ship_order",
-                "fields" => %{"id" => "integer"},
-                "rules" => ["log", "ship"]
-              }
-            ], _} =
+    assert {:ok, "DEFINE EVENT ship_order WITH id integer  -- answered by log, ship", _} =
              DB.execute(db, "SHOW EVENTS")
 
-    assert {:ok, [%{"name" => "close", "params" => %{"order" => "object"}}], _} =
+    assert {:ok, "EXECUTE close WITH order = $order  -- order: object", _} =
              DB.execute(db, "SHOW ACTIONS")
 
     assert {:error, %Error{code: :type_error}} = DB.emit(db, :ship_order, %{id: "1"})
@@ -156,5 +149,21 @@ defmodule EntiaDB.SimulateTest do
 
     Task.await_many(writers)
     assert {:ok, 100, _} = DB.execute(db, "RETURN acc(1).n")
+  end
+
+  test "actors are described, shown and traced in EAL", %{db: db} do
+    card = """
+    DESCRIBE ACTOR clerk "Ships orders"
+      RELATION handles MANY order
+      ON ship_order EFFECT "packs and ships it" THEN order_shipped
+    END
+    """
+
+    assert {:ok, :ok, _} = DB.execute(db, card)
+    assert {:ok, "SHOW ACTOR clerk  -- Ships orders", _} = DB.execute(db, "SHOW ACTORS")
+    assert {:ok, shown, _} = DB.execute(db, "SHOW ACTOR clerk")
+    assert {:ok, :ok, _} = DB.execute(db, shown)
+
+    assert {:ok, "ACTOR clerk ON ship_order EFFECT" <> _, _} = DB.execute(db, "TRACE ship_order")
   end
 end

@@ -156,22 +156,50 @@ pub fn parse_registered(src: &str) -> Option<(String, Mode)> {
     Some((name, mode))
 }
 
-const CATALOG_VIEWS: &[&str] = &["TYPES", "EVENTS", "ACTIONS", "RULES", "ACTORS", "GROUPS"];
-
 pub fn is_show(src: &str) -> bool {
-    leading(src).0.eq_ignore_ascii_case("SHOW")
+    let (verb, _) = leading(src);
+    verb.eq_ignore_ascii_case("SHOW") || verb.eq_ignore_ascii_case("TRACE")
 }
 
-/// `SHOW TYPES | EVENTS | ACTIONS | RULES | ACTORS | GROUPS`.
-pub fn parse_show(src: &str) -> Result<&'static str> {
+/// `SHOW TYPES | EVENTS | ACTIONS | RULES | GROUPS | ACTORS`,
+/// `SHOW ACTOR nome[(chiave)]` e `TRACE evento`.
+pub fn parse_show(src: &str) -> Result<Show> {
     let mut p = Parser::new(src, CURRENT)?;
-    p.expect_kw("SHOW")?;
-    let Some(view) = CATALOG_VIEWS.iter().find(|view| p.eat_kw(view)) else {
-        return Err(p.err(format!("expected {}", CATALOG_VIEWS.join(", "))));
+    let show = if p.eat_kw("TRACE") {
+        p.eat_kw("EVENT");
+        Show::Trace(p.event_name()?)
+    } else {
+        p.expect_kw("SHOW")?;
+        if p.eat_kw("ACTOR") {
+            let name = p.name("an actor name")?;
+            if *p.peek() == Tok::LParen {
+                p.next();
+                let key = p.literal_key()?;
+                p.expect(Tok::RParen)?;
+                Show::Instance(name, key)
+            } else {
+                Show::Actor(name)
+            }
+        } else {
+            let views = [
+                ("ACTORS", Show::Actors),
+                ("EVENTS", Show::Events),
+                ("ACTIONS", Show::Actions),
+                ("TYPES", Show::Types),
+                ("RULES", Show::Rules),
+                ("GROUPS", Show::Groups),
+            ];
+            match views.into_iter().find(|(kw, _)| p.eat_kw(kw)) {
+                Some((_, view)) => view,
+                None => {
+                    return Err(p.err("expected ACTORS, ACTOR name, EVENTS, ACTIONS, TYPES, RULES, GROUPS or FORKS"))
+                }
+            }
+        }
     };
     p.skip_semis();
     p.expect_eof()?;
-    Ok(view)
+    Ok(show)
 }
 
 /// Analizza una sottoscrizione `WATCH`.
@@ -320,11 +348,15 @@ pub fn parse_watch(src: &str) -> Result<WatchSpec> {
 pub fn is_catalog(src: &str) -> bool {
     let (verb, kind) = leading(src);
     let define = verb.eq_ignore_ascii_case("DEFINE");
+    if verb.eq_ignore_ascii_case("DESCRIBE") {
+        return true;
+    }
     if !define && !verb.eq_ignore_ascii_case("DROP") {
         return false;
     }
     kind.eq_ignore_ascii_case("RULE")
         || kind.eq_ignore_ascii_case("EVENT")
+        || (!define && kind.eq_ignore_ascii_case("DESCRIPTION"))
         || (define && kind.eq_ignore_ascii_case("EVENTS"))
         || (define
             && (kind.eq_ignore_ascii_case("TYPE")
@@ -354,7 +386,19 @@ pub fn parse_catalog(src: &str) -> Result<CatalogStmt> {
 
 fn catalog(src: &str, nesting: Nesting) -> Result<CatalogStmt> {
     let mut p = Parser::new(src, nesting)?;
+    if p.eat_kw("DESCRIBE") {
+        let (name, doc) = p.actor_doc()?;
+        p.skip_semis();
+        p.expect_eof()?;
+        return Ok(CatalogStmt::Describe(name, Some(doc)));
+    }
     if p.eat_kw("DROP") {
+        if p.eat_kw("DESCRIPTION") {
+            let name = p.name("an actor name")?;
+            p.skip_semis();
+            p.expect_eof()?;
+            return Ok(CatalogStmt::Describe(name, None));
+        }
         if p.eat_kw("EVENT") {
             let name = p.event_name()?;
             p.skip_semis();
@@ -1389,7 +1433,10 @@ impl Parser {
             if self.at_kw("SIMULATE") || self.at_kw("VALIDATE") {
                 return Err(self.err("write the step without `SIMULATE` or `VALIDATE`"));
             }
-            if ["DEFINE", "DROP", "FORK", "SHOW"].iter().any(|kw| self.at_kw(kw)) {
+            if ["DEFINE", "DESCRIBE", "DROP", "FORK", "SHOW", "TRACE"]
+                .iter()
+                .any(|kw| self.at_kw(kw))
+            {
                 return Err(self.err("a sequence contains only actions: run definitions with `IN FORK name DEFINE …`"));
             }
             let from = byte_offset(&self.src, self.pos());
@@ -1467,6 +1514,76 @@ impl Parser {
             _ => {
                 self.back();
                 Err(self.err("expected an event name"))
+            }
+        }
+    }
+
+    fn sentence(&mut self, what: &str) -> Result<String> {
+        match self.next() {
+            Tok::Str(text) if !text.trim().is_empty() => Ok(text),
+            _ => {
+                self.back();
+                Err(self.err(format!("expected {what} in double quotes")))
+            }
+        }
+    }
+
+    /// `ACTOR nome "chi è" [RELATION …] [ON …] END`, dopo `DESCRIBE`.
+    fn actor_doc(&mut self) -> Result<(String, ActorDoc)> {
+        self.expect_kw("ACTOR")?;
+        let name = self.name("an actor name")?;
+        let mut doc = ActorDoc {
+            text: self.sentence("what the actor does")?,
+            relations: Vec::new(),
+            reactions: Vec::new(),
+        };
+        loop {
+            self.skip_semis();
+            let pos = self.pos();
+            if self.eat_kw("RELATION") {
+                let verb = self.name("a verb such as `works_for`")?;
+                let many = self.eat_kw("MANY");
+                if !many && !self.eat_kw("ONE") {
+                    return Err(self.err("expected `ONE` or `MANY`"));
+                }
+                let to = self.name("the related actor or object")?;
+                let by = if self.eat_kw("BY") {
+                    Some(self.name("the field that holds the key")?)
+                } else {
+                    None
+                };
+                if doc.relations.iter().any(|r| r.verb == verb && r.to == to) {
+                    return Err(dup(&format!("{verb} {to}"), pos));
+                }
+                doc.relations.push(Relation { verb, many, to, by });
+            } else if self.eat_kw("ON") {
+                let event = self.event_name()?;
+                self.expect_kw("EFFECT")?;
+                let effect = self.sentence("the effect")?;
+                let mut then = Vec::new();
+                if self.eat_kw("THEN") {
+                    loop {
+                        let event = self.event_name()?;
+                        let to = if self.eat_kw("TO") {
+                            Some(self.name("an actor name")?)
+                        } else {
+                            None
+                        };
+                        then.push((event, to));
+                        if *self.peek() != Tok::Comma {
+                            break;
+                        }
+                        self.next();
+                    }
+                }
+                if doc.reactions.iter().any(|r| r.event == event) {
+                    return Err(dup(&format!("ON {event}"), pos));
+                }
+                doc.reactions.push(Reaction { event, effect, then });
+            } else if self.eat_kw("END") {
+                return Ok((name, doc));
+            } else {
+                return Err(self.err("expected `RELATION`, `ON` or `END`"));
             }
         }
     }

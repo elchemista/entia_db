@@ -241,24 +241,6 @@ pub(super) fn encode_output<'a>(env: Env<'a>, out: &core::Output) -> Term<'a> {
                 .collect();
             rows.encode(env)
         }
-        core::Output::Catalog(rows) => rows
-            .iter()
-            .map(|row| {
-                row.iter().fold(Term::map_new(env), |map, (name, info)| {
-                    let info = match info {
-                        core::db::Info::Text(s) => s.encode(env),
-                        core::db::Info::Number(n) => n.encode(env),
-                        core::db::Info::Bool(b) => b.encode(env),
-                        core::db::Info::List(names) => names.encode(env),
-                        core::db::Info::Map(m) => m.iter().fold(Term::map_new(env), |map, (k, v)| {
-                            map.map_put(k, v).expect("map_put on a map")
-                        }),
-                    };
-                    map.map_put(name, info).expect("map_put on a map")
-                })
-            })
-            .collect::<Vec<Term>>()
-            .encode(env),
         core::Output::Steps { steps, changes } => {
             let result = steps
                 .last()

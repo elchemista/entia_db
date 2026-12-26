@@ -383,6 +383,46 @@ pub struct RuleDef {
     pub body: Vec<Stmt>,
 }
 
+/// Scheda di un attore: chi è, con chi è in relazione, a cosa risponde.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ActorDoc {
+    pub text: String,
+    pub relations: Vec<Relation>,
+    pub reactions: Vec<Reaction>,
+}
+
+/// `RELATION verbo ONE | MANY altro [BY campo]`. Il campo sta nell'attore con
+/// `ONE`, nell'altro con `MANY`. Senza campo vale `LINK … AS verbo`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Relation {
+    pub verb: String,
+    pub many: bool,
+    pub to: String,
+    pub by: Option<String>,
+}
+
+/// `ON evento EFFECT "…" [THEN evento [TO attore], …]`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Reaction {
+    pub event: String,
+    pub effect: String,
+    pub then: Vec<(String, Option<String>)>,
+}
+
+/// Ciò che si può chiedere con `SHOW` e `TRACE`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Show {
+    Types,
+    Events,
+    Actions,
+    Rules,
+    Groups,
+    Actors,
+    Actor(String),
+    Instance(String, crate::value::Key),
+    Trace(String),
+}
+
 /// Comandi sui fork con nome, che sono database separati: li esegue chi
 /// possiede le istanze.
 #[derive(Debug, Clone, PartialEq)]
@@ -414,6 +454,8 @@ pub enum CatalogStmt {
     DefineRule(Box<RuleDef>),
     DropRule(String),
     Event(EventStmt),
+    /// `DESCRIBE ACTOR nome …` o, senza scheda, `DROP DESCRIPTION nome`.
+    Describe(String, Option<ActorDoc>),
     /// `DEFINE TYPE … PERSIST`, `DEFINE GROUP … PERSIST` e
     /// `DEFINE GROUP … BY campo FOR tipi`, in un solo blocco.
     Declarations {

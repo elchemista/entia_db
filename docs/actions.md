@@ -420,7 +420,7 @@ Pass `type(id)` for an object and an expression for a value. `$name` alone is
 passed as it is. The action receives only the listed parameters. The last result
 of a block is its result. Calls nest up to 8 levels.
 
-### Declare events and discover the catalog
+### Declare events
 
 `DEFINE EVENT ship_order WITH id integer, note string OPTIONAL` declares the
 fields of an event. Every `EMIT` of that name, from EAL, rules or Elixir, must
@@ -429,10 +429,59 @@ match. Value types are `integer`, `float`, `number`, `string`, `boolean` and
 undeclared names with `unknown_event`. `DEFINE EVENTS OPEN` lifts it and
 `DROP EVENT name` removes a declaration.
 
-`SHOW TYPES`, `SHOW EVENTS`, `SHOW ACTIONS`, `SHOW RULES`, `SHOW ACTORS` and
-`SHOW GROUPS` return lists of maps, so an agent can find what it may use:
-event fields and the rules they start, action parameters, message names. Fields
-of a type without a schema are deduced from its first 100 objects.
+### Describe actors and follow events
+
+A description tells who an actor is, who it is related to, which events it
+answers and with what effect. It says nothing about how, so it also fits
+behaviour written in Elixir.
+
+```text
+DESCRIBE ACTOR company "Receives orders and organises the work"
+  RELATION employs MANY worker BY company_id
+  ON order_received EFFECT "creates a task and assigns it" THEN task_assigned TO worker
+  ON task_done EFFECT "closes the order"
+END
+
+DESCRIBE ACTOR worker "Prepares orders in the warehouse"
+  RELATION works_for ONE company BY company_id
+  ON task_assigned EFFECT "prepares the goods" THEN task_done TO company
+END
+```
+
+- `RELATION verb ONE | MANY other [BY field]`. With `ONE` the field is in this
+  actor, with `MANY` in the other. Without `BY` the relation is a
+  `LINK … AS verb`.
+- `ON event EFFECT "…" [THEN event [TO actor], …]`. `THEN` names the events that
+  follow, and joins one actor to the next.
+
+Descriptions document the system and are saved with it. They do not run anything.
+A new `DESCRIBE ACTOR` replaces the old one and `DROP DESCRIPTION name` removes
+it.
+
+The answers are EAL too. A list is made of commands that open the next level, and
+a comment tells what each one is.
+
+| Command | Answer |
+| --- | --- |
+| `SHOW ACTORS` | one `SHOW ACTOR name` per actor |
+| `SHOW ACTOR worker` | its `DESCRIBE ACTOR … END`, ready to edit and send back. Comments add what other actors say: who causes each event, their relations with it, and events nobody answers |
+| `SHOW ACTOR worker(7)` | the related actors and objects of that instance, as commands |
+| `TRACE order_received` | every answer in order, from actor to actor |
+| `SHOW EVENTS` | `DEFINE EVENT` or `EMIT`, with who answers |
+| `SHOW ACTIONS` | how to call each registered action |
+| `SHOW TYPES` | how to read each type, with fields and indexes |
+| `SHOW RULES`, `SHOW GROUPS` | their definitions |
+
+```text
+> TRACE order_received
+ACTOR company ON order_received EFFECT "creates a task and assigns it" THEN task_assigned TO worker
+ACTOR worker ON task_assigned EFFECT "prepares the goods" THEN task_done TO company
+ACTOR company ON task_done EFFECT "closes the order"
+```
+
+`SHOW ACTOR worker(7)` lists up to 20 objects per relation, then the query that
+reads them all. Fields of a type without a schema are deduced from its first 100
+objects.
 
 **Budgets.** Besides the limits below, one action (with the rules it fires)
 does at most 1,000,000 units of work (statements, evaluated expressions,

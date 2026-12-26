@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **[Actor descriptions](docs/actions.md#describe-actors-and-follow-events).**
+  `DESCRIBE ACTOR` states who an actor is, its relations, the events it answers
+  and their effects. `SHOW ACTOR` and `TRACE event` let an agent walk from one to
+  the next.
 - **[Simulated sequences](docs/actions.md#try-several-steps).** `SIMULATE DO … END`
   runs several steps in memory, with rules and events, and returns the result and
   changes of each. It is a virtual fork: it stores only touched objects, sees the
@@ -13,7 +17,7 @@
   `SIMULATE` and `DB.explain/3` also list `schedules`.
 - **Catalog for agents.** `DEFINE EVENT` declares and checks event fields, and
   `DEFINE EVENTS STRICT` rejects unknown names. `SHOW` lists types, events,
-  actions, rules, actors and groups. `EXECUTE name WITH …` calls a registered
+  actions, rules, actors and groups as EAL text. `EXECUTE name WITH …` calls a registered
   action inside a block, a loop or a rule. A database that uses `DEFINE EVENT`
   cannot be opened by earlier versions.
 - **[Queries in EAL](docs/actions.md#queries).** `GET player WHERE guild = 1 AND

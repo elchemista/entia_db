@@ -53,7 +53,7 @@ use overlay::BatchOverlay;
 use persistence::CommitKind;
 pub mod describe;
 mod rules;
-pub use describe::{EventFields, Info};
+pub use describe::EventFields;
 mod simulate;
 pub use rules::{MAX_CASCADE, MAX_FIRINGS, MAX_RULE_STATEMENTS};
 pub use simulate::{run_steps, Fork, Lend, PlannedSchedule, Snapshot, Step};
@@ -117,8 +117,6 @@ pub enum Output {
     /// Oggetti trovati da una query: chiave e campi.
     Rows(Vec<(crate::Key, Arc<crate::value::Fields>)>),
     Ref(Arc<ObjectSnapshot>),
-    /// Risposta di `SHOW`.
-    Catalog(Vec<Vec<(&'static str, Info)>>),
     /// Risposta di `SIMULATE DO`: i passi e la differenza finale.
     Steps {
         steps: Vec<Step>,
@@ -971,6 +969,11 @@ impl Database {
                 }
             }
             Slot::StrictEvents => self.behavior.strict_events = true,
+            Slot::Described(name) => {
+                if let Definition::Described(doc) = definition {
+                    self.behavior.described.insert(name, doc);
+                }
+            }
             // Piano preparato prima del commit.
             Slot::Action(_) | Slot::Handler(..) | Slot::Reaction(..) | Slot::Rule(_) => {}
             Slot::Policy(ty) => {

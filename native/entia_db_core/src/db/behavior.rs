@@ -25,6 +25,7 @@ pub(super) struct Behavior {
     pub rules: BTreeMap<String, Arc<super::rules::CompiledRule>>,
     pub events: BTreeMap<String, EventFields>,
     pub strict_events: bool,
+    pub described: BTreeMap<String, crate::ast::ActorDoc>,
 }
 
 pub(super) enum Program {

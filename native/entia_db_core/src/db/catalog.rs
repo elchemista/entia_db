@@ -45,6 +45,8 @@ pub enum Slot {
     Event(String),
     /// `DEFINE EVENTS STRICT`: si emettono solo eventi dichiarati.
     StrictEvents,
+    /// `DESCRIBE ACTOR nome`.
+    Described(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,6 +150,7 @@ pub enum Definition {
     },
     Event(super::EventFields),
     StrictEvents,
+    Described(crate::ast::ActorDoc),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -252,6 +255,7 @@ impl Definition {
                 | (Slot::Rule(_), Self::Rule(_))
                 | (Slot::Event(_), Self::Event(_))
                 | (Slot::StrictEvents, Self::StrictEvents)
+                | (Slot::Described(_), Self::Described(_))
                 | (Slot::HistoryMode, Self::HistoryMode)
                 | (Slot::History(_), Self::History(_))
                 | (Slot::ViewSince(_) | Slot::SchemaVersion(_), Self::Version(_))

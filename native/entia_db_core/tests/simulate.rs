@@ -60,16 +60,14 @@ fn define(db: &mut Database, name: &str, source: &str) {
 }
 
 fn ids(db: &Database) -> Vec<Identity> {
-    let Output::Catalog(types) = db.show("SHOW TYPES").unwrap() else {
-        panic!("expected a catalog")
+    let Output::Value(Value::Str(types)) = db.show("SHOW TYPES").unwrap() else {
+        panic!("expected text")
     };
     let mut out = Vec::new();
-    for row in types {
-        let db::Info::Text(ty) = &row[0].1 else {
-            panic!("no name")
-        };
+    for line in types.lines() {
+        let ty = line.split(' ').nth(1).unwrap();
         for i in 0..60 {
-            let id = Identity::new(ty.as_str(), Key::Int(i));
+            let id = Identity::new(ty, Key::Int(i));
             if db.object(&id).is_some() {
                 out.push(id);
             }

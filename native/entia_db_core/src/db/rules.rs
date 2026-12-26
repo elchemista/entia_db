@@ -32,6 +32,8 @@ enum Binding {
 #[derive(Debug)]
 pub(crate) struct CompiledRule {
     source: Option<String>,
+    /// Definizione completa, per `SHOW RULES`.
+    pub(super) text: String,
     pub name: String,
     pub trigger: Trigger,
     alias: Option<String>,
@@ -40,10 +42,6 @@ pub(crate) struct CompiledRule {
 }
 
 impl CompiledRule {
-    pub(super) fn after_commit(&self) -> bool {
-        self.source.is_some()
-    }
-
     /// Nome del binding principale del trigger, sostituibile con `AS $alias`.
     fn primary(&self) -> Option<&str> {
         let default = match &self.trigger {
@@ -263,6 +261,7 @@ impl Database {
         }
         Ok(CompiledRule {
             source: def.after_commit.then(|| source.to_owned()),
+            text: source.to_owned(),
             name: def.name.clone(),
             trigger: def.trigger.clone(),
             alias: def.alias.clone(),
@@ -344,6 +343,7 @@ impl Database {
                 Ok(out)
             }
             CatalogStmt::Event(stmt) => self.define_event(stmt),
+            CatalogStmt::Describe(name, doc) => self.describe_actor(name, doc),
             CatalogStmt::DefineRule(def) => {
                 self.check_rule_event(&def.trigger)?;
                 let rule = Arc::new(self.compile_rule(&def, text)?);
